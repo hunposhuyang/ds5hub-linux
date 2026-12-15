@@ -639,20 +639,8 @@ def find_source_for_card(card_id):
 class MonitorTap:
     """Capture system/game monitor audio via parec (with pw-cat fallback)."""
 
-    # Without an explicit map PulseAudio remixes 4-channel monitors into a
-    # different channel order (FR lands on ch2, RL on ch3, RR is dropped),
-    # which breaks ch0/1 isolation from the haptic channels.
-    DEFAULT_CHANNEL_MAPS = {
-        4: 'front-left,front-right,rear-left,rear-right',
-    }
-    _PW_CHANNEL_NAMES = {
-        'front-left': 'FL', 'front-right': 'FR', 'front-center': 'FC',
-        'lfe': 'LFE', 'rear-left': 'RL', 'rear-right': 'RR',
-        'side-left': 'SL', 'side-right': 'SR', 'mono': 'MONO',
-    }
-
     def __init__(self, sink=None, source=None, rate=48000, channels=2,
-                 backend='auto', fallback=True, channel_map=None):
+                 backend='auto', fallback=True):
         if source and sink:
             raise ValueError('pass either sink or source, not both')
         self.sink = sink
@@ -660,9 +648,6 @@ class MonitorTap:
         self.channels = int(channels)
         self.backend = backend
         self.fallback = bool(fallback)
-        if channel_map is None:
-            channel_map = self.DEFAULT_CHANNEL_MAPS.get(self.channels)
-        self.channel_map = channel_map
         if source:
             self.source = source
         elif sink:
@@ -683,10 +668,6 @@ class MonitorTap:
         cmd = [
             'parec', '--raw', '--format=float32le',
             f'--rate={self.rate}', f'--channels={self.channels}',
-        ]
-        if self.channel_map:
-            cmd.append(f'--channel-map={self.channel_map}')
-        cmd += [
             f'--device={source}',
             '--latency-msec=20', '--process-time-msec=10',
         ]
@@ -698,12 +679,8 @@ class MonitorTap:
         cmd = [
             'pw-cat', '--record', '--raw', '--format=f32',
             f'--rate={self.rate}', f'--channels={self.channels}',
+            f'--target={source}', '-',
         ]
-        if self.channel_map:
-            names = [self._PW_CHANNEL_NAMES.get(n.strip(), n.strip())
-                     for n in self.channel_map.split(',')]
-            cmd.append(f'--channel-map={",".join(names)}')
-        cmd += [f'--target={source}', '-']
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0)
@@ -1063,7 +1040,6 @@ class PwOut:
         self.rate = int(rate)
         self.channels = int(channels)
         self.latency_ms = int(latency_ms)
-        self.node_name = f'ds5-haptics-{os.getpid()}'
         self._proc = None
         self._broken = False
 
@@ -1075,21 +1051,13 @@ class PwOut:
     def pcm_name(self):
         return f'pw:{self.sink}'
 
-    def _properties(self):
-        return f'application.name=dualsense-linux node.name={self.node_name}'
-
     def open(self):
         if self._proc is not None:
             return self
         cmd = [
             'pw-cat', '--playback', '--raw', '--format=s16',
             f'--rate={self.rate}', f'--channels={self.channels}',
-        ]
-        if self.channels == 4:
-            cmd.append('--channel-map=FL,FR,RL,RR')
-        cmd += [
             f'--latency={self.latency_ms}ms',
-            '-P', self._properties(),
             f'--target={self.sink}', '-',
         ]
         self._proc = subprocess.Popen(
@@ -1097,45 +1065,6 @@ class PwOut:
             stderr=subprocess.DEVNULL, bufsize=0)
         self._broken = False
         return self
-
-    def _stream_input(self):
-        rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', 'sink-inputs'], timeout=3.0)
-        if rc != 0:
-            return None
-        try:
-            data = json.loads(out)
-        except Exception:
-            return None
-        for item in data:
-            props = item.get('properties') or {}
-            if (props.get('node.name') == self.node_name
-                    or props.get('application.name') == 'dualsense-linux'):
-                return item
-        return None
-
-    def ensure_target(self):
-        """Re-pin the stream after PipeWire moves it on a default-sink change."""
-        if not self.is_open:
-            return False
-        item = self._stream_input()
-        if item is None or item.get('index') is None:
-            return False
-        rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'], timeout=2.0)
-        if rc != 0:
-            return False
-        want = None
-        for line in out.splitlines():
-            parts = line.split('\t')
-            if len(parts) >= 2 and parts[1] == self.sink:
-                try:
-                    want = int(parts[0])
-                except ValueError:
-                    pass
-                break
-        if want is None or item.get('sink') == want:
-            return False
-        rc, _, _ = _run_cmd(['pactl', 'move-sink-input', str(item['index']), str(want)], timeout=2.0)
-        return rc == 0
 
     def write_floats(self, frames):
         if self._proc is None or self._broken:

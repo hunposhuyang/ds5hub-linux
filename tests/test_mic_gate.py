@@ -190,8 +190,8 @@ class MicGateTests(unittest.TestCase):
 class MicBridgeGateApiTests(unittest.TestCase):
     def test_bridge_accepts_and_updates_threshold(self):
         bridge = MicBridge(source=None)
-        self.assertEqual(bridge.denoise.threshold_db, -45.0)
-        self.assertEqual(bridge.threshold_db, -45.0)
+        self.assertEqual(bridge.denoise.threshold_db, -38.0)
+        self.assertEqual(bridge.threshold_db, -38.0)
         self.assertIs(bridge.set_threshold_db(-35.0), bridge)
         self.assertEqual(bridge.denoise.threshold_db, -35.0)
         self.assertEqual(bridge.threshold_db, -35.0)
@@ -200,7 +200,7 @@ class MicBridgeGateApiTests(unittest.TestCase):
         bridge.stop()
 
     def test_config_default_present(self):
-        self.assertEqual(DEFAULTS.get('mic_gate_threshold_db'), -45.0)
+        self.assertEqual(DEFAULTS.get('mic_gate_threshold_db'), -38.0)
 
 
 if __name__ == '__main__':
