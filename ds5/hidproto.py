@@ -1,0 +1,336 @@
+"""DualSense wire-format builders and parsers (USB, Bluetooth, BT audio stream)."""
+from __future__ import annotations
+
+import zlib
+
+# Report IDs and fixed wire sizes.
+USB_INPUT_ID = 0x01
+USB_OUTPUT_ID = 0x02
+BT_INPUT_ID = 0x31
+BT_OUTPUT_ID = 0x31
+BT_STREAM_ID = 0x36
+
+USB_INPUT = USB_INPUT_ID
+USB_OUTPUT = USB_OUTPUT_ID
+BT_INPUT = BT_INPUT_ID
+BT_OUTPUT = BT_OUTPUT_ID
+BT_STREAM = BT_STREAM_ID
+
+USB_INPUT_SIZE = 64
+USB_OUTPUT_SIZE = 63
+BT_INPUT_SIZE = 78
+BT_OUTPUT_SIZE = 78
+BT_STREAM_SIZE = 398
+COMMON_SIZE = 47
+
+# CRC32 seeds (kernel hid-playstation and BT feature select).
+CRC_SEED_INPUT = 0xA1
+CRC_SEED_OUTPUT = 0xA2
+CRC_SEED_FEATURE = 0xA3
+CRC_SEED_BT_FEATURE_SELECT = 0x53
+
+# Output report valid flags.
+VALID_FLAG0_COMPATIBLE_VIBRATION = 0x01
+VALID_FLAG0_HAPTICS_SELECT = 0x02
+VALID_FLAG0_RIGHT_TRIGGER = 0x04
+VALID_FLAG0_LEFT_TRIGGER = 0x08
+VALID_FLAG0_HEADPHONE_VOLUME = 0x10
+VALID_FLAG0_HEADSET_VOLUME = VALID_FLAG0_HEADPHONE_VOLUME
+VALID_FLAG0_SPEAKER_VOLUME = 0x20
+VALID_FLAG0_MIC_VOLUME = 0x40
+VALID_FLAG0_AUDIO_CONTROL = 0x80
+
+VALID_FLAG1_MIC_MUTE_LED = 0x01
+VALID_FLAG1_POWER_SAVE_CONTROL = 0x02
+VALID_FLAG1_LIGHTBAR_CONTROL = 0x04
+VALID_FLAG1_RELEASE_LEDS = 0x08
+VALID_FLAG1_PLAYER_LEDS = 0x10
+VALID_FLAG1_AUDIO_CONTROL2 = 0x80
+
+VALID_FLAG2_LIGHTBAR_SETUP = 0x02
+VALID_FLAG2_COMPATIBLE_VIBRATION2 = 0x04
+
+# Offsets inside the 47-byte common output block.
+COMMON_OFFSETS = {
+    'valid_flag0': 0,
+    'valid_flag1': 1,
+    'motor_right': 2,
+    'motor_left': 3,
+    'headphone_volume': 4,
+    'speaker_volume': 5,
+    'mic_volume': 6,
+    'audio_control': 7,
+    'mute_button_led': 8,
+    'power_save_control': 9,
+    'audio_control2': 37,
+    'valid_flag2': 38,
+    'lightbar_setup': 41,
+    'led_brightness': 42,
+    'player_leds': 43,
+    'lightbar_red': 44,
+    'lightbar_green': 45,
+    'lightbar_blue': 46,
+}
+
+RIGHT_EFFECT_OFFSET = 10
+LEFT_EFFECT_OFFSET = 21
+EFFECT_SIZE = 11
+
+
+def crc32_for(seed: int, data: bytes | bytearray | memoryview) -> bytes:
+    """Return CRC32(seed byte + report without its last 4 bytes) as little-endian bytes."""
+    raw = bytes(data)
+    if len(raw) < 4:
+        raise ValueError('report must include a 4-byte CRC tail')
+    crc = zlib.crc32(bytes((seed & 0xFF,)) + raw[:-4]) & 0xFFFFFFFF
+    return crc.to_bytes(4, 'little')
+
+
+def _u8(value: int) -> int:
+    value = int(value)
+    if not 0 <= value <= 0xFF:
+        raise ValueError(f'byte value out of range: {value}')
+    return value
+
+
+def _effect_bytes(effect: bytes | bytearray | memoryview) -> bytes:
+    raw = bytes(effect)
+    if len(raw) != EFFECT_SIZE:
+        raise ValueError(f'trigger effect must be {EFFECT_SIZE} bytes, got {len(raw)}')
+    return raw
+
+
+def _build_common(**fields) -> bytearray:
+    unknown = set(fields) - set(COMMON_OFFSETS) - {'right_effect', 'left_effect'}
+    if unknown:
+        raise TypeError(f'unknown output field(s): {", ".join(sorted(unknown))}')
+
+    common = bytearray(COMMON_SIZE)
+    for name, value in fields.items():
+        if name in ('right_effect', 'left_effect'):
+            continue
+        if value is None:
+            continue
+        common[COMMON_OFFSETS[name]] = _u8(value)
+
+    right = fields.get('right_effect')
+    if right is not None:
+        common[RIGHT_EFFECT_OFFSET:RIGHT_EFFECT_OFFSET + EFFECT_SIZE] = _effect_bytes(right)
+        common[COMMON_OFFSETS['valid_flag0']] |= VALID_FLAG0_RIGHT_TRIGGER
+
+    left = fields.get('left_effect')
+    if left is not None:
+        common[LEFT_EFFECT_OFFSET:LEFT_EFFECT_OFFSET + EFFECT_SIZE] = _effect_bytes(left)
+        common[COMMON_OFFSETS['valid_flag0']] |= VALID_FLAG0_LEFT_TRIGGER
+
+    return common
+
+
+def usb_output(**fields) -> bytearray:
+    """Build a 63-byte USB output report 0x02 from common fields and trigger effects."""
+    out = bytearray(USB_OUTPUT_SIZE)
+    out[0] = USB_OUTPUT_ID
+    out[1:1 + COMMON_SIZE] = _build_common(**fields)
+    return out
+
+
+def bt_output(seq: int, **fields) -> bytearray:
+    """Build a signed 78-byte Bluetooth output report 0x31."""
+    common = _build_common(**fields)
+    out = bytearray(BT_OUTPUT_SIZE)
+    out[0] = BT_OUTPUT_ID
+    out[1] = (int(seq) & 0x0F) << 4
+    out[2] = 0x10
+    out[3:3 + COMMON_SIZE] = common
+    out[74:78] = crc32_for(CRC_SEED_OUTPUT, out)
+    return out
+
+
+_UNSET = object()
+
+
+class StreamReport:
+    """Builder for 398-byte Bluetooth 0x36 audio/haptics stream packets.
+
+    The instance keeps packet and audio sequence counters; each build advances
+    them unless an explicit value is supplied.
+    """
+
+    def __init__(self, common47=None, latency=0x60, audio_seq=0,
+                 haptics64=None, opus200=None, seq=0):
+        self.common47 = common47
+        self.latency = latency
+        self.audio_seq = audio_seq
+        self.haptics64 = haptics64
+        self.opus200 = opus200
+        self.seq = seq
+
+    def build(self, common47=_UNSET, latency=_UNSET, audio_seq=_UNSET,
+              haptics64=_UNSET, opus200=_UNSET, seq=_UNSET, mic=False) -> bytearray:
+        common = self.common47 if common47 is _UNSET else common47
+        common = bytes(common) if common is not None else bytes(COMMON_SIZE)
+        if len(common) != COMMON_SIZE:
+            raise ValueError(f'common47 must be {COMMON_SIZE} bytes')
+
+        lat = self.latency if latency is _UNSET else latency
+        lat = _u8(lat)
+
+        if audio_seq is _UNSET:
+            audio = _u8(self.audio_seq)
+            self.audio_seq = (audio + 1) & 0xFF
+        else:
+            audio = _u8(audio_seq)
+            self.audio_seq = (int(audio_seq) + 1) & 0xFF
+
+        if seq is _UNSET:
+            packet_seq = int(self.seq) & 0x0F
+            self.seq = (packet_seq + 1) & 0x0F
+        else:
+            packet_seq = int(seq) & 0x0F
+            self.seq = (packet_seq + 1) & 0x0F
+
+        haptics = self.haptics64 if haptics64 is _UNSET else haptics64
+        opus = self.opus200 if opus200 is _UNSET else opus200
+
+        out = bytearray(BT_STREAM_SIZE)
+        out[0] = BT_STREAM_ID
+        out[1] = packet_seq << 4
+        pos = 2
+
+        # State block 0x90: 65 bytes = id, len 0x3f, 47-byte common, 16 zeros.
+        out[pos] = 0x90
+        out[pos + 1] = 0x3F
+        out[pos + 2:pos + 2 + COMMON_SIZE] = common
+        pos += 2 + 63
+
+        # Timing block 0x91: 9 bytes = id, len 0x07, 0xfe, 5x latency, audio seq.
+        out[pos] = 0x91
+        out[pos + 1] = 0x07
+        out[pos + 2] = 0xFE | (1 if mic else 0)
+        out[pos + 3:pos + 8] = bytes((lat,)) * 5
+        out[pos + 8] = audio
+        pos += 9
+
+        if opus is not None:
+            raw_opus = bytes(opus)
+            if len(raw_opus) != 200:
+                raise ValueError('opus200 must be 200 bytes')
+            out[pos] = 0x95
+            out[pos + 1] = 0xC8
+            out[pos + 2:pos + 2 + 200] = raw_opus
+            pos += 202
+
+        if haptics is not None:
+            raw_haptics = bytes(haptics)
+            if len(raw_haptics) != 64:
+                raise ValueError('haptics64 must be 64 bytes')
+            out[pos] = 0x92
+            out[pos + 1] = 0x40
+            out[pos + 2:pos + 2 + 64] = raw_haptics
+            pos += 66
+
+        out[394:398] = crc32_for(CRC_SEED_OUTPUT, out)
+        return out
+
+    pack = build
+    to_bytes = build
+
+    def __call__(self, *args, **kwargs):
+        return self.build(*args, **kwargs)
+
+    def __bytes__(self):
+        return bytes(self.build())
+
+
+_BUTTON0 = (
+    ('square', 0x10), ('cross', 0x20), ('circle', 0x40), ('triangle', 0x80),
+)
+_BUTTON1 = (
+    ('l1', 0x01), ('r1', 0x02), ('l2', 0x04), ('r2', 0x08),
+    ('create', 0x10), ('options', 0x20), ('l3', 0x40), ('r3', 0x80),
+)
+_BUTTON2 = (
+    ('ps', 0x01), ('touchpad', 0x02), ('mute', 0x04),
+)
+
+
+def _s16(data: bytes, offset: int) -> int:
+    return int.from_bytes(data[offset:offset + 2], 'little', signed=True)
+
+
+def _parse_input(data: bytes | bytearray | memoryview, base: int) -> dict:
+    raw = bytes(data)
+    if len(raw) < base + 63:
+        raise ValueError('input report is too short')
+    b0, b1, b2 = raw[base + 7], raw[base + 8], raw[base + 9]
+    buttons = {}
+    for name, mask in _BUTTON0:
+        buttons[name] = bool(b0 & mask)
+    for name, mask in _BUTTON1:
+        buttons[name] = bool(b1 & mask)
+    for name, mask in _BUTTON2:
+        buttons[name] = bool(b2 & mask)
+    hat = b0 & 0x0F
+    return {
+        'l2': raw[base + 4],
+        'r2': raw[base + 5],
+        'buttons': buttons,
+        'dpad': hat if hat < 8 else None,
+        'sticks': {
+            'lx': raw[base],
+            'ly': raw[base + 1],
+            'rx': raw[base + 2],
+            'ry': raw[base + 3],
+        },
+        'gyro': (
+            _s16(raw, base + 15),
+            _s16(raw, base + 17),
+            _s16(raw, base + 19),
+        ),
+        'accel': (
+            _s16(raw, base + 21),
+            _s16(raw, base + 23),
+            _s16(raw, base + 25),
+        ),
+        'battery': battery_status_byte(raw[base + 52])[0],
+    }
+
+
+def parse_input_usb(data: bytes | bytearray | memoryview) -> dict:
+    """Parse a 64-byte USB input report 0x01."""
+    return _parse_input(data, 1)
+
+
+def parse_input_bt(data: bytes | bytearray | memoryview) -> dict:
+    """Parse a 78-byte Bluetooth input report 0x31 (common block at byte 2)."""
+    return _parse_input(data, 2)
+
+
+def battery_status_byte(status: int) -> tuple[int, str]:
+    """Decode DualSense status byte: low nibble capacity 0..10, high nibble state."""
+    status = int(status) & 0xFF
+    level = status & 0x0F
+    state = status >> 4
+    if state == 0x2:
+        return 100, 'full'
+    if state == 0x0:
+        return min(level * 10 + 5, 100), 'discharging'
+    if state == 0x1:
+        return min(level * 10 + 5, 100), 'charging'
+    if state in (0xA, 0xB):
+        return 0, 'not_charging'
+    return 0, 'unknown'
+
+
+def battery(report, offset: int | None = None, bt: bool | None = None) -> tuple[int, str]:
+    """Parse battery from a report (USB byte 53, BT byte 54) or a raw status byte."""
+    if isinstance(report, int):
+        return battery_status_byte(report)
+    data = bytes(report)
+    if offset is None:
+        if bt is None:
+            bt = data[:1] == bytes((BT_INPUT_ID,)) or len(data) == BT_INPUT_SIZE
+        offset = 54 if bt else 53
+    if len(data) <= offset:
+        raise ValueError('input report is too short for battery status')
+    return battery_status_byte(data[offset])

@@ -1,0 +1,972 @@
+"""ALSA and PipeWire audio helpers for DualSense on Linux.
+
+This module intentionally depends only on numpy + the Python standard library
+(plus the system libasound.so.2 loaded with ctypes for direct ALSA playback).
+"""
+from __future__ import annotations
+
+import ctypes
+import glob
+import json
+import os
+import re
+import select
+import subprocess
+import time
+
+import numpy as np
+
+DS_VENDOR = 0x054C
+DS_PRODUCTS = (0x0CE6, 0x0DF2)
+
+PROC_ASOUND_CARDS = '/proc/asound/cards'
+SYS_SOUND = '/sys/class/sound'
+
+RATE = 48000
+CHANNELS = 4
+
+# ALSA enum values (stable ABI).
+SND_PCM_STREAM_PLAYBACK = 0
+SND_PCM_ACCESS_RW_INTERLEAVED = 3
+SND_PCM_FORMAT_S16_LE = 2
+
+_EPIPE = -32
+_ESTRPIPE = -86
+
+
+class AudioError(RuntimeError):
+    """Audio subsystem error with a user-facing message."""
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+def _read_text(path):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def _parse_proc_asound_cards(path=None):
+    """Parse /proc/asound/cards into {index: info-dict}."""
+    path = path or PROC_ASOUND_CARDS
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+    cards = {}
+    current = None
+    header = re.compile(r'^\s*(\d+)\s+\[([^\]]*)\]\s*:\s*(.*)$')
+    for line in lines:
+        m = header.match(line)
+        if m:
+            idx = int(m.group(1))
+            card_id = m.group(2).strip()
+            rest = m.group(3).strip()
+            driver, name = rest, rest
+            if ' - ' in rest:
+                driver, name = rest.split(' - ', 1)
+            current = {
+                'index': idx,
+                'id': card_id,
+                'driver': driver.strip(),
+                'name': name.strip(),
+                'longname': '',
+                'bus': None,
+            }
+            cards[idx] = current
+        elif current is not None and line.strip():
+            cont = line.strip()
+            current['longname'] = cont
+            if ' at usb-' in cont.lower() or 'usb' in current['driver'].lower():
+                current['bus'] = 'usb'
+            elif 'bluetooth' in cont.lower() or 'bt' in cont.lower():
+                current['bus'] = 'bt'
+    for c in cards.values():
+        if c['bus'] is None:
+            txt = ' '.join((c.get('driver', ''), c.get('name', ''),
+                            c.get('longname', ''))).lower()
+            if 'usb' in txt or 'vhci' in txt:
+                c['bus'] = 'usb'
+            elif 'bluetooth' in txt or 'btusb' in txt:
+                c['bus'] = 'bt'
+            else:
+                c['bus'] = 'unknown'
+    return cards
+
+
+def _usb_ids_for_card(card_dir):
+    """Return (vendor, product, device_path) by walking up sysfs from card device."""
+    device = os.path.join(card_dir, 'device')
+    if not os.path.exists(device):
+        return None
+    p = os.path.realpath(device)
+    for _ in range(10):
+        vendor = _read_text(os.path.join(p, 'idVendor'))
+        product = _read_text(os.path.join(p, 'idProduct'))
+        if vendor and product:
+            try:
+                return int(vendor, 16), int(product, 16), p
+            except ValueError:
+                return None
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return None
+
+
+def list_dualsense_cards(asound_cards=None, sys_sound=None):
+    """Return info dicts for all ALSA cards that are USB DualSense devices."""
+    asound_path = asound_cards or PROC_ASOUND_CARDS
+    sys_root = sys_sound or SYS_SOUND
+    proc_cards = _parse_proc_asound_cards(asound_path)
+    found = []
+    for card_dir in sorted(glob.glob(os.path.join(sys_root, 'card*'))):
+        base = os.path.basename(card_dir)
+        m = re.match(r'card(\d+)$', base)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        pinfo = proc_cards.get(idx, {})
+        ids = _usb_ids_for_card(card_dir)
+        if ids is not None:
+            vendor, product, devpath = ids
+            if vendor != DS_VENDOR or product not in DS_PRODUCTS:
+                continue
+            name = pinfo.get('name') or _read_text(
+                os.path.join(devpath, 'product')) or pinfo.get('id', '')
+            bus = pinfo.get('bus') or 'usb'
+            device_path = devpath
+        else:
+            # Some virtual/test setups expose the card in /proc/asound/cards
+            # (name contains DualSense) but without USB id sysfs files.
+            cid = _read_text(os.path.join(card_dir, 'id')) or pinfo.get('id', '')
+            name = pinfo.get('name', '')
+            longname = pinfo.get('longname', '')
+            blob = ' '.join((cid, name, longname)).lower()
+            if 'dualsense' not in blob:
+                continue
+            vendor = DS_VENDOR
+            product = 0x0DF2 if 'edge' in blob else 0x0CE6
+            bus = pinfo.get('bus') or 'usb'
+            device_path = os.path.join(card_dir, 'device')
+
+        cid = _read_text(os.path.join(card_dir, 'id')) or pinfo.get('id', '')
+        if not name and proc_cards.get(idx):
+            name = proc_cards[idx].get('name', '')
+        found.append({
+            'index': idx,
+            'id': cid,
+            'name': name,
+            'vendor': vendor,
+            'product': product,
+            'bus': bus,
+            'is_edge': product == 0x0DF2,
+            'sysfs': card_dir,
+            'device_path': device_path,
+            'longname': pinfo.get('longname', ''),
+            'driver': pinfo.get('driver', ''),
+        })
+    return found
+
+
+def find_dualsense_card(predicate=None, prefer_bus=None, prefer_name=None,
+                        asound_cards=None, sys_sound=None):
+    """Return the ALSA card index for a connected DualSense.
+
+    Optional predicate/prefer_bus/prefer_name narrow the choice when several
+    DualSense cards exist (a match is preferred, not strictly required).
+    """
+    cards = list_dualsense_cards(asound_cards=asound_cards, sys_sound=sys_sound)
+    if not cards:
+        raise AudioError(
+            'No DualSense ALSA card found (expected USB vendor 054c with '
+            'product 0ce6/0df2 in /proc/asound/cards and /sys/class/sound)')
+
+    def _preferred(items):
+        out = list(items)
+        if callable(predicate):
+            prefs = [c for c in out if predicate(c)]
+            if prefs:
+                out = prefs
+        if prefer_bus:
+            prefs = [c for c in out if str(c.get('bus', '')).lower() == prefer_bus.lower()]
+            if prefs:
+                out = prefs
+        if prefer_name:
+            needle = prefer_name.lower()
+            prefs = [c for c in out
+                     if needle in (str(c.get('name', '')) + ' ' +
+                                   str(c.get('id', '')) + ' ' +
+                                   str(c.get('longname', ''))).lower()]
+            if prefs:
+                out = prefs
+        return out
+
+    cards = _preferred(cards)
+    cards.sort(key=lambda c: c['index'])
+    return cards[0]['index']
+
+
+# ---------------------------------------------------------------------------
+# Direct ALSA 4-channel output
+# ---------------------------------------------------------------------------
+
+_ALSA_LIB = None
+
+
+def _load_alsa():
+    global _ALSA_LIB
+    if _ALSA_LIB is not None:
+        return _ALSA_LIB
+    try:
+        lib = ctypes.CDLL('libasound.so.2')
+    except OSError as exc:
+        raise AudioError(f'Cannot load libasound.so.2: {exc}') from exc
+    lib.snd_pcm_open.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p,
+        ctypes.c_int, ctypes.c_int]
+    lib.snd_pcm_open.restype = ctypes.c_int
+    lib.snd_pcm_set_params.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+    lib.snd_pcm_set_params.restype = ctypes.c_int
+    lib.snd_pcm_writei.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+    lib.snd_pcm_writei.restype = ctypes.c_long
+    lib.snd_pcm_recover.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.snd_pcm_recover.restype = ctypes.c_int
+    lib.snd_pcm_drain.argtypes = [ctypes.c_void_p]
+    lib.snd_pcm_drain.restype = ctypes.c_int
+    lib.snd_pcm_drop.argtypes = [ctypes.c_void_p]
+    lib.snd_pcm_drop.restype = ctypes.c_int
+    lib.snd_pcm_close.argtypes = [ctypes.c_void_p]
+    lib.snd_pcm_close.restype = ctypes.c_int
+    if hasattr(lib, 'snd_strerror'):
+        lib.snd_strerror.argtypes = [ctypes.c_int]
+        lib.snd_strerror.restype = ctypes.c_char_p
+    _ALSA_LIB = lib
+    return lib
+
+
+def _alsa_strerror(lib, code):
+    try:
+        if hasattr(lib, 'snd_strerror'):
+            s = lib.snd_strerror(int(code))
+            if s:
+                return s.decode('utf-8', 'replace')
+    except Exception:
+        pass
+    return f'error {code}'
+
+
+def float32_to_s16(frames, channels=CHANNELS):
+    """Clip float32 audio in [-1, 1] and convert to interleaved int16."""
+    arr = np.asarray(frames)
+    if arr.ndim != 2 or arr.shape[1] != channels:
+        raise ValueError(
+            f'expected float array shape (n, {channels}), got {arr.shape}')
+    arr = arr.astype(np.float32, copy=False)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    clipped = np.clip(arr, -1.0, 1.0)
+    # Asymmetric s16 mapping: -1.0 -> -32768, +1.0 -> +32767.
+    scaled = np.where(clipped <= -1.0, -32768.0, np.rint(clipped * 32767.0))
+    return np.ascontiguousarray(scaled.astype(np.int16))
+
+
+class AlsaOut:
+    """4-channel 48 kHz S16_LE playback direct to hw:<card>,0."""
+
+    def __init__(self, card=None, device=0, rate=RATE, channels=CHANNELS,
+                 latency_us=20000):
+        self.card = card
+        self.device = int(device)
+        self.rate = int(rate)
+        self.channels = int(channels)
+        self.latency_us = int(latency_us)
+        self._lib = None
+        self._pcm = None
+
+    @property
+    def is_open(self):
+        return self._pcm is not None
+
+    @property
+    def pcm_name(self):
+        card = self.card if self.card is not None else '?'
+        return f'hw:{card},{self.device}'
+
+    @staticmethod
+    def floats_to_s16(frames, channels=CHANNELS):
+        return float32_to_s16(frames, channels=channels)
+
+    def open(self):
+        if self._pcm is not None:
+            return self
+        if self.card is None:
+            self.card = find_dualsense_card(prefer_bus='usb')
+        lib = _load_alsa()
+        pcm = ctypes.c_void_p()
+        name = f'hw:{self.card},{self.device}'.encode()
+        rc = lib.snd_pcm_open(ctypes.byref(pcm), name,
+                              SND_PCM_STREAM_PLAYBACK, 0)
+        if rc < 0:
+            raise AudioError(
+                f'cannot open ALSA playback device {name.decode()}: '
+                f'{_alsa_strerror(lib, rc)} (code {rc}); '
+                f'device may be busy or in use by PipeWire')
+        rc = lib.snd_pcm_set_params(
+            pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
+            self.channels, self.rate, 1, self.latency_us)
+        if rc < 0:
+            msg = _alsa_strerror(lib, rc)
+            lib.snd_pcm_close(pcm)
+            raise AudioError(
+                f'cannot configure ALSA device {name.decode()} '
+                f'({self.channels}ch {self.rate}Hz S16_LE): {msg} (code {rc})')
+        self._lib = lib
+        self._pcm = pcm
+        return self
+
+    def _write_all(self, arr):
+        if self._pcm is None:
+            raise AudioError('AlsaOut is not open; call open() first')
+        lib = self._lib
+        pcm = self._pcm
+        total = int(arr.shape[0])
+        offset = 0
+        stalls = 0
+        while offset < total:
+            chunk = arr[offset:]
+            ptr = chunk.ctypes.data_as(ctypes.c_void_p)
+            n = lib.snd_pcm_writei(pcm, ptr, chunk.shape[0])
+            if n < 0:
+                err = int(n)
+                rec = lib.snd_pcm_recover(pcm, err, 1)
+                if rec < 0:
+                    raise AudioError(
+                        f'ALSA write failed on {self.pcm_name}: '
+                        f'{_alsa_strerror(lib, err)} (code {err}); '
+                        f'recover failed: {_alsa_strerror(lib, rec)}')
+                stalls += 1
+                if stalls > 100:
+                    raise AudioError(
+                        f'ALSA write failed repeatedly on {self.pcm_name}: '
+                        f'{_alsa_strerror(lib, err)} (code {err})')
+                continue
+            if n == 0:
+                stalls += 1
+                if stalls > 100:
+                    raise AudioError(
+                        f'ALSA write made no progress on {self.pcm_name}')
+                time.sleep(0.001)
+                continue
+            offset += int(n)
+            stalls = 0
+
+    def write_interleaved(self, frames):
+        arr = np.asarray(frames)
+        if arr.ndim != 2 or arr.shape[1] != self.channels:
+            raise ValueError(
+                f'expected int16 array shape (n, {self.channels}), got {arr.shape}')
+        if arr.dtype != np.int16:
+            arr = arr.astype(np.int16)
+        arr = np.ascontiguousarray(arr)
+        if arr.shape[0] == 0:
+            return
+        self._write_all(arr)
+
+    def write_floats(self, frames):
+        arr = np.asarray(frames)
+        if arr.ndim != 2 or arr.shape[1] != self.channels:
+            raise ValueError(
+                f'expected float array shape (n, {self.channels}), got {arr.shape}')
+        s16 = float32_to_s16(arr, channels=self.channels)
+        self.write_interleaved(s16)
+
+    def close(self):
+        pcm = self._pcm
+        lib = self._lib
+        self._pcm = None
+        self._lib = None
+        if pcm is None:
+            return
+        try:
+            if lib is not None:
+                # Let the small ring buffer finish (e.g. short haptic burst)
+                # then close. Tolerate errors if the device disappeared.
+                lib.snd_pcm_drain(pcm)
+                lib.snd_pcm_close(pcm)
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+# ---------------------------------------------------------------------------
+# PulseAudio/PipeWire helper subprocesses
+# ---------------------------------------------------------------------------
+
+def _run_cmd(cmd, timeout=3.0, **kwargs):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, **kwargs)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, '', f'{cmd[0]}: not found'
+    except subprocess.TimeoutExpired:
+        return 124, '', f'{cmd[0]}: timed out'
+    except OSError as exc:
+        return 1, '', str(exc)
+
+
+def pactl_default_sink():
+    rc, out, _ = _run_cmd(['pactl', 'get-default-sink'], timeout=2.0)
+    if rc == 0 and out.strip():
+        return out.strip().splitlines()[0].strip()
+    rc, out, _ = _run_cmd(['pactl', 'info'], timeout=2.0)
+    if rc == 0:
+        for line in out.splitlines():
+            if line.startswith('Default Sink:'):
+                return line.split(':', 1)[1].strip()
+    rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'], timeout=2.0)
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split('\t')
+            if len(parts) >= 2:
+                return parts[1]
+    return None
+
+
+def resolve_monitor_source(sink=None, source=None):
+    if source:
+        return source
+    if sink:
+        return sink if sink.endswith('.monitor') else sink + '.monitor'
+    default_sink = pactl_default_sink()
+    if not default_sink:
+        raise AudioError(
+            'Cannot determine default PulseAudio/PipeWire sink for MonitorTap; '
+            'pass sink= or source= explicitly')
+    return default_sink if default_sink.endswith('.monitor') else default_sink + '.monitor'
+
+
+def _looks_like_dualsense(text):
+    t = (text or '').lower()
+    if 'dualsense' in t:
+        return True
+    # Also catch generic Controller cards that carry the Sony USB id.
+    if '054c' in t and ('0ce6' in t or '0df2' in t):
+        return True
+    return False
+
+
+def _endpoint_text(item):
+    props = item.get('properties') or {}
+    bits = [str(item.get('name', '')), str(item.get('description', ''))]
+    for key in ('device.description', 'device.product.name',
+                'device.name', 'alsa.card_name', 'alsa.long_card_name',
+                'node.description', 'node.name', 'api.alsa.card.name',
+                'device.vendor.id', 'device.product.id'):
+        v = props.get(key)
+        if v:
+            bits.append(str(v))
+    return ' '.join(bits)
+
+
+def _list_dualsense_endpoints_pactl():
+    result = {'cards': [], 'sinks': [], 'sources': []}
+    for kind, cmd in (
+            ('cards', ['pactl', '-f', 'json', 'list', 'cards']),
+            ('sinks', ['pactl', '-f', 'json', 'list', 'sinks']),
+            ('sources', ['pactl', '-f', 'json', 'list', 'sources'])):
+        rc, out, _ = _run_cmd(cmd, timeout=3.0)
+        if rc != 0:
+            raise AudioError(f'pactl failed for {kind}: rc={rc}')
+        try:
+            data = json.loads(out)
+        except Exception as exc:
+            raise AudioError(f'cannot parse pactl JSON for {kind}: {exc}') from exc
+        for item in data:
+            if not _looks_like_dualsense(_endpoint_text(item)):
+                continue
+            props = item.get('properties') or {}
+            entry = {
+                'index': item.get('index'),
+                'name': item.get('name', ''),
+                'description': item.get('description', '')
+                               or props.get('device.description', ''),
+                'properties': props,
+            }
+            if kind == 'sinks':
+                entry['monitor'] = entry['name'] + '.monitor'
+            elif kind == 'sources':
+                entry['is_monitor'] = (
+                    entry['name'].endswith('.monitor')
+                    or str(props.get('device.class', '')) == 'monitor')
+            result[kind].append(entry)
+    return result
+
+
+def _list_dualsense_endpoints_pwdump():
+    result = {'cards': [], 'sinks': [], 'sources': []}
+    rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
+    if rc != 0:
+        raise AudioError(f'pw-dump failed: rc={rc}')
+    try:
+        data = json.loads(out)
+    except Exception as exc:
+        raise AudioError(f'cannot parse pw-dump JSON: {exc}') from exc
+    for obj in data:
+        otype = str(obj.get('type', ''))
+        info = obj.get('info') or {}
+        props = info.get('props') or {}
+        name = str(props.get('node.name', ''))
+        desc = str(props.get('node.description', '')
+                   or props.get('device.description', ''))
+        blob = ' '.join(str(props.get(k, '')) for k in (
+            'node.name', 'node.description', 'device.description',
+            'device.name', 'device.product.name', 'api.alsa.card.name',
+            'device.vendor.id', 'device.product.id'))
+        if not _looks_like_dualsense(blob):
+            continue
+        media_class = str(props.get('media.class', ''))
+        if otype == 'PipeWire:Interface:Node':
+            if media_class == 'Audio/Sink':
+                result['sinks'].append({
+                    'index': obj.get('id'), 'name': name,
+                    'description': desc, 'properties': props,
+                    'monitor': name + '.monitor' if name else ''})
+            elif media_class == 'Audio/Source':
+                result['sources'].append({
+                    'index': obj.get('id'), 'name': name,
+                    'description': desc, 'properties': props,
+                    'is_monitor': name.endswith('.monitor')})
+        elif otype in ('PipeWire:Interface:Device', 'PipeWire:Interface:Card'):
+            result['cards'].append({
+                'index': obj.get('id'), 'name': name or str(props.get('device.name', '')),
+                'description': desc, 'properties': props})
+    return result
+
+
+def list_dualsense_endpoints(use_pw_dump_fallback=True):
+    """List PipeWire/Pulse cards, sinks and sources matching DualSense.
+
+    Returns {'cards': [...], 'sinks': [...], 'sources': [...]} where each
+    entry includes the PipeWire node name (ready for MonitorTap / MicBridge).
+    """
+    try:
+        return _list_dualsense_endpoints_pactl()
+    except AudioError:
+        if use_pw_dump_fallback:
+            return _list_dualsense_endpoints_pwdump()
+        raise
+
+
+def find_dualsense_source(prefer_default=True):
+    """Find the DualSense microphone source node name, or None."""
+    candidates = []
+    try:
+        eps = list_dualsense_endpoints()
+        for src in eps.get('sources', []):
+            name = src.get('name', '')
+            if not name or src.get('is_monitor') or name.endswith('.monitor'):
+                continue
+            if name.startswith('ds5-mic-dn'):
+                continue
+            candidates.append(name)
+    except AudioError:
+        pass
+    if not candidates:
+        rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sources'], timeout=2.0)
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.split('\t')
+                name = parts[1] if len(parts) >= 2 else ''
+                if not name or name.endswith('.monitor') or name.startswith('ds5-mic-dn'):
+                    continue
+                low = (line + ' ' + name).lower()
+                if 'dualsense' in low or 'controller' in low:
+                    candidates.append(name)
+    if not candidates:
+        return None
+    if prefer_default:
+        rc, out, _ = _run_cmd(['pactl', 'get-default-source'], timeout=2.0)
+        if rc == 0:
+            default = out.strip().splitlines()[0].strip() if out.strip() else ''
+            if default in candidates:
+                return default
+    return candidates[0]
+
+
+def find_source_for_card(card_id):
+    """PipeWire source node name whose ALSA device is hw:<card_id> (e.g. Controller_1)."""
+    if not card_id:
+        return None
+    rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except Exception:
+        return None
+    want = {f'hw:{card_id}', f'plughw:{card_id}'}
+    for obj in data:
+        if obj.get('type') != 'PipeWire:Interface:Node':
+            continue
+        props = (obj.get('info') or {}).get('props') or {}
+        if props.get('media.class') != 'Audio/Source':
+            continue
+        if str(props.get('api.alsa.path', '')) in want:
+            return str(props.get('node.name', ''))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# MonitorTap
+# ---------------------------------------------------------------------------
+
+class MonitorTap:
+    """Capture system/game monitor audio via parec (with pw-cat fallback)."""
+
+    def __init__(self, sink=None, source=None, rate=48000, channels=2,
+                 backend='auto', fallback=True):
+        if source and sink:
+            raise ValueError('pass either sink or source, not both')
+        self.sink = sink
+        self.rate = int(rate)
+        self.channels = int(channels)
+        self.backend = backend
+        self.fallback = bool(fallback)
+        if source:
+            self.source = source
+        elif sink:
+            self.source = sink if sink.endswith('.monitor') else sink + '.monitor'
+        else:
+            self.source = None
+        self._proc = None
+        self._out_fd = None
+        self._buf = bytearray()
+        self._active_backend = None
+        self._last_error = None
+
+    @property
+    def active(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def _spawn_parec(self, source):
+        cmd = [
+            'parec', '--raw', '--format=float32le',
+            f'--rate={self.rate}', f'--channels={self.channels}',
+            f'--device={source}',
+            '--latency-msec=20', '--process-time-msec=10',
+        ]
+        return subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0)
+
+    def _spawn_pwcat(self, source):
+        cmd = [
+            'pw-cat', '--record', '--raw', '--format=f32',
+            f'--rate={self.rate}', f'--channels={self.channels}',
+            f'--target={source}', '-',
+        ]
+        return subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0)
+
+    def _setup_proc(self, proc, backend):
+        self._proc = proc
+        self._out_fd = proc.stdout.fileno()
+        os.set_blocking(self._out_fd, False)
+        self._active_backend = backend
+        self._buf.clear()
+
+    def start(self):
+        if self._proc is not None:
+            return self
+        source = self.source or resolve_monitor_source(sink=self.sink)
+        self.source = source
+        errors = []
+        use_parec = self.backend in ('auto', 'parec')
+        use_pwcat = self.backend in ('auto', 'pwcat', 'pw-cat')
+        if use_parec:
+            try:
+                proc = self._spawn_parec(source)
+            except (FileNotFoundError, OSError) as exc:
+                errors.append(f'parec: {exc}')
+                proc = None
+            if proc is not None:
+                # Give parec a brief moment to fail fast on a bad device.
+                time.sleep(0.05)
+                rc = proc.poll()
+                if rc is None:
+                    self._setup_proc(proc, 'parec')
+                    return self
+                errors.append(f'parec exited with rc={rc}')
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                if self.backend == 'parec':
+                    raise AudioError(
+                        f'MonitorTap: parec failed for {source}: '
+                        f'{"; ".join(errors)}')
+        if use_pwcat:
+            try:
+                proc = self._spawn_pwcat(source)
+            except (FileNotFoundError, OSError) as exc:
+                errors.append(f'pw-cat: {exc}')
+                proc = None
+            if proc is not None:
+                time.sleep(0.05)
+                rc = proc.poll()
+                if rc is None:
+                    self._setup_proc(proc, 'pwcat')
+                    return self
+                errors.append(f'pw-cat exited with rc={rc}')
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+        self._last_error = '; '.join(errors) if errors else 'no capture backend'
+        raise AudioError(
+            f'MonitorTap: cannot capture monitor source {source}: {self._last_error}')
+
+    def _maybe_fallback(self):
+        if (self._active_backend == 'parec' and self.fallback
+                and self.backend == 'auto' and self.source):
+            proc = self._proc
+            if proc is not None and proc.poll() is not None and not self._buf:
+                try:
+                    new_proc = self._spawn_pwcat(self.source)
+                    time.sleep(0.02)
+                    if new_proc.poll() is None:
+                        self._close_proc()
+                        self._setup_proc(new_proc, 'pwcat')
+                        return True
+                    new_proc.kill()
+                except Exception:
+                    pass
+        return False
+
+    def read(self, n_frames, timeout=0.1):
+        """Read n_frames of float32 stereo (n, 2); zero-pads on timeout."""
+        n_frames = int(n_frames)
+        if n_frames <= 0:
+            return np.zeros((0, self.channels), dtype=np.float32)
+        if self._proc is None:
+            raise AudioError('MonitorTap is not started; call start() first')
+        frame_bytes = self.channels * 4
+        need = n_frames * frame_bytes
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        got_eof = False
+        while len(self._buf) < need:
+            fd = self._out_fd
+            if fd is None:
+                break
+            if deadline is None:
+                wait = 0.1
+            else:
+                wait = deadline - time.monotonic()
+                if wait < 0:
+                    wait = 0.0
+            try:
+                ready, _, _ = select.select([fd], [], [], wait)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                if self._proc.poll() is not None:
+                    if not self._maybe_fallback():
+                        break
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                got_eof = True
+                if self._maybe_fallback():
+                    continue
+                break
+            self._buf.extend(chunk)
+            if deadline is not None and time.monotonic() >= deadline and len(self._buf) >= need:
+                break
+        if got_eof and self._maybe_fallback():
+            # Try to satisfy the request from the fallback backend.
+            return self.read(n_frames, timeout=max(0.05, (deadline or time.monotonic()) - time.monotonic()))
+
+        avail = min(n_frames, len(self._buf) // frame_bytes)
+        take = avail * frame_bytes
+        raw = bytes(self._buf[:take])
+        del self._buf[:take]
+        if avail:
+            frames = np.frombuffer(raw, dtype='<f4').reshape(avail, self.channels)
+            frames = frames.astype(np.float32, copy=True)
+        else:
+            frames = np.zeros((0, self.channels), dtype=np.float32)
+        if avail < n_frames:
+            pad = np.zeros((n_frames - avail, self.channels), dtype=np.float32)
+            frames = np.concatenate((frames, pad), axis=0) if avail else pad
+        return frames
+
+    def _close_proc(self):
+        proc = self._proc
+        self._proc = None
+        self._out_fd = None
+        if proc is None:
+            return
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def close(self):
+        self._close_proc()
+        self._buf.clear()
+        self._active_backend = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+# ---------------------------------------------------------------------------
+# PipeWire runtime virtual sink helpers (used by MicBridge)
+# ---------------------------------------------------------------------------
+
+def pw_node_id_by_name(name, timeout=3.0):
+    """Find a PipeWire global node id by node.name (via pw-cli ls Node)."""
+    rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=timeout)
+    if rc == 0 and out:
+        cur_id = None
+        for line in out.splitlines():
+            m = re.match(r'^\s*id\s+(\d+)\s*,', line)
+            if m:
+                cur_id = int(m.group(1))
+                continue
+            m = re.search(r'node\.name\s*=\s*"([^"]*)"', line)
+            if m and cur_id is not None and m.group(1) == name:
+                return cur_id
+    # Fallback: pw-dump JSON (slower but authoritative).
+    rc, out, _ = _run_cmd(['pw-dump'], timeout=timeout + 2.0)
+    if rc == 0:
+        try:
+            data = json.loads(out)
+            for obj in data:
+                props = (obj.get('info') or {}).get('props') or {}
+                if props.get('node.name') == name:
+                    return int(obj.get('id')) if obj.get('id') is not None else None
+        except Exception:
+            pass
+    return None
+
+
+def create_null_sink(name, description=None, channels=2, timeout=3.0):
+    """Create a runtime PipeWire null Audio/Sink and return its node id.
+
+    Uses pw-cli create-node adapter with a null-audio-sink factory and
+    object.linger=true so the node survives the pw-cli client disconnecting.
+    """
+    # Remove a stale node with the exact same name first.
+    existing = pw_node_id_by_name(name, timeout=timeout)
+    if existing is not None:
+        destroy_pw_node(existing, timeout=timeout)
+
+    desc_part = ''
+    if description:
+        safe = str(description).replace('"', '\\"')
+        desc_part = f' node.description="{safe}"'
+    position = 'FL FR' if int(channels) == 2 else ' '.join(
+        ['FL', 'FR'] + [f'AUX{i}' for i in range(int(channels) - 2)])
+    cmd = (
+        'create-node adapter { '
+        'factory.name=support.null-audio-sink '
+        f'node.name={name} '
+        'media.class=Audio/Sink '
+        f'audio.position=[{position}]'
+        f'{desc_part} '
+        'object.linger=true }\nquit\n'
+    )
+    try:
+        p = subprocess.run(['pw-cli'], input=cmd, text=True,
+                           capture_output=True, timeout=timeout + 2.0)
+    except FileNotFoundError as exc:
+        raise AudioError('pw-cli not found; cannot create virtual sink') from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AudioError('pw-cli timed out creating virtual sink') from exc
+    if p.returncode != 0:
+        raise AudioError(
+            f'pw-cli create-node failed (rc={p.returncode}): '
+            f'{(p.stderr or p.stdout).strip()}')
+
+    deadline = time.monotonic() + timeout
+    node_id = None
+    sink_listed = False
+    while time.monotonic() < deadline:
+        node_id = pw_node_id_by_name(name, timeout=1.0)
+        if node_id is not None:
+            rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'], timeout=1.0)
+            if rc == 0 and any(
+                    len(line.split('\t')) >= 2 and line.split('\t')[1] == name
+                    for line in out.splitlines()):
+                sink_listed = True
+                break
+        time.sleep(0.05)
+    if node_id is None or not sink_listed:
+        if node_id is not None:
+            destroy_pw_node(node_id, timeout=timeout)
+        raise AudioError(
+            f'virtual sink {name} did not appear in PipeWire/Pulse '
+            f'(node_id={node_id})')
+    return node_id
+
+
+def destroy_pw_node(node_id, timeout=3.0):
+    if node_id is None:
+        return False
+    try:
+        subprocess.run(['pw-cli', 'destroy', str(int(node_id))],
+                       capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=1.0)
+        if rc == 0 and not re.search(
+                rf'^\s*id\s+{int(node_id)}\s*,', out, re.MULTILINE):
+            return True
+        time.sleep(0.05)
+    return False
