@@ -29,8 +29,19 @@ DEFAULT_SINK_NAME = 'ds5-mic-dn'
 class MicDenoise:
     """Realtime spectral-gate noise reducer for mono float32 audio."""
 
+    GATE_MIN_DB = -80.0
+    GATE_MAX_DB = -10.0
+    GATE_DISABLE_DB = -79.0
+    GATE_HYSTERESIS_DB = 3.0
+    GATE_ATTACK_MS = 5.0
+    GATE_RELEASE_MS = 120.0
+    GATE_HOLD_MS = 150.0
+    GATE_WINDOW_MS = 10.0
+    GATE_FLOOR_DB = -60.0
+
     def __init__(self, strength=0.5, enabled=True, highpass=True,
-                 sample_rate=RATE, frame_size=480, hop_size=None):
+                 sample_rate=RATE, frame_size=480, hop_size=None,
+                 threshold_db=-38.0):
         self.sample_rate = int(sample_rate)
         self.frame_size = int(frame_size)
         self.hop_size = int(hop_size) if hop_size is not None else self.frame_size // 2
@@ -63,7 +74,28 @@ class MicDenoise:
         self._floor_db = -24.0
         self._floor_lin = 10.0 ** (self._floor_db / 20.0)
         self._ring_len = 100  # 1 second of 10 ms frames
+        # Loudness gate setup.
+        self._gate_window_samples = max(
+            1, int(round(self.GATE_WINDOW_MS * 0.001 * self.sample_rate)))
+        self._gate_hold_samples = self.GATE_HOLD_MS * 0.001 * self.sample_rate
+        self._gate_floor_lin = 10.0 ** (self.GATE_FLOOR_DB / 20.0)
+        attack_coef = np.exp(
+            -1.0 / (self.GATE_ATTACK_MS * 0.001 * self.sample_rate))
+        release_coef = np.exp(
+            -1.0 / (self.GATE_RELEASE_MS * 0.001 * self.sample_rate))
+        self._gate_attack_curve = attack_coef ** np.arange(
+            1, self.hop_size + 1, dtype=np.float64)
+        self._gate_release_curve = release_coef ** np.arange(
+            1, self.hop_size + 1, dtype=np.float64)
+        self._gate_attack_coef = float(attack_coef)
+        self._gate_release_coef = float(release_coef)
+        self._threshold_db = -45.0
+        self._gate_enabled = False
+        self._gate_open_db = -42.0
+        self._gate_close_db = -48.0
+        self._reset_gate_state()
         self.set_strength(strength)
+        self.set_threshold_db(threshold_db)
         self._reset_state()
 
     # -- public control ----------------------------------------------------
@@ -94,7 +126,39 @@ class MicDenoise:
     def enabled(self):
         return self._enabled
 
+    def set_threshold_db(self, threshold_db):
+        t = float(threshold_db)
+        if not np.isfinite(t):
+            raise ValueError('threshold_db must be finite')
+        if t < self.GATE_MIN_DB:
+            t = self.GATE_MIN_DB
+        elif t > self.GATE_MAX_DB:
+            t = self.GATE_MAX_DB
+        was_disabled = not self._gate_enabled
+        self._threshold_db = t
+        self._gate_enabled = t > self.GATE_DISABLE_DB
+        self._gate_open_db = t + self.GATE_HYSTERESIS_DB
+        self._gate_close_db = t - self.GATE_HYSTERESIS_DB
+        if was_disabled != (not self._gate_enabled):
+            self._reset_gate_state()
+        return self
+
+    @property
+    def threshold_db(self):
+        return self._threshold_db
+
+    @property
+    def gate_enabled(self):
+        return self._gate_enabled
+
     # -- internal state ----------------------------------------------------
+    def _reset_gate_state(self):
+        self._gate_hist = np.zeros(
+            self._gate_window_samples, dtype=np.float64)
+        self._gate_open = False
+        self._gate_gain = self._gate_floor_lin
+        self._gate_hold = 0.0
+
     def _reset_state(self):
         self._in_prev = np.zeros(self.hop_size, dtype=np.float64)
         self._ola = np.zeros(self.frame_size, dtype=np.float64)
@@ -108,6 +172,7 @@ class MicDenoise:
         self._warmup = 0
         self._hp_z1 = 0.0
         self._hp_z2 = 0.0
+        self._reset_gate_state()
 
     @staticmethod
     def _median_filter(x, k=11):
@@ -196,6 +261,52 @@ class MicDenoise:
         y = np.fft.irfft(Y, n=self.frame_size) * self._window
         return y
 
+    def _apply_gate(self, block):
+        if not self._gate_enabled:
+            return block
+        x = np.asarray(block, dtype=np.float64)
+        n = x.size
+        if n == 0:
+            return block
+        # Short-time RMS over a ~10 ms sliding window (pre-gate so that
+        # muting cannot latch the detector closed).
+        hist = np.concatenate((self._gate_hist, x))
+        if hist.size > self._gate_window_samples:
+            hist = hist[-self._gate_window_samples:]
+        self._gate_hist = hist
+        rms = float(np.sqrt(np.mean(hist * hist)))
+        level_db = 20.0 * np.log10(rms + 1e-12)
+
+        if self._gate_open:
+            if level_db <= self._gate_close_db:
+                self._gate_hold += n
+                if self._gate_hold >= self._gate_hold_samples:
+                    self._gate_open = False
+            else:
+                self._gate_hold = 0.0
+        else:
+            if level_db >= self._gate_open_db:
+                self._gate_open = True
+                self._gate_hold = 0.0
+
+        target = 1.0 if self._gate_open else self._gate_floor_lin
+        g0 = self._gate_gain
+        if target == 1.0:
+            if n == self._gate_attack_curve.size:
+                curve = self._gate_attack_curve
+            else:
+                curve = self._gate_attack_coef ** np.arange(
+                    1, n + 1, dtype=np.float64)
+        else:
+            if n == self._gate_release_curve.size:
+                curve = self._gate_release_curve
+            else:
+                curve = self._gate_release_coef ** np.arange(
+                    1, n + 1, dtype=np.float64)
+        gains = target + (g0 - target) * curve
+        self._gate_gain = float(gains[-1])
+        return (x * gains).astype(np.float32)
+
     def process(self, block):
         arr = np.asarray(block, dtype=np.float32)
         if arr.ndim == 2 and arr.shape[1] == 1:
@@ -224,7 +335,8 @@ class MicDenoise:
             self._in_prev = new_hop.astype(np.float64)
             y = self._process_frame(frame.astype(np.float64))
             self._ola += y
-            out_chunks.append(self._ola[:self.hop_size].astype(np.float32).copy())
+            hop_out = self._ola[:self.hop_size].astype(np.float32).copy()
+            out_chunks.append(self._apply_gate(hop_out))
             self._ola[:-self.hop_size] = self._ola[self.hop_size:]
             self._ola[-self.hop_size:] = 0.0
 
@@ -244,17 +356,20 @@ class MicDenoise:
             if k:
                 out[:k] = self._out_queue
             self._out_queue = np.zeros(0, dtype=np.float32)
-        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+        np.clip(out, -1.0, 1.0, out=out)
+        return out
 
 
 class MicBridge:
     """Capture DualSense mic -> denoise -> runtime PipeWire virtual sink."""
 
     def __init__(self, source=None, sink_name=DEFAULT_SINK_NAME, strength=0.5,
-                 highpass=True, capture_backend='auto'):
+                 highpass=True, capture_backend='auto', threshold_db=-38.0):
         self.source = source
         self.sink_name = sink_name
-        self.denoise = MicDenoise(strength=strength, highpass=highpass)
+        self.denoise = MicDenoise(strength=strength, highpass=highpass,
+                                  threshold_db=threshold_db)
         self.capture_backend = capture_backend
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -269,6 +384,16 @@ class MicBridge:
         self._in_count = 0
         self._out_count = 0
         self._error = None
+
+    def set_threshold_db(self, threshold_db):
+        with self._lock:
+            self.denoise.set_threshold_db(threshold_db)
+        return self
+
+    @property
+    def threshold_db(self):
+        with self._lock:
+            return self.denoise.threshold_db
 
     # -- process setup -----------------------------------------------------
     def _spawn_capture(self, source):

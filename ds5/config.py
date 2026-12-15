@@ -31,15 +31,15 @@ DEFAULTS = {
     'trig_strength_L': 5, 'trig_strength_R': 5,
     'trig_end_L': 60, 'trig_end_R': 60,
     'trig_freq_L': 20, 'trig_freq_R': 20,
-    # speaker
+    # speaker (hardware route/volume; audio follows the system output device)
     'speaker_enabled': True,
-    'speaker_mode': '关闭',            # 关闭 | 全部游戏声 | 特殊事件
     'speaker_volume': 70,              # 0..100
     'speaker_preamp': 4,               # 0..7
     'speaker_output': '扬声器',        # 扬声器 | 耳机
     # mic
     'mic_denoise': True,
     'mic_denoise_strength': 0.6,       # 0..1
+    'mic_gate_threshold_db': -38.0,    # dBFS, -80 disables the gate
     'mic_gain': 1.0,
     # input shaping
     'stick_dz_L': 0, 'stick_dz_R': 0,  # percent 0..200 (100 = default kernel deadzone)

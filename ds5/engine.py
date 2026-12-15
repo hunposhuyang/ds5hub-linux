@@ -12,7 +12,6 @@ from .device import HidDevice, enumerate_devices, evdev_nodes_for, find_device
 
 RATE = 48000
 HOP = 480
-SPEAKER_MODES = ('关闭', '全部游戏声', '特殊事件')
 
 
 class PadLink:
@@ -89,7 +88,6 @@ class Engine:
         self._dsp_sig = None
         self._gate = None
         self._gate_sig = None
-        self._safety = None
         self._out = None
         self._tap = None
         self._mic = None
@@ -97,7 +95,6 @@ class Engine:
         self._trigger_state = (None, None)
         self._sound_amp = 0.0
         self._levels = {'in_rms': 0.0, 'haptic': 0.0}
-        self._event_gate = None
         self._speaker_sig = None
         self._shaper = None
         self._shaper_sig = None
@@ -271,8 +268,7 @@ class Engine:
                          self.config.get('haptic_style'))
 
     def _make_gate(self):
-        from .gates import GameSoundGate, VoiceGate
-        self._event_gate = GameSoundGate()
+        from .gates import VoiceGate
         if self.config.get('voice_gate'):
             try:
                 self._gate = VoiceGate()
@@ -285,11 +281,8 @@ class Engine:
             self._gate_sig = 'off'
 
     def _setup_pipeline(self, dev):
-        from .safety import SpeakerSafety
         self._make_dsp()
         self._make_gate()
-        self._safety = SpeakerSafety(headset=self.config.get('speaker_output') == '耳机',
-                                     edge=dev.is_edge)
         self._apply_triggers(force=True)
         self._apply_speaker()
         self._open_audio(dev)
@@ -480,6 +473,7 @@ class Engine:
         if self._mic is not None:
             try:
                 self._mic.denoise.set_strength(float(self.config.get('mic_denoise_strength')))
+                self._mic.set_threshold_db(float(self.config.get('mic_gate_threshold_db')))
                 self._mic.denoise.set_enabled(want)
             except Exception:
                 pass
@@ -507,7 +501,9 @@ class Engine:
                     source = find_source_for_card(card.get('id'))
                 except Exception:
                     source = None
-            self._mic = MicBridge(source=source, strength=float(self.config.get('mic_denoise_strength')))
+            self._mic = MicBridge(source=source,
+                                  strength=float(self.config.get('mic_denoise_strength')),
+                                  threshold_db=float(self.config.get('mic_gate_threshold_db')))
             self._mic.start()
             self.status['mic'] = True
         except Exception as exc:
@@ -557,33 +553,18 @@ class Engine:
             wl, wr = wr, wl
         wl = wl * float(self.config.get('grip_left_gain'))
         wr = wr * float(self.config.get('grip_right_gain'))
-        if self._using_pw:
-            comp = 1.0 if self._sink_mute else self._haptic_comp
         self._sound_amp = float(max(tl, tr))
         self._levels['haptic'] = float(max(np.max(np.abs(wl)), np.max(np.abs(wr)))) if len(wl) else 0.0
-        speaker = None
-        mode = self.config.get('speaker_mode')
-        dualsense_is_output = bool(self._sink and self._default_sink == self._sink)
-        if self.config.get('speaker_enabled') and mode != '关闭' and not dualsense_is_output:
-            mono = ((left + right) * 0.5).astype(np.float32)
-            scale = float(self.config.get('speaker_volume')) / 100.0
-            if mode == '特殊事件':
-                g = self._event_gate.gain(left, right) if self._event_gate is not None else 0.0
-                if g > 0.0:
-                    speaker = self._safety.process(mono) * scale * g
-            else:
-                speaker = self._safety.process(mono) * scale
-        self._write_audio(wl, wr, speaker)
+        self._write_audio(wl, wr)
 
-    def _write_audio(self, wl, wr, speaker):
+    def _write_audio(self, wl, wr):
         out = self._out
         if out is None:
             return
         n = len(wl)
+        # Speaker channels stay silent here: the pad speaker is fed only by
+        # the system output stream when the user selects the DualSense sink.
         buf = np.zeros((n, 4), np.float32)
-        if speaker is not None:
-            buf[:, 0] = speaker
-            buf[:, 1] = speaker
         comp = float(getattr(self, '_haptic_comp', 1.0))
         if comp > 1.0:
             buf[:, 2] = np.tanh(np.asarray(wl) * comp)
@@ -659,6 +640,12 @@ class Engine:
         if now >= self._tap_check_at:
             self._tap_check_at = now + 1.0
             self._refresh_tap_if_needed()
+            out = self._out
+            if out is not None:
+                try:
+                    out.ensure_target()
+                except Exception:
+                    pass
         if now >= self._vol_check_at:
             self._vol_check_at = now + 1.0
             self._refresh_sink_volume()

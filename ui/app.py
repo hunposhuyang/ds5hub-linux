@@ -14,7 +14,6 @@ from ds5.engine import Engine  # noqa: E402
 GRIP_PROFILES = ('均衡', '细节丰富', '干净', '细腻')
 TRIGGER_PROFILES = ('均衡冲击', '载具摩擦')
 STYLES = ('标准', '电影', '音乐')
-SPEAKER_MODES = ('关闭', '全部游戏声', '特殊事件')
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
 PRESETS = tuple(triggers.PRESETS.keys())
 RANGES = triggers.RANGES
@@ -242,10 +241,8 @@ class MainWindow(Adw.ApplicationWindow):
         page = self._page()
         g = self._group(
             page, '手柄扬声器',
-            '系统输出设备选「DualSense」时手柄喇叭出声；选其他输出设备时手柄喇叭静音（握把触觉照常）。'
-            '“全部游戏声”是额外把系统默认输出镜像到手柄喇叭，一般不需要开。')
+            '系统输出设备选「DualSense」时手柄喇叭和握把发声；选其他输出设备时手柄喇叭静音（握把触觉照常）。')
         g.add(_switch_row('启用硬件输出', None, self.config, 'speaker_enabled', self._apply))
-        g.add(_combo_row('镜像模式', self.config, 'speaker_mode', SPEAKER_MODES, self._apply))
         g.add(_combo_row('输出', self.config, 'speaker_output', SPEAKER_OUTPUTS, self._apply))
         g.add(_scale_row('音量', self.config, 'speaker_volume', 0, 100, 1, fmt='%d'))
         g.add(_scale_row('前置增益 preamp', self.config, 'speaker_preamp', 0, 7, 1, fmt='%d'))
@@ -256,6 +253,7 @@ class MainWindow(Adw.ApplicationWindow):
         g = self._group(page, '麦克风', '虚拟源 ds5-mic-dn.monitor')
         g.add(_switch_row('降噪', None, self.config, 'mic_denoise', self._apply))
         g.add(_scale_row('降噪强度', self.config, 'mic_denoise_strength', 0.0, 1.0, 0.05))
+        g.add(_scale_row('静音阈值 dBFS（-80 关闭噪声门）', self.config, 'mic_gate_threshold_db', -80.0, -10.0, 1.0, fmt='%d'))
         g.add(_scale_row('增益', self.config, 'mic_gain', 0.0, 4.0, 0.05))
         return page
 
