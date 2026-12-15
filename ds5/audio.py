@@ -970,3 +970,131 @@ def destroy_pw_node(node_id, timeout=3.0):
             return True
         time.sleep(0.05)
     return False
+
+
+# ---------------------------------------------------------------------------
+# PipeWire sink playback (mixed with system output)
+# ---------------------------------------------------------------------------
+
+def find_sink_for_card(card_id):
+    """PipeWire sink node name whose ALSA device is hw:<card_id>."""
+    if not card_id:
+        return None
+    rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except Exception:
+        return None
+    want = {f'hw:{card_id}', f'plughw:{card_id}'}
+    for obj in data:
+        if obj.get('type') != 'PipeWire:Interface:Node':
+            continue
+        props = (obj.get('info') or {}).get('props') or {}
+        if props.get('media.class') != 'Audio/Sink':
+            continue
+        if str(props.get('api.alsa.path', '')) in want:
+            return str(props.get('node.name', ''))
+    return None
+
+
+def sink_volume(sink_name):
+    """(volume 0..1, muted) of a PipeWire sink, or (1.0, False) on failure."""
+    rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', 'sinks'], timeout=3.0)
+    if rc != 0:
+        return 1.0, False
+    try:
+        for item in json.loads(out):
+            if item.get('name') != sink_name:
+                continue
+            vol = 1.0
+            chan = item.get('volume') or {}
+            vals = []
+            for ch in ('front-left', 'front-right', 'rear-left', 'rear-right'):
+                entry = chan.get(ch)
+                if isinstance(entry, dict) and 'value_percent' in entry:
+                    text = str(entry['value_percent']).rstrip('%')
+                    try:
+                        vals.append(float(text) / 100.0)
+                    except ValueError:
+                        pass
+            if vals:
+                vol = max(vals)
+            return vol, bool(item.get('mute'))
+    except Exception:
+        pass
+    return 1.0, False
+
+
+class PwOut:
+    """4-channel 48 kHz S16_LE playback stream into a PipeWire sink.
+
+    Mixing happens in PipeWire, so system audio that the user routes to the
+    DualSense sink lands on channels 1-2 (speaker) while this stream drives
+    channels 3-4 (haptics) of the same 4-channel device.
+    """
+
+    def __init__(self, sink, rate=RATE, channels=CHANNELS, latency_ms=20):
+        self.sink = sink
+        self.rate = int(rate)
+        self.channels = int(channels)
+        self.latency_ms = int(latency_ms)
+        self._proc = None
+        self._broken = False
+
+    @property
+    def is_open(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def pcm_name(self):
+        return f'pw:{self.sink}'
+
+    def open(self):
+        if self._proc is not None:
+            return self
+        cmd = [
+            'pw-cat', '--playback', '--raw', '--format=s16',
+            f'--rate={self.rate}', f'--channels={self.channels}',
+            f'--latency={self.latency_ms}ms',
+            f'--target={self.sink}', '-',
+        ]
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, bufsize=0)
+        self._broken = False
+        return self
+
+    def write_floats(self, frames):
+        if self._proc is None or self._broken:
+            raise AudioError('PwOut is not open')
+        data = float32_to_s16(np.asarray(frames, dtype=np.float32), channels=self.channels)
+        try:
+            self._proc.stdin.write(data.tobytes())
+            self._proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            self._broken = True
+            raise AudioError(f'pw-cat playback stream closed: {exc}') from exc
+
+    def close(self):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass

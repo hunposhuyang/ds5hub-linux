@@ -138,6 +138,8 @@ class BridgeBackend(DeviceBackend):
         self.mic = MicStream()
         self.mic_enabled = False
         self.mic_packets = 0
+        self.spk_peak = 0.0
+        self.hap_in_peak = 0.0
         self.iso_in_packets = 0
         self._mic_times = deque(maxlen=400)
         self._iso_times = deque(maxlen=400)
@@ -181,6 +183,8 @@ class BridgeBackend(DeviceBackend):
         if n == 0:
             return
         arr = arr[:n * 4].reshape(n, 4)
+        self.spk_peak = max(self.spk_peak * 0.995, float(np.abs(arr[:, 0:2].astype(np.int32)).max()) / 32768.0)
+        self.hap_in_peak = max(self.hap_in_peak * 0.995, float(np.abs(arr[:, 2:4].astype(np.int32)).max()) / 32768.0)
         try:
             opus = self.reservoir.feed(arr[:, 0], arr[:, 1])
             haptic = self.downsampler.feed(arr[:, 2], arr[:, 3])
@@ -463,6 +467,8 @@ class Bridge:
                 'mic_peak': round(b.mic.pcm_peak),
                 'lost': b.mic.lost,
                 'ur': b.mic.underruns,
+                'spk_peak': round(b.spk_peak, 3),
+                'hap_in_peak': round(b.hap_in_peak, 3),
             })
         return out
 
@@ -472,7 +478,8 @@ class Bridge:
             return 'off'
         return (f"bt_in={st['bt_in']} usb_out={st['usb_out']} opus={st['opus']} "
                 f"haptic={st['haptic']} mic={st['mic']} mic_rate={st['mic_rate']:.0f}/s "
-                f"mic_on={st['mic_on']} mic_peak={st['mic_peak']} lost={st['lost']} ur={st['ur']}")
+                f"mic_on={st['mic_on']} mic_peak={st['mic_peak']} lost={st['lost']} ur={st['ur']} "
+                f"spk_peak={st['spk_peak']} hap_in_peak={st['hap_in_peak']}")
 
 
 def run_bridge(busid='1-1', port=3240):

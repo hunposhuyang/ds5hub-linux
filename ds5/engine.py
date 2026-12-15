@@ -102,6 +102,16 @@ class Engine:
         self._shaper = None
         self._shaper_sig = None
         self._card = None
+        self._sink = None
+        self._using_pw = False
+        self._default_sink = ''
+        self._tap_channels = 2
+        self._tap_lock = threading.Lock()
+        self._sink_vol = 1.0
+        self._sink_mute = False
+        self._haptic_comp = 1.0
+        self._vol_check_at = 0.0
+        self._tap_check_at = 0.0
         self._audio_retry_at = 0.0
         self._mic_retry_at = 0.0
 
@@ -288,7 +298,8 @@ class Engine:
 
     def _open_audio(self, dev):
         try:
-            from .audio import AlsaOut, MonitorTap, list_dualsense_cards
+            from .audio import (AlsaOut, PwOut, list_dualsense_cards, find_sink_for_card,
+                                MonitorTap, pactl_default_sink)
             card = None
             try:
                 cards = list_dualsense_cards()
@@ -300,16 +311,42 @@ class Engine:
             except Exception:
                 card = None
             self._card = card
-            out = AlsaOut(card=card['index'] if card else None)
-            out.open()
+            sink = None
+            if card is not None:
+                try:
+                    sink = find_sink_for_card(card.get('id'))
+                except Exception:
+                    sink = None
+            self._sink = sink
+            self._using_pw = False
+            out = None
+            if sink:
+                try:
+                    out = PwOut(sink)
+                    out.open()
+                    self._using_pw = True
+                except Exception:
+                    out = None
+            if out is None:
+                out = AlsaOut(card=card['index'] if card else None)
+                out.open()
+                self._sink = None
+            if sink:
+                from .audio import _run_cmd
+                _run_cmd(['pactl', 'set-sink-volume', sink, '100%'], timeout=2.0)
             self._out = out
             self.status['audio'] = True
+            self._vol_check_at = 0.0
+            self._tap_check_at = 0.0
             if str(self.status.get('error', '')).startswith('audio:'):
                 self.status['error'] = None
-            tap = MonitorTap()
-            tap.start()
-            self._tap = tap
-            threading.Thread(target=self._audio_loop, daemon=True).start()
+            self._swap_tap(self._build_tap())
+            if not any(t.name == 'ds5-audio' for t in threading.enumerate()):
+                pass
+            if not getattr(self, '_audio_thread', None) or not self._audio_thread.is_alive():
+                self._audio_thread = threading.Thread(target=self._audio_loop, daemon=True,
+                                                     name='ds5-audio')
+                self._audio_thread.start()
             self.status['haptics'] = True
             self._audio_retry_at = 0.0
             return True
@@ -320,6 +357,53 @@ class Engine:
             self._out = None
             self._audio_retry_at = time.monotonic() + 1.0
             return False
+
+    def _build_tap(self):
+        from .audio import MonitorTap, pactl_default_sink
+        default = pactl_default_sink() or ''
+        self._default_sink = default
+        if self._sink and default == self._sink:
+            tap = MonitorTap(source=default + '.monitor', channels=4)
+            channels = 4
+        else:
+            tap = MonitorTap()
+            channels = 2
+        tap.start()
+        self._tap_channels = channels
+        return tap
+
+    def _swap_tap(self, tap):
+        with self._tap_lock:
+            old = self._tap
+            self._tap = tap
+        if old is not None and old is not tap:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def _refresh_tap_if_needed(self):
+        from .audio import pactl_default_sink
+        default = pactl_default_sink() or ''
+        want_4 = bool(self._sink and default == self._sink)
+        have_4 = (self._tap_channels == 4)
+        if default != self._default_sink or want_4 != have_4:
+            try:
+                self._swap_tap(self._build_tap())
+            except Exception as exc:
+                self.status['error'] = f'tap: {exc}'
+
+    def _refresh_sink_volume(self):
+        if not (self._using_pw and self._sink):
+            self._haptic_comp = 1.0
+            return
+        try:
+            from .audio import sink_volume
+            self._sink_vol, self._sink_mute = sink_volume(self._sink)
+            gain = max(0.05, float(self._sink_vol)) ** 3  # PulseAudio cubic volume law
+            self._haptic_comp = max(1.0, min(8.0, 1.0 / gain))
+        except Exception:
+            self._haptic_comp = 1.0
 
     def _shaper_settings(self):
         return {
@@ -371,14 +455,19 @@ class Engine:
                 pass
             self._shaper = None
             self._shaper_sig = None
-        for closer in (self._tap, self._out):
+        with self._tap_lock:
+            tap, self._tap = self._tap, None
+        for closer in (tap, self._out):
             if closer is not None:
                 try:
                     closer.close()
                 except Exception:
                     pass
-        self._tap = None
         self._out = None
+        self._sink = None
+        self._using_pw = False
+        self._tap_channels = 2
+        self._audio_thread = None
         if self._mic is not None:
             try:
                 self._mic.stop()
@@ -428,11 +517,16 @@ class Engine:
             self._mic_retry_at = time.monotonic() + 1.5
 
     def _audio_loop(self):
-        while self.running.is_set() and self.link is not None and not self._tap is None:
-            if self.link.stop.is_set():
-                break
+        while self.running.is_set():
+            if self.link is None or self.link.stop.is_set():
+                return
+            with self._tap_lock:
+                tap = self._tap
+            if tap is None:
+                time.sleep(0.02)
+                continue
             try:
-                block = self._tap.read(HOP, timeout=0.06)
+                block = tap.read(HOP, timeout=0.06)
             except Exception as exc:
                 self.status['error'] = f'tap: {exc}'
                 time.sleep(0.1)
@@ -463,11 +557,14 @@ class Engine:
             wl, wr = wr, wl
         wl = wl * float(self.config.get('grip_left_gain'))
         wr = wr * float(self.config.get('grip_right_gain'))
+        if self._using_pw:
+            comp = 1.0 if self._sink_mute else self._haptic_comp
         self._sound_amp = float(max(tl, tr))
         self._levels['haptic'] = float(max(np.max(np.abs(wl)), np.max(np.abs(wr)))) if len(wl) else 0.0
         speaker = None
         mode = self.config.get('speaker_mode')
-        if self.config.get('speaker_enabled') and mode != '关闭':
+        dualsense_is_output = bool(self._sink and self._default_sink == self._sink)
+        if self.config.get('speaker_enabled') and mode != '关闭' and not dualsense_is_output:
             mono = ((left + right) * 0.5).astype(np.float32)
             scale = float(self.config.get('speaker_volume')) / 100.0
             if mode == '特殊事件':
@@ -487,8 +584,13 @@ class Engine:
         if speaker is not None:
             buf[:, 0] = speaker
             buf[:, 1] = speaker
-        buf[:, 2] = np.clip(wl, -1, 1)
-        buf[:, 3] = np.clip(wr, -1, 1)
+        comp = float(getattr(self, '_haptic_comp', 1.0))
+        if comp > 1.0:
+            buf[:, 2] = np.tanh(np.asarray(wl) * comp)
+            buf[:, 3] = np.tanh(np.asarray(wr) * comp)
+        else:
+            buf[:, 2] = np.clip(wl, -1, 1)
+            buf[:, 3] = np.clip(wr, -1, 1)
         try:
             out.write_floats(buf)
         except Exception as exc:
@@ -553,6 +655,13 @@ class Engine:
         self._apply_triggers()
         if self._out is None and time.monotonic() >= getattr(self, '_audio_retry_at', 0.0):
             self._open_audio(self.link.dev)
+        now = time.monotonic()
+        if now >= self._tap_check_at:
+            self._tap_check_at = now + 1.0
+            self._refresh_tap_if_needed()
+        if now >= self._vol_check_at:
+            self._vol_check_at = now + 1.0
+            self._refresh_sink_volume()
         self._sync_mic()
         self._sync_shaper()
 
