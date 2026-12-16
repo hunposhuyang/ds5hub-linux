@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ds5 import VID  # noqa: E402
+from ds5 import PID_EDGE, VID  # noqa: E402
 from ds5.device import HidDevice, enumerate_devices, find_device  # noqa: E402
 
 
@@ -37,11 +37,47 @@ class DeviceEnumerationTests(unittest.TestCase):
             self.assertEqual(d.path, str(devroot / 'hidraw0'))
             self.assertEqual(d.hid_id, hid_id)
             self.assertFalse(d.virtual)
+            self.assertFalse(d.is_edge)
             found = find_device('bt', sysfs_root=str(root), dev_root=str(devroot))
             self.assertIsNotNone(found)
             self.assertEqual(found.path, d.path)
             self.assertEqual(found.hid_id, d.hid_id)
             self.assertEqual(found.bus, 'bt')
+
+
+class EdgeDeviceEnumerationTests(unittest.TestCase):
+    def test_enumerate_usb_dualsense_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'sys'
+            devroot = Path(tmp) / 'dev'
+            devroot.mkdir()
+            hid_id = '0003:054C:0DF2.0002'
+            bus_dev = root / 'bus/hid/devices' / hid_id
+            bus_dev.mkdir(parents=True)
+            (bus_dev / 'uevent').write_text(
+                'HID_ID=0003:054C:0DF2\nHID_NAME=DualSense Edge\n'
+                'HID_UNIQ=\n')
+            hidraw = root / 'class/hidraw/hidraw1'
+            hidraw.mkdir(parents=True)
+            (hidraw / 'device').symlink_to(bus_dev)
+            devs = enumerate_devices(sysfs_root=str(root), dev_root=str(devroot))
+            self.assertEqual(len(devs), 1)
+            d = devs[0]
+            self.assertEqual(d.bus, 'usb')
+            self.assertEqual(d.vendor, VID)
+            self.assertEqual(d.product, PID_EDGE)
+            self.assertEqual(d.product, 0x0DF2)
+            self.assertTrue(d.is_edge)
+            self.assertFalse(d.virtual)
+            self.assertEqual(d.path, str(devroot / 'hidraw1'))
+
+    def test_standard_dualsense_is_not_edge(self):
+        d = HidDevice('/dev/hidraw0', VID, 0x0CE6, 'usb')
+        self.assertFalse(d.is_edge)
+        edge = HidDevice('/dev/hidraw1', VID, 0x0DF2, 'usb')
+        self.assertTrue(edge.is_edge)
+        with self.assertRaises(AttributeError):
+            edge.is_edge = False
 
 
 class HidFeatureIoctlTests(unittest.TestCase):

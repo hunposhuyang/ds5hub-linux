@@ -1,0 +1,607 @@
+#!/bin/sh
+# DualSense Linux tar.gz installer.
+#
+# Usage: ./install.sh [--no-root | --setup-root | --uninstall] [--help]
+# This script lives at the root of the extracted tar.gz next to AppRun and usr/.
+set -eu
+umask 022
+LC_ALL=C
+export LC_ALL
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+usage() {
+    cat <<'EOF'
+用法: ./install.sh [选项]
+
+把 DualSense Linux 安装到当前用户，并尝试执行 root 级系统初始化
+（加载内核模块、安装 udev 规则与 vhci-hcd 权限配置）。
+
+选项:
+  (无选项)        安装到当前用户，然后尝试执行 root 级初始化
+  --no-root       安装/卸载时跳过 root 级初始化
+  --setup-root    只执行 root 级初始化
+  --uninstall     卸载用户级安装，并尝试移除 root 级系统配置
+  -h, --help      显示本帮助
+
+环境变量:
+  XDG_DATA_HOME   用户数据目录（默认: $HOME/.local/share）
+
+安装位置:
+  应用目录: ${XDG_DATA_HOME:-$HOME/.local/share}/dualsense-linux/app
+  启动器:   $HOME/.local/bin/dualsense-linux
+  桌面文件: ${XDG_DATA_HOME:-$HOME/.local/share}/applications/dev.hpsy.DualSense.desktop
+  图标:     ${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/
+EOF
+}
+
+die() {
+    printf '错误: %s\n' "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf '警告: %s\n' "$*" >&2
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+# Escape a value for use inside double quotes in POSIX sh.
+dquote_escape() {
+    printf '%s' "$1" | sed 's/[\\"$`]/\\&/g'
+}
+
+# Escape a value for a quoted Exec= argument in a Desktop Entry file.
+desktop_escape() {
+    printf '%s' "$1" | sed \
+        -e 's/\\/\\\\/g' \
+        -e 's/"/\\"/g' \
+        -e 's/`/\\`/g' \
+        -e 's/\$/\\$/g' \
+        -e 's/%/%%/g'
+}
+
+# ---------------------------------------------------------------------------
+# Locate this script and parse options
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || {
+    printf '错误: 无法确定脚本所在目录\n' >&2
+    exit 1
+}
+cd -- "$SCRIPT_DIR" || exit 1
+
+ACTION=install
+DO_ROOT=1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --no-root)
+            DO_ROOT=0
+            shift
+            ;;
+        --setup-root)
+            if [ "$ACTION" != install ] && [ "$ACTION" != setup-root ]; then
+                printf '错误: --setup-root 不能与 --uninstall 同时使用\n' >&2
+                exit 2
+            fi
+            ACTION=setup-root
+            shift
+            ;;
+        --uninstall)
+            if [ "$ACTION" != install ] && [ "$ACTION" != uninstall ]; then
+                printf '错误: --uninstall 不能与 --setup-root 同时使用\n' >&2
+                exit 2
+            fi
+            ACTION=uninstall
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            if [ "$#" -gt 0 ]; then
+                printf '错误: 不接受位置参数: %s\n' "$1" >&2
+                usage >&2
+                exit 2
+            fi
+            ;;
+        -*)
+            printf '错误: 未知选项: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            printf '错误: 不接受位置参数: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$ACTION" = setup-root ] && [ "$DO_ROOT" -eq 0 ]; then
+    printf '错误: --setup-root 不能与 --no-root 同时使用\n' >&2
+    exit 2
+fi
+
+# The user-level install must not run as root; root setup is requested on
+# demand via sudo/pkexec.  Explicit --setup-root is allowed as root.
+if [ "$(id -u)" -eq 0 ] && [ "$ACTION" != setup-root ]; then
+    printf '错误: 请以普通桌面用户运行 install.sh（root 初始化会自行请求 sudo/pkexec）\n' >&2
+    exit 1
+fi
+
+if [ -z "${HOME:-}" ]; then
+    die "HOME 未设置，无法确定安装位置"
+fi
+
+_NL='
+'
+_CR="$(printf '\r')"
+
+# Require clean absolute paths before using them in deletes/writes.
+validate_user_path() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *"$_NL"*|*"$_CR"*) return 1 ;;
+    esac
+    if printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+        return 1
+    fi
+    case "$1/" in
+        */../*) return 1 ;;
+    esac
+    return 0
+}
+strip_trailing_slash() {
+    p="$1"
+    while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+        p="${p%/}"
+    done
+    printf '%s' "$p"
+}
+validate_user_path "$HOME" || die "HOME 必须是绝对路径且不含 .. 或控制字符"
+HOME="$(strip_trailing_slash "$HOME")"
+if [ -n "${XDG_DATA_HOME:-}" ]; then
+    validate_user_path "$XDG_DATA_HOME" || \
+        die "XDG_DATA_HOME 必须是绝对路径且不含 .. 或控制字符"
+    XDG_DATA_HOME="$(strip_trailing_slash "$XDG_DATA_HOME")"
+fi
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+APP_DIR="$DATA_HOME/dualsense-linux/app"
+LAUNCHER="$HOME/.local/bin/dualsense-linux"
+APPLICATIONS_DIR="$DATA_HOME/applications"
+DESKTOP_DEST="$APPLICATIONS_DIR/dev.hpsy.DualSense.desktop"
+ICON_ROOT="$DATA_HOME/icons/hicolor"
+INSTALL_SCRIPT_PATH="$SCRIPT_DIR/install.sh"
+
+TMP_LAUNCHER=""
+TMP_DESKTOP=""
+cleanup() {
+    [ -z "${TMP_LAUNCHER:-}" ] || rm -f -- "$TMP_LAUNCHER" 2>/dev/null || true
+    [ -z "${TMP_DESKTOP:-}" ] || rm -f -- "$TMP_DESKTOP" 2>/dev/null || true
+}
+trap cleanup 0
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+remove_user_icons() {
+    if [ -d "$ICON_ROOT" ]; then
+        find "$ICON_ROOT" -type f -name 'dev.hpsy.DualSense.*' \
+            -exec rm -f -- {} + 2>/dev/null || true
+    fi
+}
+
+refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APPLICATIONS_DIR" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+    fi
+}
+
+install_app_files() {
+    if [ ! -f "$SCRIPT_DIR/AppRun" ]; then
+        die "未找到 $SCRIPT_DIR/AppRun；请在解压后的 DualSense-Linux 发行目录中运行 install.sh"
+    fi
+
+    # Refuse to delete the directory this script runs from.
+    case "$SCRIPT_DIR/" in
+        "$APP_DIR"/*)
+            die "请在解压后的发行包目录中运行 install.sh，而不是在已安装的 app 目录内运行"
+            ;;
+    esac
+
+    info "安装应用文件到: $APP_DIR"
+    rm -rf -- "$APP_DIR"
+    mkdir -p -- "$APP_DIR"
+    cp -a -- "$SCRIPT_DIR/." "$APP_DIR/"
+    rm -f -- "$APP_DIR/install.sh"
+    chmod 700 -- "$APP_DIR"
+
+    if [ ! -e "$APP_DIR/AppRun" ]; then
+        die "安装失败: $APP_DIR/AppRun 不存在"
+    fi
+}
+
+install_launcher() {
+    mkdir -p -- "$HOME/.local/bin"
+    exec_path="$APP_DIR/AppRun"
+    escaped_path="$(dquote_escape "$exec_path")"
+    TMP_LAUNCHER="$(mktemp "$HOME/.local/bin/.dualsense-linux.XXXXXX")"
+    {
+        printf '%s\n' '#!/bin/sh'
+        printf 'exec "%s" "$@"\n' "$escaped_path"
+    } > "$TMP_LAUNCHER"
+    chmod 755 -- "$TMP_LAUNCHER"
+    mv -f -- "$TMP_LAUNCHER" "$LAUNCHER"
+    TMP_LAUNCHER=""
+    info "已创建启动器: $LAUNCHER"
+}
+
+install_desktop_entry() {
+    mkdir -p -- "$APPLICATIONS_DIR"
+
+    template=""
+    for candidate in \
+        "$APP_DIR/usr/share/applications/dev.hpsy.DualSense.desktop" \
+        "$APP_DIR/dev.hpsy.DualSense.desktop" \
+        "$SCRIPT_DIR/usr/share/applications/dev.hpsy.DualSense.desktop" \
+        "$SCRIPT_DIR/dev.hpsy.DualSense.desktop"
+    do
+        if [ -f "$candidate" ]; then
+            template="$candidate"
+            break
+        fi
+    done
+
+    escaped_exec="$(desktop_escape "$LAUNCHER")"
+    TMP_DESKTOP="$(mktemp "$APPLICATIONS_DIR/.dev.hpsy.DualSense.desktop.XXXXXX")"
+    if [ -n "$template" ]; then
+        DS5_DESKTOP_EXEC="$escaped_exec" awk '
+            BEGIN { exec_line = "Exec=\"" ENVIRON["DS5_DESKTOP_EXEC"] "\"" }
+            /^Exec[[:space:]]*=/ {
+                if (!done) { print exec_line; done = 1 }
+                next
+            }
+            { print }
+            END { if (!done) print exec_line }
+        ' "$template" > "$TMP_DESKTOP"
+    else
+        {
+            printf '%s\n' '[Desktop Entry]'
+            printf '%s\n' 'Type=Application'
+            printf '%s\n' 'Name=DualSense Linux'
+            printf '%s\n' 'GenericName=Controller Control Panel'
+            printf '%s\n' 'Comment=DualSense controller control panel with audio, haptics and Bluetooth bridge'
+            printf 'Exec="%s"\n' "$escaped_exec"
+            printf '%s\n' 'Icon=dev.hpsy.DualSense'
+            printf '%s\n' 'Terminal=false'
+            printf '%s\n' 'Categories=Settings;HardwareSettings;'
+            printf '%s\n' 'StartupNotify=true'
+            printf '%s\n' 'StartupWMClass=dev.hpsy.DualSense'
+        } > "$TMP_DESKTOP"
+    fi
+    chmod 644 -- "$TMP_DESKTOP"
+    mv -f -- "$TMP_DESKTOP" "$DESKTOP_DEST"
+    TMP_DESKTOP=""
+    info "已安装桌面文件: $DESKTOP_DEST"
+}
+
+install_icons() {
+    remove_user_icons
+    icon_count=0
+
+    if [ -d "$APP_DIR/usr/share/icons/hicolor" ]; then
+        for size_dir in "$APP_DIR/usr/share/icons/hicolor"/*; do
+            [ -d "$size_dir/apps" ] || continue
+            size_name="${size_dir##*/}"
+            for icon in "$size_dir/apps"/dev.hpsy.DualSense.*; do
+                [ -f "$icon" ] || continue
+                dest_dir="$ICON_ROOT/$size_name/apps"
+                mkdir -p -- "$dest_dir"
+                cp -p -- "$icon" "$dest_dir/"
+                icon_count=$((icon_count + 1))
+            done
+        done
+    fi
+
+    if [ "$icon_count" -eq 0 ]; then
+        fallback_icon=""
+        if [ -f "$APP_DIR/dev.hpsy.DualSense.png" ]; then
+            fallback_icon="$APP_DIR/dev.hpsy.DualSense.png"
+        elif [ -e "$APP_DIR/.DirIcon" ]; then
+            fallback_icon="$APP_DIR/.DirIcon"
+        fi
+        if [ -n "$fallback_icon" ]; then
+            mkdir -p -- "$ICON_ROOT/256x256/apps"
+            cp -p -- "$fallback_icon" "$ICON_ROOT/256x256/apps/dev.hpsy.DualSense.png"
+            icon_count=1
+        fi
+    fi
+
+    if [ "$icon_count" -gt 0 ]; then
+        info "已安装 $icon_count 个图标到: $ICON_ROOT"
+    else
+        warn "未找到可安装的应用图标（dev.hpsy.DualSense.*）"
+    fi
+}
+
+install_for_user() {
+    install_app_files
+    install_launcher
+    install_desktop_entry
+    install_icons
+    refresh_caches
+
+    info "用户级安装完成。"
+    info "  应用目录: $APP_DIR"
+    info "  启动器:   $LAUNCHER"
+    info "  桌面文件: $DESKTOP_DEST"
+}
+
+# Execute the root helper script as root when possible.
+# Returns 0 on success, 127 when neither sudo nor pkexec is available, or the
+# helper's/front-end's exit status on failure.  Sets ROOT_PRIV_TOOL_MISSING=1
+# for the 127 case.
+ROOT_PRIV_TOOL_MISSING=0
+invoke_root_sh() {
+    ROOT_PRIV_TOOL_MISSING=0
+    RV_SCRIPT="$1"
+    shift
+
+    case "$RV_SCRIPT" in
+        /*) ;;
+        *)
+            printf '错误: root 初始化脚本路径必须是绝对路径: %s\n' "$RV_SCRIPT" >&2
+            return 1
+            ;;
+    esac
+    if [ -L "$RV_SCRIPT" ] || [ ! -f "$RV_SCRIPT" ]; then
+        printf '错误: root 初始化脚本不是普通文件: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    fi
+    # Resolve symlinked parent directories (e.g. a symlinked HOME) before
+    # validating the directory chain, while still rejecting a symlink script.
+    RV_SCRIPT="$(readlink -f -- "$RV_SCRIPT")" || {
+        printf '错误: 无法解析 root 初始化脚本路径: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    }
+    if [ ! -f "$RV_SCRIPT" ]; then
+        printf '错误: root 初始化脚本不是普通文件: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    fi
+    RV_OWNER="$(stat -c %u -- "$RV_SCRIPT")" || {
+        printf '错误: 无法读取 root 初始化脚本属性: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    }
+    RV_MODE="$(stat -c %a -- "$RV_SCRIPT")" || {
+        printf '错误: 无法读取 root 初始化脚本权限: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    }
+    if [ $(( 0$RV_MODE & 022 )) -ne 0 ]; then
+        printf '错误: root 初始化脚本不得为组/其他用户可写: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    fi
+    CUR_UID="$(id -u)"
+    owner_ok=0
+    if [ "$CUR_UID" -ne 0 ]; then
+        [ "$RV_OWNER" = "$CUR_UID" ] && owner_ok=1
+    else
+        [ "$RV_OWNER" = 0 ] && owner_ok=1
+        for allowed in "${SUDO_UID:-}" "${PKEXEC_UID:-}"; do
+            case "$allowed" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$RV_OWNER" = "$allowed" ] && owner_ok=1
+        done
+    fi
+    if [ "$owner_ok" -ne 1 ]; then
+        printf '错误: root 初始化脚本所有者不受信任: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    fi
+    # Reject non-sticky group/world-writable parent directories so another
+    # local user cannot swap the script while we are reading it.
+    RV_DIR="$(dirname -- "$RV_SCRIPT")"
+    while :; do
+        if [ -L "$RV_DIR" ] || [ ! -d "$RV_DIR" ]; then
+            printf '错误: root 初始化脚本目录不受信任: %s\n' "$RV_DIR" >&2
+            return 1
+        fi
+        if ! RV_BAD="$(find "$RV_DIR" -maxdepth 0 \
+                \( -perm -002 -o -perm -020 \) ! -perm -1000 -print 2>/dev/null)"; then
+            printf '错误: 无法校验 root 初始化脚本目录: %s\n' "$RV_DIR" >&2
+            return 1
+        fi
+        if [ -n "$RV_BAD" ]; then
+            printf '错误: root 初始化脚本所在目录不得为共享可写: %s\n' "$RV_DIR" >&2
+            return 1
+        fi
+        [ "$RV_DIR" = "/" ] && break
+        RV_DIR="$(dirname -- "$RV_DIR")"
+    done
+
+    # Snapshot the script in this (unprivileged) process and feed the
+    # snapshot to root via a pipe; root never opens the user-writable path.
+    RV_CONTENT="$(cat -- "$RV_SCRIPT")" || {
+        printf '错误: 无法读取 root 初始化脚本: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    }
+    if [ -z "$RV_CONTENT" ]; then
+        printf '错误: root 初始化脚本为空: %s\n' "$RV_SCRIPT" >&2
+        return 1
+    fi
+
+    if [ "$CUR_UID" -eq 0 ]; then
+        (
+            umask 022
+            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            export PATH
+            printf '%s\n' "$RV_CONTENT" | /bin/sh -s -- "$@"
+        )
+        return $?
+    fi
+    SUDO_BIN="$(command -v sudo 2>/dev/null || true)"
+    PKEXEC_BIN="$(command -v pkexec 2>/dev/null || true)"
+    if [ -n "$SUDO_BIN" ]; then
+        # Do not pass -E, and scrub loader/Python search paths before the
+        # privilege boundary; sudo's env_reset also keeps LD_LIBRARY_PATH out.
+        # sudo sets SUDO_USER and pkexec sets PKEXEC_UID for setup_root.sh.
+        (
+            umask 022
+            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            export PATH
+            printf '%s\n' "$RV_CONTENT" | "$SUDO_BIN" /bin/sh -s -- "$@"
+        )
+        return $?
+    fi
+    if [ -n "$PKEXEC_BIN" ]; then
+        (
+            umask 022
+            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            export PATH
+            printf '%s\n' "$RV_CONTENT" | "$PKEXEC_BIN" /bin/sh -s -- "$@"
+        )
+        return $?
+    fi
+    ROOT_PRIV_TOOL_MISSING=1
+    return 127
+}
+
+resolve_root_script() {
+    ROOT_SCRIPT=""
+    if [ -f "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
+        ROOT_SCRIPT="$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+        return 0
+    fi
+    if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
+        ROOT_SCRIPT="$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+        return 0
+    fi
+    return 1
+}
+
+run_root_setup() {
+    if ! resolve_root_script; then
+        printf '错误: 未找到 root 初始化脚本 usr/share/dualsense-linux/tools/setup_root.sh\n' >&2
+        return 1
+    fi
+    root_script_esc="$(dquote_escape "$ROOT_SCRIPT")"
+
+    info "执行 root 初始化（需要管理员权限）..."
+    rc=0
+    invoke_root_sh "$ROOT_SCRIPT" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        info "root 初始化完成。"
+        return 0
+    fi
+
+    if [ "$ROOT_PRIV_TOOL_MISSING" -eq 1 ]; then
+        printf '错误: 未找到 sudo 或 pkexec，无法执行 root 级初始化。\n' >&2
+    else
+        printf '错误: root 初始化失败（退出码 %s）。\n' "$rc" >&2
+    fi
+    printf '请重试: "%s" --setup-root\n' \
+        "$(dquote_escape "$INSTALL_SCRIPT_PATH")" >&2
+    return 1
+}
+
+uninstall_root_setup() {
+    if ! resolve_root_script; then
+        warn "未找到 root 初始化脚本，无法自动移除 root 级系统配置"
+        return 0
+    fi
+    uninstall_script="$ROOT_SCRIPT"
+    if [ "$DO_ROOT" -eq 0 ]; then
+        info "已跳过 root 级卸载（--no-root）。"
+        return 0
+    fi
+    # Keep a manual-command hint that survives removal of APP_DIR.
+    if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
+        manual_root_script="$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+    else
+        manual_root_script="$uninstall_script"
+    fi
+    uninstall_script_esc="$(dquote_escape "$manual_root_script")"
+
+    info "尝试移除 root 级系统配置（需要管理员权限）..."
+    rc=0
+    invoke_root_sh "$uninstall_script" --uninstall || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        info "root 级系统配置已移除。"
+        return 0
+    fi
+
+    if [ "$ROOT_PRIV_TOOL_MISSING" -eq 1 ]; then
+        warn "未找到 sudo 或 pkexec，跳过 root 级卸载"
+    else
+        warn "root 级卸载失败（退出码 $rc），继续清理用户级文件"
+    fi
+    printf '如需稍后手动移除系统配置，可再次运行: "%s" --uninstall\n' \
+        "$(dquote_escape "$INSTALL_SCRIPT_PATH")" >&2
+    return 0
+}
+
+uninstall_for_user() {
+    uninstall_root_setup
+
+    info "移除用户级安装..."
+    rm -rf -- "$APP_DIR"
+    rmdir -- "$DATA_HOME/dualsense-linux" 2>/dev/null || true
+    rm -f -- "$LAUNCHER"
+    rm -f -- "$DESKTOP_DEST"
+    remove_user_icons
+    refresh_caches
+
+    info "卸载完成。"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+case "$ACTION" in
+    install)
+        install_for_user
+        if [ "$DO_ROOT" -eq 1 ]; then
+            rc=0
+            run_root_setup || rc=$?
+            if [ "$rc" -ne 0 ]; then
+                printf '应用文件已安装，但 root 初始化未完成；系统级设备权限可能尚不可用。\n' >&2
+                inst_esc="$(dquote_escape "$INSTALL_SCRIPT_PATH")"
+                printf '安装程序仍在发行目录时，可运行: "%s" --setup-root\n' "$inst_esc" >&2
+                exit 1
+            fi
+        else
+            info "已跳过 root 初始化（--no-root）。"
+            root_script_esc="$(dquote_escape "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh")"
+            printf '稍后可运行: "%s" --setup-root\n' \
+                "$(dquote_escape "$INSTALL_SCRIPT_PATH")"
+            printf '或手动执行: sudo sh "%s"\n' "$root_script_esc"
+        fi
+        ;;
+    setup-root)
+        rc=0
+        run_root_setup || rc=$?
+        exit "$rc"
+        ;;
+    uninstall)
+        uninstall_for_user
+        ;;
+    *)
+        die "内部错误: 未知操作 $ACTION"
+        ;;
+esac

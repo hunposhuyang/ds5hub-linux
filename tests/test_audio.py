@@ -393,14 +393,14 @@ class NullSinkHelperTests(unittest.TestCase):
             node_id = audio.create_null_sink('ds5-test', description='desc',
                                              channels=2, timeout=0.5)
         self.assertEqual(node_id, 77)
-        destroy.assert_called_once_with(55, timeout=0.5)
+        destroy.assert_called_once_with(55, timeout=0.5, env=None)
         self.assertEqual(find.call_args_list[0],
-                         mock.call('ds5-test', timeout=0.5))
+                         mock.call('ds5-test', timeout=0.5, env=None))
 
     def test_create_null_sink_failure_destroys_created_node(self):
         calls = []
 
-        def lookup(name, timeout=3.0):
+        def lookup(name, timeout=3.0, env=None):
             calls.append(name)
             return None if len(calls) == 1 else 66
 
@@ -414,7 +414,7 @@ class NullSinkHelperTests(unittest.TestCase):
                 mock.patch.object(audio, '_run_cmd', return_value=(0, '', '')):
             with self.assertRaises(AudioError):
                 audio.create_null_sink('ds5-test', timeout=0.05)
-        destroy.assert_called_once_with(66, timeout=0.05)
+        destroy.assert_called_once_with(66, timeout=0.05, env=None)
 
 
 class MicBridgeDegradeTests(unittest.TestCase):
@@ -487,6 +487,385 @@ class MicBridgeCleanupTests(unittest.TestCase):
             read_file.close()
         except Exception:
             pass
+
+
+class HostEnvTests(unittest.TestCase):
+    def test_host_env_strips_appimage_and_python_override_keys(self):
+        injected = {key: f'/injected/{key}' for key in audio._STRIPPED_ENV_KEYS}
+        preserved = {
+            'XDG_RUNTIME_DIR': '/run/user/1000',
+            'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+            'PULSE_SERVER': 'unix:/run/user/1000/pulse/native',
+            'DISPLAY': ':0',
+        }
+        with mock.patch.dict(os.environ, {**injected, **preserved}, clear=False):
+            env = audio.host_env()
+            for key in audio._STRIPPED_ENV_KEYS:
+                self.assertNotIn(key, env)
+            for key, value in preserved.items():
+                self.assertEqual(env.get(key), value)
+            # host_env returns a copy, leaving the process environment intact.
+            self.assertEqual(os.environ.get('LD_LIBRARY_PATH'),
+                             injected['LD_LIBRARY_PATH'])
+
+    def test_run_cmd_defaults_and_preserves_explicit_env(self):
+        result = mock.Mock(returncode=0, stdout='ok\n', stderr='')
+        with mock.patch.object(audio, 'host_env', return_value={'HOST': '1'}), \
+                mock.patch.object(audio.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(audio._run_cmd(['tool', 'arg']),
+                             (0, 'ok\n', ''))
+            self.assertEqual(run.call_args.kwargs['env'], {'HOST': '1'})
+            audio._run_cmd(['tool'], env={'EXPLICIT': '1'})
+            self.assertEqual(run.call_args.kwargs['env'], {'EXPLICIT': '1'})
+
+
+class PwCatCapabilityTests(unittest.TestCase):
+    def setUp(self):
+        self._old_cache = audio._PW_CAT_RAW_SUPPORT
+        audio._PW_CAT_RAW_SUPPORT = None
+
+    def tearDown(self):
+        audio._PW_CAT_RAW_SUPPORT = self._old_cache
+
+    def test_pipewire_0_3_48_help_without_raw_is_unsupported(self):
+        proc = mock.Mock(stdout=(
+            'Usage: pw-cat [options]\n'
+            '  -P, --properties   Set properties\n'),
+            stderr='', returncode=0)
+        with mock.patch.object(audio, 'host_env', return_value={'PATH': '/bin'}), \
+                mock.patch.object(audio.subprocess, 'run',
+                                  return_value=proc) as run:
+            self.assertFalse(audio.pw_cat_supports_raw())
+        self.assertEqual(run.call_args.args[0], ['pw-cat', '--help'])
+        self.assertEqual(run.call_args.kwargs['env'], {'PATH': '/bin'})
+
+    def test_help_with_raw_and_properties_is_supported_and_cached(self):
+        proc = mock.Mock(stdout=(
+            'Usage: pw-cat [options]\n'
+            '  --raw                 Raw stream\n'
+            '  -P, --properties      Set properties\n'),
+            stderr='', returncode=0)
+        with mock.patch.object(audio.subprocess, 'run',
+                               return_value=proc) as run:
+            self.assertTrue(audio.pw_cat_supports_raw())
+            self.assertTrue(audio.pw_cat_supports_raw())
+        self.assertEqual(run.call_count, 1)
+
+    def test_help_with_raw_without_properties_is_unsupported(self):
+        proc = mock.Mock(stdout='Usage: pw-cat [options]\n  --raw\n',
+                         stderr='', returncode=0)
+        with mock.patch.object(audio.subprocess, 'run', return_value=proc):
+            self.assertFalse(audio.pw_cat_supports_raw())
+
+    def test_missing_pw_cat_is_unsupported(self):
+        with mock.patch.object(audio.subprocess, 'run',
+                               side_effect=FileNotFoundError('pw-cat')):
+            self.assertFalse(audio.pw_cat_supports_raw())
+
+
+def _pw_node(media_class, name, props=None):
+    merged = {'media.class': media_class, 'node.name': name}
+    merged.update(props or {})
+    return {
+        'type': 'PipeWire:Interface:Node',
+        'id': 10,
+        'info': {'props': merged},
+    }
+
+
+class CardNodeLookupTests(unittest.TestCase):
+    def _lookup(self, func, card, nodes, rc=0, out=None):
+        if out is None:
+            out = json.dumps(nodes)
+        with mock.patch.object(audio, '_run_cmd',
+                               return_value=(rc, out, '')) as run:
+            result = func(card)
+        run.assert_called_once_with(['pw-dump'], timeout=5.0)
+        return result
+
+    def test_source_matches_dict_by_path_and_props(self):
+        card = {
+            'id': 'Controller',
+            'index': 4,
+            'name': 'DualSense Wireless Controller',
+        }
+        matching_props = [
+            {'api.alsa.path': 'hw:4,0'},
+            {'api.alsa.path': 'hw:Controller'},
+            {'api.alsa.path': 'plughw:4'},
+            {'api.alsa.path': 'plughw:Controller,0'},
+            {'api.alsa.path': 'front:4'},
+            {'api.alsa.path': 'front:4,0'},
+            {'api.alsa.path': 'CARD=Controller'},
+            {'api.alsa.path': 'hw:CARD=Controller,DEV=0'},
+            {'api.alsa.card': '4'},
+            {'api.alsa.pcm.card': '4'},
+            {'api.alsa.card.id': 'Controller'},
+            {'api.alsa.pcm.card.id': 'Controller'},
+            {'api.alsa.card.name': 'DualSense Wireless Controller'},
+        ]
+        for props in matching_props:
+            with self.subTest(props=props):
+                node = _pw_node('Audio/Source', 'alsa_input.test', props)
+                self.assertEqual(
+                    self._lookup(audio.find_source_for_card, card, [node]),
+                    'alsa_input.test')
+
+    def test_sink_matches_dict_and_backward_compatible_strings_or_ints(self):
+        card = {'id': 'Controller', 'index': 4}
+        sink = _pw_node('Audio/Sink', 'alsa_output.test',
+                        {'api.alsa.path': 'hw:4,0',
+                         'api.alsa.card.id': 'Controller'})
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, card, [sink]),
+            'alsa_output.test')
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, 'Controller', [sink]),
+            'alsa_output.test')
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, 4, [sink]),
+            'alsa_output.test')
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, '4', [sink]),
+            'alsa_output.test')
+        src = _pw_node('Audio/Source', 'alsa_input.test',
+                       {'api.alsa.path': 'plughw:Controller'})
+        self.assertEqual(
+            self._lookup(audio.find_source_for_card, 'Controller', [src]),
+            'alsa_input.test')
+
+    def test_card_index_zero_matches(self):
+        card = {'id': 'Controller', 'index': 0}
+        node = _pw_node('Audio/Sink', 'alsa_output.zero',
+                        {'api.alsa.path': 'hw:0,0'})
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, card, [node]),
+            'alsa_output.zero')
+
+    def test_non_matching_cards_return_none_without_substring_matches(self):
+        card = {'id': 'Controller', 'index': 4}
+        nodes = [
+            # Wrong media class.
+            _pw_node('Audio/Sink', 'sink.only', {'api.alsa.path': 'hw:4,0'}),
+        ]
+        self.assertIsNone(
+            self._lookup(audio.find_source_for_card, card, nodes))
+        for path in ('hw:40', 'plughw:Controller_1', 'front:40,0',
+                     'CARD=Controller_2', 'hw:Other'):
+            with self.subTest(path=path):
+                node = _pw_node('Audio/Source', 'alsa_input.other',
+                                {'api.alsa.path': path})
+                self.assertIsNone(
+                    self._lookup(audio.find_source_for_card, card, [node]))
+        node = _pw_node('Audio/Source', 'alsa_input.other',
+                        {'api.alsa.card.id': 'Other',
+                         'api.alsa.card': '9'})
+        self.assertIsNone(
+            self._lookup(audio.find_source_for_card, card, [node]))
+        self.assertIsNone(
+            self._lookup(audio.find_source_for_card, card, [], rc=1))
+        self.assertIsNone(
+            self._lookup(audio.find_source_for_card, card, [], out='not-json'))
+
+    def test_strong_card_mismatch_does_not_fall_back_to_shared_name(self):
+        # Two DualSense cards share the product name; a node with a strong
+        # card id/index for the other card must not match by name.
+        card_4 = {'id': 'Controller', 'index': 4,
+                  'name': 'DualSense Wireless Controller'}
+        node_3 = _pw_node('Audio/Sink', 'sink.card3', {
+            'api.alsa.card': '3',
+            'api.alsa.card.name': 'DualSense Wireless Controller',
+            'api.alsa.path': 'hw:3',
+        })
+        node_4 = _pw_node('Audio/Sink', 'sink.card4', {
+            'api.alsa.card': '4',
+            'api.alsa.card.name': 'DualSense Wireless Controller',
+            'api.alsa.path': 'hw:4',
+        })
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, card_4, [node_3, node_4]),
+            'sink.card4')
+        self.assertIsNone(
+            self._lookup(audio.find_sink_for_card, card_4, [node_3]))
+        # Weak name-only props are still accepted when no strong id exists.
+        weak = _pw_node('Audio/Sink', 'sink.weak',
+                        {'api.alsa.card.name': 'DualSense Wireless Controller'})
+        self.assertEqual(
+            self._lookup(audio.find_sink_for_card, card_4, [weak]),
+            'sink.weak')
+
+
+class MonitorTapCapabilityTests(unittest.TestCase):
+    def test_parec_start_does_not_probe_or_spawn_pwcat(self):
+        rfd, wfd = os.pipe()
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+
+        class FakeProc:
+            stdout = read_file
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        proc = FakeProc()
+        tap = MonitorTap(source='fake.monitor', backend='auto')
+        try:
+            with mock.patch.object(tap, '_spawn_parec',
+                                   return_value=proc) as parec, \
+                    mock.patch.object(tap, '_spawn_pwcat') as pwcat, \
+                    mock.patch.object(audio, 'pw_cat_supports_raw') as probe, \
+                    mock.patch.object(audio.time, 'sleep'):
+                tap.start()
+            parec.assert_called_once_with('fake.monitor')
+            pwcat.assert_not_called()
+            probe.assert_not_called()
+            self.assertEqual(tap._active_backend, 'parec')
+        finally:
+            tap.close()
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+            try:
+                read_file.close()
+            except Exception:
+                pass
+
+    def test_old_pwcat_without_raw_not_spawned_when_parec_missing(self):
+        tap = MonitorTap(source='fake.monitor', backend='auto')
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(tap, '_spawn_pwcat') as pwcat, \
+                mock.patch.object(tap, '_spawn_parec',
+                                  side_effect=FileNotFoundError('parec')):
+            with self.assertRaises(AudioError) as cm:
+                tap.start()
+        pwcat.assert_not_called()
+        msg = str(cm.exception)
+        self.assertIn('parec', msg)
+        self.assertIn('pw-cat', msg)
+
+    def test_explicit_pwcat_backend_unsupported_raises_clear_error(self):
+        tap = MonitorTap(source='fake.monitor', backend='pwcat')
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(tap, '_spawn_pwcat') as pwcat, \
+                mock.patch.object(tap, '_spawn_parec') as parec:
+            with self.assertRaises(AudioError) as cm:
+                tap.start()
+        pwcat.assert_not_called()
+        parec.assert_not_called()
+        self.assertIn('pw-cat', str(cm.exception))
+        self.assertIn('--raw', str(cm.exception))
+
+    def test_spawn_methods_pass_host_env(self):
+        tap = MonitorTap(source='fake.monitor')
+        with mock.patch.object(audio, 'host_env',
+                               return_value={'HOST': '1'}), \
+                mock.patch.object(audio.subprocess, 'Popen') as popen:
+            tap._spawn_parec('fake.monitor')
+            self.assertEqual(popen.call_args.kwargs['env'], {'HOST': '1'})
+            tap._spawn_pwcat('fake.monitor')
+            self.assertEqual(popen.call_args.kwargs['env'], {'HOST': '1'})
+
+
+class _FakePopenProc:
+    def __init__(self, rc=None):
+        self.returncode = rc
+        self.stdin = mock.Mock()
+        self.stdout = mock.Mock()
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 0
+
+    def kill(self):
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode if self.returncode is not None else 0
+
+
+class PwOutBackendTests(unittest.TestCase):
+    def test_old_pipewire_uses_pacat_float32le_with_channel_map(self):
+        proc = _FakePopenProc()
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(audio, 'host_env',
+                                  return_value={'PATH': '/bin'}), \
+                mock.patch.object(audio.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(audio.time, 'sleep'):
+            out = audio.PwOut('dualsense-sink')
+            out.open()
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], 'pacat')
+        self.assertIn('--playback', cmd)
+        self.assertIn('--raw', cmd)
+        self.assertIn('--format=float32le', cmd)
+        self.assertIn('--rate=48000', cmd)
+        self.assertIn('--channels=4', cmd)
+        self.assertIn('--channel-map=front-left,front-right,rear-left,rear-right',
+                      cmd)
+        self.assertIn('--device=dualsense-sink', cmd)
+        self.assertEqual(popen.call_args.kwargs['env'], {'PATH': '/bin'})
+        self.assertTrue(out.is_open)
+        self.assertEqual(out._backend, 'pacat')
+        frames = np.zeros((3, 4), dtype=np.float32)
+        out.write_floats(frames)
+        written = proc.stdin.write.call_args.args[0]
+        self.assertEqual(len(written), frames.size * 4)
+
+    def test_new_pipewire_prefers_pwcat_raw_s16(self):
+        proc = _FakePopenProc()
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(audio.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(audio.time, 'sleep'):
+            out = audio.PwOut('dualsense-sink')
+            out.open()
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], 'pw-cat')
+        self.assertIn('--raw', cmd)
+        self.assertIn('-P', cmd)
+        self.assertIn('--target=dualsense-sink', cmd)
+        self.assertEqual(out._backend, 'pwcat')
+        frames = np.zeros((3, 4), dtype=np.float32)
+        out.write_floats(frames)
+        self.assertEqual(len(proc.stdin.write.call_args.args[0]),
+                         frames.size * 2)
+
+    def test_pwcat_early_exit_falls_back_to_pacat(self):
+        dead = _FakePopenProc(rc=1)
+        live = _FakePopenProc()
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(audio.subprocess, 'Popen',
+                                  side_effect=[dead, live]) as popen, \
+                mock.patch.object(audio.time, 'sleep'):
+            out = audio.PwOut('dualsense-sink')
+            out.open()
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(popen.call_args_list[0].args[0][0], 'pw-cat')
+        self.assertEqual(popen.call_args_list[1].args[0][0], 'pacat')
+        self.assertEqual(out._backend, 'pacat')
+        self.assertTrue(out.is_open)
+
+    def test_all_backends_fail_raises_audio_error(self):
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(audio.subprocess, 'Popen',
+                                  side_effect=FileNotFoundError('pacat')):
+            with self.assertRaises(AudioError):
+                audio.PwOut('dualsense-sink').open()
 
 
 @unittest.skipUnless(LIVE_CARD is not None, 'DualSense ALSA card not connected')

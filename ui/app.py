@@ -170,17 +170,23 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
 
 
 def _switch_row(title, subtitle, config, key, on_change=None):
-    row = Adw.SwitchRow(title=title, subtitle=_desc(subtitle))
+    # Adw.SwitchRow is libadwaita 1.4+; keep the same layout on 1.1 using
+    # ActionRow + Gtk.Switch so Ubuntu 22.04's libadwaita works.
+    row = Adw.ActionRow(title=title, subtitle=_desc(subtitle))
     row.set_title_lines(0)
     row.set_subtitle_lines(0)
-    row.set_active(bool(config.get(key)))
+    switch = Gtk.Switch()
+    switch.set_valign(Gtk.Align.CENTER)
+    switch.set_active(bool(config.get(key)))
+    row.add_suffix(switch)
+    row.set_activatable_widget(switch)
 
-    def handler(_r, _state):
-        config.set(key, bool(row.get_active()))
+    def handler(_switch, _state):
+        config.set(key, bool(switch.get_active()))
         if on_change:
             on_change()
 
-    row.connect('notify::active', handler)
+    switch.connect('notify::active', handler)
     return row
 
 
@@ -213,20 +219,25 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_default_size(980, 780)
         self.connect('close-request', self._on_close_request)
 
-        toolbar = Adw.ToolbarView()
+        # Adw.ToolbarView is libadwaita 1.4+; a vertical box with a
+        # HeaderBar works on 1.1 (Ubuntu 22.04) and later versions alike.
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         header = Adw.HeaderBar()
         header.set_title_widget(Adw.WindowTitle(title='DualSense', subtitle='Linux 控制面板'))
-        toolbar.add_top_bar(header)
-        self.set_content(toolbar)
+        content.append(header)
+        self.set_content(content)
 
         stack = Adw.ViewStack()
         switcher = Adw.ViewSwitcher(stack=stack, policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
-        toolbar.set_content(stack)
+        content.append(stack)
 
-        stack.add_titled_with_icon(self._page_overview(), 'overview', '总览', 'audio-speakers-symbolic')
-        stack.add_titled_with_icon(self._page_speaker(), 'speaker', '扬声器', 'audio-volume-high-symbolic')
-        stack.add_titled_with_icon(self._page_mic(), 'mic', '麦克风', 'audio-input-microphone-symbolic')
+        for page, name, title, icon in (
+                (self._page_overview(), 'overview', '总览', 'audio-speakers-symbolic'),
+                (self._page_speaker(), 'speaker', '扬声器', 'audio-volume-high-symbolic'),
+                (self._page_mic(), 'mic', '麦克风', 'audio-input-microphone-symbolic')):
+            child = stack.add_titled(page, name, title)
+            child.set_icon_name(icon)
 
     # ---------- helpers ----------
     def _on_close_request(self, *_args):
@@ -303,8 +314,9 @@ class MainWindow(Adw.ApplicationWindow):
         st = self.engine.status
         if self.engine.link is not None:
             dev = self.engine.link.dev
+            model = 'DualSense Edge' if dev.product == 0x0DF2 else 'DualSense'
             kind = '蓝牙(虚拟USB)' if dev.virtual else dev.bus.upper()
-            self.lbl_dev.set_subtitle(f'{kind} · {dev.path} · {dev.product:04x}')
+            self.lbl_dev.set_subtitle(f'{model} · {kind} · {dev.path} · {dev.product:04x}')
         else:
             self.lbl_dev.set_subtitle('未连接')
         bat = st.get('battery')
@@ -450,6 +462,7 @@ class App(Adw.Application):
 
 
 def main():
+    GLib.set_prgname('dev.hpsy.DualSense')
     app = App()
     return app.run(None)
 

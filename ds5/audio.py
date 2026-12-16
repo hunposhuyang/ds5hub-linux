@@ -417,7 +417,74 @@ class AlsaOut:
 # PulseAudio/PipeWire helper subprocesses
 # ---------------------------------------------------------------------------
 
+_STRIPPED_ENV_KEYS = (
+    'LD_LIBRARY_PATH',
+    'LD_PRELOAD',
+    'LD_AUDIT',
+    'GCONV_PATH',
+    'LOCPATH',
+    'PYTHONPATH',
+    'PYTHONHOME',
+    'GI_TYPELIB_PATH',
+    'GSETTINGS_SCHEMA_DIR',
+    'GDK_PIXBUF_MODULE_FILE',
+    'PYTHONSAFEPATH',
+    'DS5_LIB_DIR',
+)
+
+_PW_CAT_RAW_SUPPORT = None
+
+
+def host_env():
+    """Return a copy of the host environment safe for external commands.
+
+    AppImage/AppDir launchers inject library and Python search paths that
+    break system tools (PipeWire, pactl, parec, pw-cat).  Remove those while
+    keeping session/socket variables such as XDG_RUNTIME_DIR,
+    DBUS_SESSION_BUS_ADDRESS, PULSE_SERVER and DISPLAY intact.
+    """
+    env = os.environ.copy()
+    for key in _STRIPPED_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def pw_cat_supports_raw(refresh=False):
+    """Whether pw-cat supports the raw + properties playback/capture mode.
+
+    PipeWire 0.3.48 ships a pw-cat without --raw or -P/--properties, so the
+    caller must fall back to the pipewire-pulse compatible pacat/parec
+    commands there.  The result is cached; pass refresh=True to re-probe.
+    """
+    global _PW_CAT_RAW_SUPPORT
+    if _PW_CAT_RAW_SUPPORT is not None and not refresh:
+        return bool(_PW_CAT_RAW_SUPPORT)
+    supported = False
+    try:
+        p = subprocess.run(
+            ['pw-cat', '--help'], capture_output=True, text=True,
+            timeout=2.0, env=host_env())
+        out_text = getattr(p, 'stdout', '')
+        err_text = getattr(p, 'stderr', '')
+        if isinstance(out_text, (bytes, bytearray)):
+            out_text = out_text.decode('utf-8', 'replace')
+        if isinstance(err_text, (bytes, bytearray)):
+            err_text = err_text.decode('utf-8', 'replace')
+        text = f'{out_text or ""}\n{err_text or ""}'
+        has_raw = re.search(r'(?:^|[\s,])--raw(?:\s|,|=|$)', text) is not None
+        has_properties = (
+            re.search(r'(?:^|[\s,])--properties(?:\s|,|=|$)', text) is not None
+            or re.search(r'(?:^|[\s,])-P(?:\s|,|=|$)', text) is not None)
+        supported = bool(has_raw and has_properties)
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    _PW_CAT_RAW_SUPPORT = supported
+    return supported
+
+
 def _run_cmd(cmd, timeout=3.0, **kwargs):
+    if kwargs.get('env') is None:
+        kwargs['env'] = host_env()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout, **kwargs)
@@ -609,9 +676,169 @@ def find_dualsense_source(prefer_default=True):
     return candidates[0]
 
 
-def find_source_for_card(card_id):
-    """PipeWire source node name whose ALSA device is hw:<card_id> (e.g. Controller_1)."""
-    if not card_id:
+_ALSA_CARD_PROP_KEYS = (
+    'api.alsa.card',
+    'api.alsa.pcm.card',
+    'api.alsa.card.id',
+    'api.alsa.pcm.card.id',
+    'api.alsa.card.name',
+    'api.alsa.pcm.card.name',
+    'api.alsa.card.longname',
+    'api.alsa.pcm.card.longname',
+)
+
+_ALSA_CARD_PATH_PREFIXES = (
+    'hw', 'plughw', 'front', 'sysdefault', 'default', 'dmix', 'dsnoop',
+    'plug',
+)
+
+
+def _normalize_card_text(value):
+    return str(value).strip().strip('"').strip("'").lower()
+
+
+def _card_identifiers(card):
+    """Return (name-tokens, index-tokens) for a card dict/str/int."""
+    names = set()
+    indexes = set()
+
+    def add_name(value):
+        if value is None:
+            return
+        text = _normalize_card_text(value)
+        if text:
+            names.add(text)
+
+    def add_index(value):
+        if value is None or isinstance(value, bool):
+            return
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            add_name(value)
+            return
+        indexes.add(number)
+
+    if isinstance(card, dict):
+        for key in ('id', 'name', 'longname'):
+            add_name(card.get(key))
+        add_index(card.get('index'))
+    elif isinstance(card, bool):
+        pass
+    elif isinstance(card, int):
+        add_index(card)
+    elif card is not None:
+        text = str(card).strip()
+        if text:
+            if text.lstrip('-').isdigit():
+                add_index(text)
+            else:
+                add_name(text)
+    return names, indexes
+
+
+def _alsa_path_matches_card(path, names, indexes):
+    if path is None:
+        return False
+    text = str(path).strip().strip('"').strip("'")
+    if not text:
+        return False
+    if text.lower().startswith('card='):
+        rest = text.split('=', 1)[1]
+    else:
+        if ':' not in text:
+            return False
+        prefix, rest = text.split(':', 1)
+        if prefix.strip().lower() not in _ALSA_CARD_PATH_PREFIXES:
+            return False
+    card_spec = None
+    for part in rest.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if '=' in part:
+            key, value = part.split('=', 1)
+            if key.strip().lower() == 'card':
+                card_spec = value.strip()
+                break
+            continue
+        if card_spec is None:
+            card_spec = part
+            break
+    if not card_spec:
+        return False
+    key = _normalize_card_text(card_spec)
+    if not key:
+        return False
+    if key in names:
+        return True
+    try:
+        return int(key) in indexes
+    except ValueError:
+        return False
+
+
+_STRONG_CARD_PROP_KEYS = (
+    'api.alsa.card',
+    'api.alsa.pcm.card',
+    'api.alsa.card.id',
+    'api.alsa.pcm.card.id',
+)
+
+_WEAK_CARD_PROP_KEYS = (
+    'api.alsa.card.name',
+    'api.alsa.pcm.card.name',
+    'api.alsa.card.longname',
+    'api.alsa.pcm.card.longname',
+)
+
+
+def _card_value_matches(value, names, indexes):
+    key = _normalize_card_text(value)
+    if not key:
+        return None
+    if key in names:
+        return True
+    if key.lstrip('-').isdigit():
+        try:
+            return int(key) in indexes
+        except ValueError:
+            return False
+    return False
+
+
+def _pw_node_props_match_card(props, names, indexes):
+    # Strong identifiers (card index / id / path) take precedence.  If any
+    # strong identifier is present on the node, a mismatch must not fall
+    # back to friendly-name matching (two DualSense cards share the same
+    # product name; e.g. physical USB vs bridged virtual USB).
+    strong_seen = False
+    for prop in _STRONG_CARD_PROP_KEYS:
+        value = props.get(prop)
+        if value is None or str(value).strip() == '':
+            continue
+        strong_seen = True
+        if _card_value_matches(value, names, indexes):
+            return True
+    path = props.get('api.alsa.path')
+    if path is not None and str(path).strip() != '':
+        strong_seen = True
+        if _alsa_path_matches_card(path, names, indexes):
+            return True
+    if strong_seen:
+        return False
+    for prop in _WEAK_CARD_PROP_KEYS:
+        value = props.get(prop)
+        if value is None:
+            continue
+        if _card_value_matches(value, names, indexes):
+            return True
+    return False
+
+
+def _find_pw_node_for_card(card, media_class):
+    names, indexes = _card_identifiers(card)
+    if not names and not indexes:
         return None
     rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
     if rc != 0:
@@ -620,16 +847,22 @@ def find_source_for_card(card_id):
         data = json.loads(out)
     except Exception:
         return None
-    want = {f'hw:{card_id}', f'plughw:{card_id}'}
     for obj in data:
         if obj.get('type') != 'PipeWire:Interface:Node':
             continue
         props = (obj.get('info') or {}).get('props') or {}
-        if props.get('media.class') != 'Audio/Source':
+        if props.get('media.class') != media_class:
             continue
-        if str(props.get('api.alsa.path', '')) in want:
-            return str(props.get('node.name', ''))
+        if _pw_node_props_match_card(props, names, indexes):
+            node_name = str(props.get('node.name', ''))
+            if node_name and not node_name.startswith('-'):
+                return node_name
     return None
+
+
+def find_source_for_card(card):
+    """PipeWire source node name for an ALSA card (dict, id or index)."""
+    return _find_pw_node_for_card(card, 'Audio/Source')
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +912,7 @@ class MonitorTap:
     def active(self):
         return self._proc is not None and self._proc.poll() is None
 
-    def _spawn_parec(self, source):
+    def _spawn_parec(self, source, env=None):
         cmd = [
             'parec', '--raw', '--format=float32le',
             f'--rate={self.rate}', f'--channels={self.channels}',
@@ -692,9 +925,10 @@ class MonitorTap:
         ]
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, bufsize=0)
+            stderr=subprocess.DEVNULL, bufsize=0,
+            env=host_env() if env is None else env)
 
-    def _spawn_pwcat(self, source):
+    def _spawn_pwcat(self, source, env=None):
         cmd = [
             'pw-cat', '--record', '--raw', '--format=f32',
             f'--rate={self.rate}', f'--channels={self.channels}',
@@ -706,7 +940,8 @@ class MonitorTap:
         cmd += [f'--target={source}', '-']
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, bufsize=0)
+            stderr=subprocess.DEVNULL, bufsize=0,
+            env=host_env() if env is None else env)
 
     def _setup_proc(self, proc, backend):
         self._proc = proc
@@ -746,6 +981,12 @@ class MonitorTap:
                         f'MonitorTap: parec failed for {source}: '
                         f'{"; ".join(errors)}')
         if use_pwcat:
+            if not pw_cat_supports_raw():
+                errors.append(
+                    'pw-cat: --raw/--properties not supported '
+                    '(PipeWire too old; need parec from pulseaudio-utils)')
+                use_pwcat = False
+        if use_pwcat:
             try:
                 proc = self._spawn_pwcat(source)
             except (FileNotFoundError, OSError) as exc:
@@ -771,6 +1012,8 @@ class MonitorTap:
                 and self.backend == 'auto' and self.source):
             proc = self._proc
             if proc is not None and proc.poll() is not None and not self._buf:
+                if not pw_cat_supports_raw():
+                    return False
                 try:
                     new_proc = self._spawn_pwcat(self.source)
                     time.sleep(0.02)
@@ -890,9 +1133,9 @@ class MonitorTap:
 # PipeWire runtime virtual sink helpers (used by MicBridge)
 # ---------------------------------------------------------------------------
 
-def pw_node_id_by_name(name, timeout=3.0):
+def pw_node_id_by_name(name, timeout=3.0, env=None):
     """Find a PipeWire global node id by node.name (via pw-cli ls Node)."""
-    rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=timeout)
+    rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=timeout, env=env)
     if rc == 0 and out:
         cur_id = None
         for line in out.splitlines():
@@ -904,7 +1147,7 @@ def pw_node_id_by_name(name, timeout=3.0):
             if m and cur_id is not None and m.group(1) == name:
                 return cur_id
     # Fallback: pw-dump JSON (slower but authoritative).
-    rc, out, _ = _run_cmd(['pw-dump'], timeout=timeout + 2.0)
+    rc, out, _ = _run_cmd(['pw-dump'], timeout=timeout + 2.0, env=env)
     if rc == 0:
         try:
             data = json.loads(out)
@@ -917,16 +1160,19 @@ def pw_node_id_by_name(name, timeout=3.0):
     return None
 
 
-def create_null_sink(name, description=None, channels=2, timeout=3.0):
+def create_null_sink(name, description=None, channels=2, timeout=3.0,
+                     env=None):
     """Create a runtime PipeWire null Audio/Sink and return its node id.
 
     Uses pw-cli create-node adapter with a null-audio-sink factory and
     object.linger=true so the node survives the pw-cli client disconnecting.
     """
     # Remove a stale node with the exact same name first.
-    existing = pw_node_id_by_name(name, timeout=timeout)
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
+        raise AudioError(f'invalid virtual sink name: {name!r}')
+    existing = pw_node_id_by_name(name, timeout=timeout, env=env)
     if existing is not None:
-        destroy_pw_node(existing, timeout=timeout)
+        destroy_pw_node(existing, timeout=timeout, env=env)
 
     desc_part = ''
     if description:
@@ -945,7 +1191,8 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0):
     try:
         p = subprocess.run(['pw-cli', 'create-node', 'adapter', props],
                            text=True, capture_output=True,
-                           timeout=timeout + 2.0)
+                           timeout=timeout + 2.0,
+                           env=host_env() if env is None else env)
     except FileNotFoundError as exc:
         raise AudioError('pw-cli not found; cannot create virtual sink') from exc
     except subprocess.TimeoutExpired as exc:
@@ -959,9 +1206,10 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0):
     node_id = None
     sink_listed = False
     while time.monotonic() < deadline:
-        node_id = pw_node_id_by_name(name, timeout=1.0)
+        node_id = pw_node_id_by_name(name, timeout=1.0, env=env)
         if node_id is not None:
-            rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'], timeout=1.0)
+            rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'],
+                                  timeout=1.0, env=env)
             if rc == 0 and any(
                     len(line.split('\t')) >= 2 and line.split('\t')[1] == name
                     for line in out.splitlines()):
@@ -970,24 +1218,25 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0):
         time.sleep(0.05)
     if node_id is None or not sink_listed:
         if node_id is not None:
-            destroy_pw_node(node_id, timeout=timeout)
+            destroy_pw_node(node_id, timeout=timeout, env=env)
         raise AudioError(
             f'virtual sink {name} did not appear in PipeWire/Pulse '
             f'(node_id={node_id})')
     return node_id
 
 
-def destroy_pw_node(node_id, timeout=3.0):
+def destroy_pw_node(node_id, timeout=3.0, env=None):
     if node_id is None:
         return False
     try:
         subprocess.run(['pw-cli', 'destroy', str(int(node_id))],
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, timeout=timeout,
+                       env=host_env() if env is None else env)
     except Exception:
         return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=1.0)
+        rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=1.0, env=env)
         if rc == 0 and not re.search(
                 rf'^\s*id\s+{int(node_id)}\s*,', out, re.MULTILINE):
             return True
@@ -999,27 +1248,9 @@ def destroy_pw_node(node_id, timeout=3.0):
 # PipeWire sink playback (mixed with system output)
 # ---------------------------------------------------------------------------
 
-def find_sink_for_card(card_id):
-    """PipeWire sink node name whose ALSA device is hw:<card_id>."""
-    if not card_id:
-        return None
-    rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
-    if rc != 0:
-        return None
-    try:
-        data = json.loads(out)
-    except Exception:
-        return None
-    want = {f'hw:{card_id}', f'plughw:{card_id}'}
-    for obj in data:
-        if obj.get('type') != 'PipeWire:Interface:Node':
-            continue
-        props = (obj.get('info') or {}).get('props') or {}
-        if props.get('media.class') != 'Audio/Sink':
-            continue
-        if str(props.get('api.alsa.path', '')) in want:
-            return str(props.get('node.name', ''))
-    return None
+def find_sink_for_card(card):
+    """PipeWire sink node name for an ALSA card (dict, id or index)."""
+    return _find_pw_node_for_card(card, 'Audio/Sink')
 
 
 def sink_volume(sink_name):
@@ -1058,14 +1289,18 @@ class PwOut:
     channels 3-4 (haptics) of the same 4-channel device.
     """
 
-    def __init__(self, sink, rate=RATE, channels=CHANNELS, latency_ms=20):
+    def __init__(self, sink, rate=RATE, channels=CHANNELS, latency_ms=20,
+                 env=None):
         self.sink = sink
         self.rate = int(rate)
         self.channels = int(channels)
         self.latency_ms = int(latency_ms)
         self.node_name = f'ds5-haptics-{os.getpid()}'
+        self._env = env
         self._proc = None
         self._broken = False
+        self._backend = None
+        self._sample_format = 's16'
 
     @property
     def is_open(self):
@@ -1078,9 +1313,7 @@ class PwOut:
     def _properties(self):
         return f'application.name=dualsense-linux node.name={self.node_name}'
 
-    def open(self):
-        if self._proc is not None:
-            return self
+    def _pwcat_cmd(self):
         cmd = [
             'pw-cat', '--playback', '--raw', '--format=s16',
             f'--rate={self.rate}', f'--channels={self.channels}',
@@ -1092,11 +1325,64 @@ class PwOut:
             '-P', self._properties(),
             f'--target={self.sink}', '-',
         ]
-        self._proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, bufsize=0)
-        self._broken = False
-        return self
+        return cmd
+
+    def _pacat_cmd(self):
+        cmd = [
+            'pacat', '--playback', '--raw', '--format=float32le',
+            f'--rate={self.rate}', f'--channels={self.channels}',
+        ]
+        if self.channels == 4:
+            cmd.append(
+                '--channel-map=front-left,front-right,rear-left,rear-right')
+        cmd.append(f'--device={self.sink}')
+        cmd += [
+            f'--latency-msec={self.latency_ms}',
+            f'--process-time-msec={max(1, self.latency_ms // 2)}',
+            '--client-name=dualsense-linux',
+            f'--stream-name={self.node_name}',
+        ]
+        return cmd
+
+    def open(self):
+        if self._proc is not None:
+            return self
+        candidates = []
+        if pw_cat_supports_raw():
+            candidates.append(('pwcat', self._pwcat_cmd(), 's16'))
+        candidates.append(('pacat', self._pacat_cmd(), 'float32le'))
+        errors = []
+        env = host_env() if self._env is None else self._env
+        for backend, cmd, sample_format in candidates:
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, bufsize=0, env=env)
+            except (FileNotFoundError, OSError) as exc:
+                errors.append(f'{cmd[0]}: {exc}')
+                continue
+            time.sleep(0.05)
+            rc = proc.poll()
+            if rc is None or not isinstance(rc, int):
+                self._proc = proc
+                self._backend = backend
+                self._sample_format = sample_format
+                self._broken = False
+                return self
+            errors.append(f'{cmd[0]} exited rc={rc}')
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+        raise AudioError(
+            f'PwOut: cannot start playback to {self.sink}: '
+            f'{"; ".join(errors) if errors else "no playback backend"}')
 
     def _stream_input(self):
         rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', 'sink-inputs'], timeout=3.0)
@@ -1140,13 +1426,23 @@ class PwOut:
     def write_floats(self, frames):
         if self._proc is None or self._broken:
             raise AudioError('PwOut is not open')
-        data = float32_to_s16(np.asarray(frames, dtype=np.float32), channels=self.channels)
+        arr = np.asarray(frames, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != self.channels:
+            raise ValueError(
+                f'expected float array shape (n, {self.channels}), got {arr.shape}')
+        if self._sample_format == 'float32le':
+            arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+            arr = np.clip(arr, -1.0, 1.0)
+            data = np.ascontiguousarray(arr, dtype='<f4').tobytes()
+        else:
+            data = float32_to_s16(arr, channels=self.channels).tobytes()
         try:
-            self._proc.stdin.write(data.tobytes())
+            self._proc.stdin.write(data)
             self._proc.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
             self._broken = True
-            raise AudioError(f'pw-cat playback stream closed: {exc}') from exc
+            backend = self._backend or 'pw-cat'
+            raise AudioError(f'{backend} playback stream closed: {exc}') from exc
 
     def close(self):
         proc = self._proc

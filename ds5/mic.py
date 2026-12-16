@@ -22,6 +22,8 @@ from .audio import (
     create_null_sink,
     destroy_pw_node,
     find_dualsense_source,
+    host_env,
+    pw_cat_supports_raw,
 )
 from .rnnoise import (
     RNNoiseDenoise,
@@ -509,7 +511,7 @@ class MicBridge:
             return self.denoise.rnnoise_available
 
     # -- process setup -----------------------------------------------------
-    def _spawn_capture(self, source):
+    def _spawn_capture(self, source, env=None):
         backend = self.capture_backend
         cmds = []
         pw_cmd = [
@@ -519,18 +521,30 @@ class MicBridge:
             'parec', '--raw', '--format=float32le',
             f'--rate={RATE}', '--channels=1', f'--device={source}',
             '--latency-msec=20', '--process-time-msec=10']
-        if backend == 'parec':
+        if backend == 'pwcat':
+            if not pw_cat_supports_raw():
+                raise AudioError(
+                    'MicBridge: pw-cat raw mode is unsupported on this '
+                    'PipeWire version; use capture_backend=parec or auto')
+            cmds = [('pwcat', pw_cmd), ('parec', pa_cmd)]
+        elif backend == 'parec':
+            # Try parec first; only probe pw-cat if parec actually fails.
             cmds = [('parec', pa_cmd), ('pwcat', pw_cmd)]
-        elif backend == 'pwcat':
+        elif pw_cat_supports_raw():
             cmds = [('pwcat', pw_cmd), ('parec', pa_cmd)]
         else:
-            cmds = [('pwcat', pw_cmd), ('parec', pa_cmd)]
+            cmds = [('parec', pa_cmd)]
+        proc_env = host_env() if env is None else env
         errors = []
         for name, cmd in cmds:
+            if name == 'pwcat' and backend == 'parec' \
+                    and not pw_cat_supports_raw():
+                errors.append('pwcat: raw mode unsupported by PipeWire')
+                continue
             try:
                 proc = subprocess.Popen(
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL, bufsize=0)
+                    stderr=subprocess.DEVNULL, bufsize=0, env=proc_env)
             except (FileNotFoundError, OSError) as exc:
                 errors.append(f'{name}: {exc}')
                 continue
@@ -546,19 +560,22 @@ class MicBridge:
         raise AudioError(
             f'MicBridge: cannot capture source {source}: {"; ".join(errors)}')
 
-    def _spawn_playback(self, sink_name):
+    def _spawn_playback(self, sink_name, env=None):
         cmds = [
             ['pw-cat', '--playback', '--raw', '--format=f32',
              f'--rate={RATE}', '--channels=2', f'--target={sink_name}', '-'],
             ['pacat', '--playback', '--raw', '--format=float32le',
              f'--rate={RATE}', '--channels=2', f'--device={sink_name}'],
         ]
+        if not pw_cat_supports_raw():
+            cmds = cmds[1:]
+        proc_env = host_env() if env is None else env
         errors = []
         for cmd in cmds:
             try:
                 proc = subprocess.Popen(
                     cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, bufsize=0)
+                    stderr=subprocess.DEVNULL, bufsize=0, env=proc_env)
             except (FileNotFoundError, OSError) as exc:
                 errors.append(f'{cmd[0]}: {exc}')
                 continue

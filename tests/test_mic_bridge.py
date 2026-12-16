@@ -19,6 +19,7 @@ if _ROOT not in sys.path:
 
 from ds5 import mic as mic_mod  # noqa: E402
 from ds5 import rnnoise as rnnoise_mod  # noqa: E402
+from ds5.audio import AudioError  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
 from ds5.mic import MicBridge, MicDenoise  # noqa: E402
@@ -445,7 +446,7 @@ class EngineMicWiringTests(unittest.TestCase):
                 mock.patch.object(mic_mod, 'MicBridge') as ctor:
             eng._sync_mic()
             ctor.assert_not_called()
-            find.assert_called_with('Controller_1')
+            find.assert_called_with({'id': 'Controller_1'})
         self.assertFalse(eng.status['mic'])
         self.assertIsNone(eng._mic)
         self.assertGreater(eng._mic_retry_at, time.monotonic())
@@ -622,6 +623,96 @@ class MicBridgeGenerationTests(unittest.TestCase):
                     os.close(fd)
                 except OSError:
                     pass
+
+
+class MicBridgeBackendSelectionTests(unittest.TestCase):
+    def test_capture_auto_falls_back_to_parec_when_raw_unsupported(self):
+        b = MicBridge(source='fake-src', capture_backend='auto')
+        proc = _FakeProc()
+        with mock.patch.object(mic_mod, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(mic_mod, 'host_env',
+                                  return_value={'HOST': '1'}), \
+                mock.patch.object(mic_mod.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(mic_mod.time, 'sleep'):
+            got, backend = b._spawn_capture('src')
+        self.assertIs(got, proc)
+        self.assertEqual(backend, 'parec')
+        self.assertEqual(popen.call_count, 1)
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], 'parec')
+        self.assertIn('--raw', cmd)
+        self.assertIn('--format=float32le', cmd)
+        self.assertIn('--device=src', cmd)
+        self.assertEqual(popen.call_args.kwargs['env'], {'HOST': '1'})
+
+    def test_capture_explicit_pwcat_rejects_unsupported_raw(self):
+        b = MicBridge(source='fake-src', capture_backend='pwcat')
+        with mock.patch.object(mic_mod, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(mic_mod.subprocess, 'Popen') as popen:
+            with self.assertRaises(AudioError):
+                b._spawn_capture('src')
+        popen.assert_not_called()
+
+    def test_capture_explicit_parec_does_not_probe_pwcat_when_it_starts(self):
+        b = MicBridge(source='fake-src', capture_backend='parec')
+        proc = _FakeProc()
+        with mock.patch.object(mic_mod, 'pw_cat_supports_raw') as probe, \
+                mock.patch.object(mic_mod.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(mic_mod.time, 'sleep'):
+            got, backend = b._spawn_capture('src')
+        self.assertIs(got, proc)
+        self.assertEqual(backend, 'parec')
+        self.assertEqual(popen.call_args.args[0][0], 'parec')
+        probe.assert_not_called()
+
+    def test_playback_skips_pwcat_when_raw_unsupported(self):
+        b = MicBridge(source='fake-src')
+        proc = _FakeProc()
+        with mock.patch.object(mic_mod, 'pw_cat_supports_raw',
+                               return_value=False), \
+                mock.patch.object(mic_mod.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(mic_mod.time, 'sleep'):
+            got = b._spawn_playback('test-sink')
+        self.assertIs(got, proc)
+        self.assertEqual(popen.call_count, 1)
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], 'pacat')
+        self.assertIn('--playback', cmd)
+        self.assertIn('--device=test-sink', cmd)
+
+    def test_capture_still_prefers_pwcat_when_raw_supported(self):
+        b = MicBridge(source='fake-src', capture_backend='auto')
+        proc = _FakeProc()
+        with mock.patch.object(mic_mod, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(mic_mod.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(mic_mod.time, 'sleep'):
+            got, backend = b._spawn_capture('src')
+        self.assertIs(got, proc)
+        self.assertEqual(backend, 'pwcat')
+        self.assertEqual(popen.call_args.args[0][0], 'pw-cat')
+        self.assertIn('--raw', popen.call_args.args[0])
+
+    def test_playback_still_prefers_pwcat_when_raw_supported(self):
+        b = MicBridge(source='fake-src')
+        proc = _FakeProc()
+        with mock.patch.object(mic_mod, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(mic_mod.subprocess, 'Popen',
+                                  return_value=proc) as popen, \
+                mock.patch.object(mic_mod.time, 'sleep'):
+            got = b._spawn_playback('test-sink')
+        self.assertIs(got, proc)
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], 'pw-cat')
+        self.assertIn('--raw', cmd)
+        self.assertIn('--target=test-sink', cmd)
 
 
 class MicConcurrencyTests(unittest.TestCase):

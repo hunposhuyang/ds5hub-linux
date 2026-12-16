@@ -421,6 +421,93 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertFalse(eng.status['mic'])
 
 
+class EngineAudioOpenCleanupTests(unittest.TestCase):
+    def _config(self, values=None):
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        try:
+            json.dump(values or {}, tmp)
+            tmp.close()
+            return Config(tmp.name)
+        finally:
+            os.unlink(tmp.name)
+
+    def _engine(self):
+        eng = Engine(self._config({'mic_denoise': False}), manage_bridge=False)
+        eng.running.set()
+        return eng
+
+    def test_tap_failure_closes_pwout_and_passes_card_dict(self):
+        eng = self._engine()
+        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                    virtual=True)
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/vhci/card4'}
+        out = mock.Mock()
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[card]), \
+                mock.patch('ds5.audio.find_sink_for_card',
+                           return_value='ds-sink') as find_sink, \
+                mock.patch('ds5.audio.PwOut', return_value=out) as pwout, \
+                mock.patch('ds5.audio._run_cmd', return_value=(0, '', '')), \
+                mock.patch.object(eng, '_build_tap',
+                                  side_effect=RuntimeError('tap boom')):
+            self.assertFalse(eng._open_audio(dev))
+        find_sink.assert_called_once_with(card)
+        pwout.assert_called_once_with('ds-sink')
+        out.open.assert_called_once_with()
+        out.close.assert_called_once_with()
+        self.assertIsNone(eng._out)
+        self.assertFalse(eng.status['audio'])
+        self.assertFalse(eng.status['haptics'])
+        self.assertIn('tap boom', eng.status['error'] or '')
+        self.assertGreater(eng._audio_retry_at, 0.0)
+
+    def test_tap_failure_closes_alsaout_fallback(self):
+        eng = self._engine()
+        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                    virtual=False)
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/usb/card4'}
+        out = mock.Mock()
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[card]), \
+                mock.patch('ds5.audio.find_sink_for_card',
+                           return_value=None), \
+                mock.patch('ds5.audio.AlsaOut', return_value=out) as alsa, \
+                mock.patch.object(eng, '_build_tap',
+                                  side_effect=RuntimeError('tap boom')):
+            self.assertFalse(eng._open_audio(dev))
+        alsa.assert_called_once_with(card=4)
+        out.open.assert_called_once_with()
+        out.close.assert_called_once_with()
+        self.assertIsNone(eng._out)
+
+    def test_failure_after_tap_swap_closes_out_and_tap(self):
+        eng = self._engine()
+        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                    virtual=True)
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/vhci/card4'}
+        out = mock.Mock()
+        tap = mock.Mock()
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[card]), \
+                mock.patch('ds5.audio.find_sink_for_card',
+                           return_value='ds-sink'), \
+                mock.patch('ds5.audio.PwOut', return_value=out), \
+                mock.patch('ds5.audio._run_cmd', return_value=(0, '', '')), \
+                mock.patch.object(eng, '_build_tap', return_value=tap), \
+                mock.patch.object(eng, '_discard_pending_events',
+                                  side_effect=RuntimeError('post tap boom')):
+            self.assertFalse(eng._open_audio(dev))
+        tap.close.assert_called_once_with()
+        out.close.assert_called_once_with()
+        self.assertIsNone(eng._out)
+        self.assertIsNone(eng._tap)
+        self.assertFalse(eng.status['audio'])
+        self.assertIn('post tap boom', eng.status['error'] or '')
+
+
 class MonitorTapCommandTests(unittest.TestCase):
     def test_four_channel_parec_gets_explicit_channel_map(self):
         tap = MonitorTap(source='ds.monitor', channels=4)

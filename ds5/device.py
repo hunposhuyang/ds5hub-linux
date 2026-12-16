@@ -2,7 +2,7 @@
 import glob
 import os
 
-from . import PIDS, VID
+from . import PIDS, PID_EDGE, VID
 
 SYSFS_ROOT = '/sys'
 DEV_ROOT = '/dev'
@@ -19,6 +19,10 @@ class HidDevice:
         self.uniq = uniq
         self.virtual = virtual  # True when this node is the vhci-hcd virtual USB device
         self.hid_id = hid_id    # sysfs HID device id (e.g. 0005:054C:0CE6.0017)
+
+    @property
+    def is_edge(self):
+        return self.product == PID_EDGE
 
     def open(self, nonblocking=False, readonly=False):
         flags = os.O_RDWR if not readonly else os.O_RDONLY

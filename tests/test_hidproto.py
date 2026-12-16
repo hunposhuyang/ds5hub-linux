@@ -291,6 +291,65 @@ class TestInputParsing(unittest.TestCase):
         self.assertEqual(hp.battery(bt), (55, 'charging'))
         self.assertEqual(hp.battery(bt, offset=54), (55, 'charging'))
 
+    def test_usb_parse_edge_buttons(self):
+        base = self._make_usb()
+        parsed_base = hp.parse_input_usb(base)
+        edge_keys = ('fn1', 'fn2', 'paddle_left', 'paddle_right')
+        for key in edge_keys:
+            self.assertIn(key, parsed_base['buttons'])
+            self.assertIs(parsed_base['buttons'][key], False)
+
+        data = bytearray(base)
+        data[10] = 0xF5  # Edge extra buttons + PS + mute
+        parsed = hp.parse_input_usb(data)
+        for key in edge_keys:
+            self.assertIs(parsed['buttons'][key], True)
+        self.assertIs(parsed['buttons']['ps'], True)
+        self.assertIs(parsed['buttons']['mute'], True)
+        self.assertIs(parsed['buttons']['touchpad'], False)
+        for key, value in parsed_base['buttons'].items():
+            if key not in edge_keys:
+                self.assertIs(parsed['buttons'][key], value, key)
+        for key in parsed_base:
+            if key != 'buttons':
+                self.assertEqual(parsed[key], parsed_base[key], key)
+
+        # Partial edge bits map to the expected individual buttons.
+        data[10] = 0x15
+        parsed = hp.parse_input_usb(data)
+        self.assertIs(parsed['buttons']['fn1'], True)
+        self.assertIs(parsed['buttons']['fn2'], False)
+        self.assertIs(parsed['buttons']['paddle_left'], False)
+        self.assertIs(parsed['buttons']['paddle_right'], False)
+
+    def test_bt_parse_edge_buttons(self):
+        usb = self._make_usb()
+        usb[10] = 0xF5
+        bt = bytearray(78)
+        bt[0] = 0x31
+        bt[1] = 0x70
+        bt[2:65] = usb[1:64]
+        self.assertEqual(bt[11], 0xF5)
+        parsed = hp.parse_input_bt(bt)
+        self.assertEqual(parsed, hp.parse_input_usb(usb))
+        edge_keys = ('fn1', 'fn2', 'paddle_left', 'paddle_right')
+        for key in edge_keys:
+            self.assertIs(parsed['buttons'][key], True)
+
+        bt[11] = 0x45  # paddle_left + PS + mute
+        parsed = hp.parse_input_bt(bt)
+        self.assertIs(parsed['buttons']['fn1'], False)
+        self.assertIs(parsed['buttons']['fn2'], False)
+        self.assertIs(parsed['buttons']['paddle_left'], True)
+        self.assertIs(parsed['buttons']['paddle_right'], False)
+        self.assertIs(parsed['buttons']['ps'], True)
+        self.assertIs(parsed['buttons']['mute'], True)
+        self.assertIs(parsed['buttons']['touchpad'], False)
+        self.assertEqual(parsed['dpad'], 5)
+        self.assertTrue(parsed['buttons']['cross'])
+        self.assertTrue(parsed['buttons']['r1'])
+        self.assertEqual(parsed['sticks'], {'lx': 0x10, 'ly': 0x20, 'rx': 0x30, 'ry': 0x40})
+
     def test_battery_states(self):
         self.assertEqual(hp.battery(0x05), (55, 'discharging'))
         self.assertEqual(hp.battery(0x15), (55, 'charging'))

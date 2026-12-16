@@ -456,6 +456,8 @@ class Engine:
     def _open_audio(self, dev):
         if not self.running.is_set():
             return False
+        out = None
+        tap = None
         try:
             from .audio import AlsaOut, PwOut, list_dualsense_cards, find_sink_for_card
             card = None
@@ -472,23 +474,31 @@ class Engine:
             sink = None
             if card is not None:
                 try:
-                    sink = find_sink_for_card(card.get('id'))
+                    sink = find_sink_for_card(card)
                 except Exception:
                     sink = None
             self._sink = sink
             self._using_pw = False
-            out = None
+            candidate = None
             if sink:
                 try:
-                    out = PwOut(sink)
-                    out.open()
-                    self._using_pw = True
+                    candidate = PwOut(sink)
+                    candidate.open()
                 except Exception:
-                    out = None
-            if out is None:
+                    if candidate is not None:
+                        try:
+                            candidate.close()
+                        except Exception:
+                            pass
+                    candidate = None
+            if candidate is not None:
+                out = candidate
+                self._using_pw = True
+            else:
                 out = AlsaOut(card=card['index'] if card else None)
                 out.open()
                 self._sink = None
+
             def abort_audio(tap=None):
                 for closer in (tap, out):
                     if closer is not None:
@@ -539,7 +549,27 @@ class Engine:
             self.status['error'] = f'audio: {exc}'
             self.status['audio'] = False
             self.status['haptics'] = False
+            if tap is not None:
+                with self._tap_lock:
+                    if self._tap is tap:
+                        self._tap = None
+            closers = []
+            seen = set()
+            for obj in (tap, out, self._out):
+                if obj is not None and id(obj) not in seen:
+                    seen.add(id(obj))
+                    closers.append(obj)
+            for obj in closers:
+                try:
+                    closer = getattr(obj, 'close', None)
+                    if closer is not None:
+                        closer()
+                except Exception:
+                    pass
             self._out = None
+            self._sink = None
+            self._using_pw = False
+            self._tap_channels = 2
             self._audio_retry_at = time.monotonic() + 1.0
             return False
 
@@ -553,7 +583,14 @@ class Engine:
         else:
             tap = MonitorTap()
             channels = 2
-        tap.start()
+        try:
+            tap.start()
+        except Exception:
+            try:
+                tap.close()
+            except Exception:
+                pass
+            raise
         self._tap_channels = channels
         return tap
 
@@ -857,20 +894,21 @@ class Engine:
             self._set_mic_inactive('手柄麦克风源未就绪（等待音频卡）')
             self._mic_retry_at = now + 1.5
             return
-        card_id = card.get('id') if hasattr(card, 'get') else None
-        if not card_id:
+        card_id = card.get('id') if hasattr(card, 'get') else card
+        has_index = isinstance(card, dict) and card.get('index') is not None
+        if not card_id and not has_index:
             self._set_mic_inactive('手柄麦克风源未就绪（缺少音频卡 ID）')
             self._mic_retry_at = now + 1.5
             return
         try:
             from .audio import find_source_for_card
-            source = find_source_for_card(card_id)
+            source = find_source_for_card(card)
             lookup_err = None
         except Exception as exc:
             source = None
             lookup_err = f'{type(exc).__name__}: {exc}'
         if not source:
-            msg = lookup_err or f'手柄麦克风源未就绪（card={card_id}）'
+            msg = lookup_err or f'手柄麦克风源未就绪（card={card_id or "?"}）'
             self._set_mic_inactive(msg)
             self._mic_retry_at = now + 1.5
             return

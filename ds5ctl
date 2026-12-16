@@ -1,3 +1,69 @@
 #!/bin/sh
+# Launch the ds5ctl command-line diagnostics tool.
+# Interpreter selection mirrors ds5ui: use $DS5_PYTHON, else a Python 3 that
+# can import numpy/scipy directly or via a matching-version local .venv,
+# else the local .venv interpreter.
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
-exec ./.venv/bin/python -m ds5.cli "$@"
+
+_venv_site_paths() {
+    py="$1"
+    ver="$("$py" -c 'import sys; sys.stdout.write("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+    [ -n "$ver" ] || return 0
+    out=""
+    for d in "$PWD/.venv/lib/python$ver/site-packages" \
+             "$PWD/.venv/lib64/python$ver/site-packages"; do
+        if [ -d "$d" ]; then
+            if [ -n "$out" ]; then
+                out="$out:$d"
+            else
+                out="$d"
+            fi
+        fi
+    done
+    printf '%s' "$out"
+}
+
+_usable_cli_python() {
+    py="$1"
+    "$py" -c 'import numpy, scipy' >/dev/null 2>&1 && return 0
+    extra="$(_venv_site_paths "$py")"
+    [ -n "$extra" ] || return 1
+    PYTHONPATH="$extra${PYTHONPATH:+:$PYTHONPATH}" \
+        "$py" -c 'import numpy, scipy' >/dev/null 2>&1
+}
+
+if [ -n "${DS5_PYTHON:-}" ]; then
+    PY="$DS5_PYTHON"
+else
+    PY=""
+    for cand in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)" \
+                "$PWD/.venv/bin/python"; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if _usable_cli_python "$cand"; then
+            PY="$cand"
+            break
+        fi
+    done
+    if [ -z "$PY" ]; then
+        for cand in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)" \
+                    "$PWD/.venv/bin/python"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+                PY="$cand"
+                break
+            fi
+        done
+    fi
+fi
+if [ -z "$PY" ]; then
+    echo "ds5ctl: python3 not found (set DS5_PYTHON to override)" >&2
+    exit 1
+fi
+
+extra="$(_venv_site_paths "$PY")"
+if [ -n "$extra" ]; then
+    PYTHONPATH="$extra:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+else
+    PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+fi
+export PYTHONPATH
+exec "$PY" -m ds5.cli "$@"

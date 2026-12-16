@@ -251,6 +251,9 @@ _BUTTON1 = (
 )
 _BUTTON2 = (
     ('ps', 0x01), ('touchpad', 0x02), ('mute', 0x04),
+    # DualSense Edge extra buttons (bits stay 0 on standard DualSense).
+    ('fn1', 0x10), ('fn2', 0x20),
+    ('paddle_left', 0x40), ('paddle_right', 0x80),
 )
 
 
