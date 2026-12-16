@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 import threading
 
 import numpy as np
@@ -47,15 +48,28 @@ def _load():
             return _lib, _load_error
         _loaded = True
         candidates = []
+
+        def _add(value):
+            if value and value not in candidates:
+                candidates.append(value)
+
+        # Packaged builds (AppImage) point DS5_LIB_DIR at bundled library
+        # directories; prefer those absolute paths over system lookup.
+        for entry in os.environ.get('DS5_LIB_DIR', '').split(os.pathsep):
+            directory = entry.strip()
+            if not directory:
+                continue
+            directory = os.path.abspath(directory)
+            for name in ('librnnoise.so.0', 'librnnoise.so'):
+                _add(os.path.join(directory, name))
         try:
             found = ctypes.util.find_library('rnnoise')
             if found:
-                candidates.append(found)
+                _add(found)
         except Exception:
             pass
         for name in ('librnnoise.so.0', 'librnnoise.so'):
-            if name not in candidates:
-                candidates.append(name)
+            _add(name)
         errors = []
         for name in candidates:
             try:

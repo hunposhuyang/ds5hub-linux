@@ -5,8 +5,11 @@ Run from the repository root with:
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -117,6 +120,105 @@ class RNNoiseWrapperTests(unittest.TestCase):
         self.assertEqual(dn.error, 'lib missing')
         y = dn.process(x)
         np.testing.assert_array_equal(y, x)
+
+
+class _FakeFunction:
+    def __init__(self, result=None):
+        self.argtypes = None
+        self.restype = None
+        self._result = result
+
+    def __call__(self, *args, **kwargs):
+        return self._result
+
+
+class _FakeLibrary:
+    def __init__(self):
+        self.rnnoise_create = _FakeFunction(1)
+        self.rnnoise_destroy = _FakeFunction()
+        self.rnnoise_process_frame = _FakeFunction(0.0)
+
+
+class RNNoiseLibraryLoadingTests(unittest.TestCase):
+    def _load_with(self, env_value, cdll_side_effect, found):
+        env = dict(os.environ)
+        if env_value is None:
+            env.pop('DS5_LIB_DIR', None)
+        else:
+            env['DS5_LIB_DIR'] = env_value
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.multiple(rnnoise, _loaded=False, _lib=None,
+                                    _load_error=None), \
+                mock.patch.object(ctypes, 'CDLL',
+                                  side_effect=cdll_side_effect), \
+                mock.patch.object(ctypes.util, 'find_library',
+                                  return_value=found):
+            return rnnoise._load()
+
+    def test_ds5_lib_dir_loads_absolute_candidates_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            so0 = os.path.join(os.path.abspath(tmp), 'librnnoise.so.0')
+            so = os.path.join(os.path.abspath(tmp), 'librnnoise.so')
+            fake = _FakeLibrary()
+            calls = []
+
+            def fake_cdll(path):
+                calls.append(path)
+                if path == so:
+                    return fake
+                raise OSError('not a valid library')
+
+            lib, error = self._load_with(
+                tmp, fake_cdll, '/system/librnnoise.so.0')
+
+        self.assertIs(lib, fake)
+        self.assertIsNone(error)
+        self.assertEqual(calls, [so0, so])
+        self.assertTrue(all(os.path.isabs(path) for path in calls))
+
+    def test_ds5_lib_dir_multiple_dirs_order_dedupe_and_tolerance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = os.path.join(os.path.abspath(tmp), 'first')
+            second = os.path.join(os.path.abspath(tmp), 'second')
+            missing = os.path.join(os.path.abspath(tmp), 'missing')
+            env_value = os.pathsep.join([first, '', missing, second, first])
+            calls = []
+
+            def fake_cdll(path):
+                calls.append(path)
+                raise OSError('missing library')
+
+            lib, error = self._load_with(env_value, fake_cdll, None)
+
+        self.assertIsNone(lib)
+        self.assertEqual(calls, [
+            os.path.join(first, 'librnnoise.so.0'),
+            os.path.join(first, 'librnnoise.so'),
+            os.path.join(missing, 'librnnoise.so.0'),
+            os.path.join(missing, 'librnnoise.so'),
+            os.path.join(second, 'librnnoise.so.0'),
+            os.path.join(second, 'librnnoise.so'),
+            'librnnoise.so.0',
+            'librnnoise.so',
+        ])
+        self.assertIsNotNone(error)
+        self.assertIn('librnnoise.so.0', error)
+
+    def test_ds5_lib_dir_unset_or_empty_falls_back_to_system_lookup(self):
+        for label, value in (('unset', None), ('empty', '')):
+            with self.subTest(label=label):
+                fake = _FakeLibrary()
+                calls = []
+
+                def fake_cdll(path):
+                    calls.append(path)
+                    return fake
+
+                lib, error = self._load_with(
+                    value, fake_cdll, '/usr/lib/librnnoise.so.0')
+                self.assertIs(lib, fake)
+                self.assertIsNone(error)
+                self.assertEqual(calls, ['/usr/lib/librnnoise.so.0'])
 
 
 class MicDenoiseRNNoiseTests(unittest.TestCase):
