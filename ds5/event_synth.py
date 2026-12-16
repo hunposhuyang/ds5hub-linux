@@ -1,0 +1,1056 @@
+"""Deterministic event/layer haptic synthesizer for DualSense grips.
+
+The synth turns protocol-level transient events and sustained layers into a
+stereo 48 kHz haptic signal tuned to the DualSense grip actuators:
+
+* transient atoms combine a few damped sinusoidal modes (low-frequency weight
+  plus mid-frequency texture) with a band-limited noise burst (mostly
+  150-300 Hz), a short 1-3 ms attack and event-specific decay;
+* sustained layers are slow, band-limited noise textures with smooth gain,
+  intensity and pan changes plus fade-out on release/TTL expiry;
+* every output is zero-mean and band-limited well below the audible band
+  (final low-pass around 340 Hz), left/right are independent, and all
+  randomness comes from deterministic per-voice/per-layer seeds.
+
+The implementation is intentionally self-contained (NumPy + SciPy only) and
+keeps the per-block cost in the low microseconds-to-milliseconds range by
+pre-rendering transients at trigger time (cached modal/window tables) and
+streaming layers with cached SOS filters.
+"""
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy import signal
+
+from .event_proto import (
+    Event,
+    Layer,
+    TRANSIENT_VARIANTS,
+    LAYER_VARIANTS,
+    LEASE_MS,
+    MAX_LAYERS_TOTAL as MAX_LAYERS,
+    MAX_LAYERS_PER_SESSION,
+)
+
+RATE = 48000
+HOP = 480
+
+MAX_VOICES = 24
+
+_LOWPASS_HZ = 340.0
+_TRANSIENT_LOWPASS_ORDER = 6
+_LAYER_LOWPASS_ORDER = 4
+_FADE_IN_S = 0.030
+_FADE_OUT_S = 0.150
+_AMP_SMOOTH_S = 0.030
+_PAN_SMOOTH_S = 0.030
+_TAIL_S = 0.020
+_INTENSITY_EXP = 1.3
+
+
+# ---------------------------------------------------------------------------
+# Deterministic numeric helpers
+
+
+def _clamp(value, lo, hi, default=0.0):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(v):
+        return float(default)
+    if v < lo:
+        return float(lo)
+    if v > hi:
+        return float(hi)
+    return v
+
+
+def _intensity_gain(intensity):
+    i = _clamp(intensity, 0.0, 1.0, 0.0)
+    if i <= 0.0:
+        return 0.0
+    return i ** _INTENSITY_EXP
+
+
+def _pan_gains(pan):
+    p = _clamp(pan, -1.0, 1.0, 0.0)
+    # Balance law: exact hard edge (opposite channel is exactly zero) and
+    # both channels at unity in the centre.
+    gl = 1.0 - max(0.0, p)   # p=-1 -> 1, p=+1 -> 0
+    gr = 1.0 + min(0.0, p)   # p=+1 -> 1, p=-1 -> 0
+    return gl, gr
+
+
+def _smooth_attack(t, attack):
+    if attack <= 0.0:
+        return np.ones_like(t)
+    u = np.clip(t / attack, 0.0, 1.0)
+    return 0.5 - 0.5 * np.cos(np.pi * u)
+
+
+@lru_cache(maxsize=64)
+def _bandpass_sos(rate: int, lo: float, hi: float, order: int = 4):
+    nyq = float(rate) / 2.0
+    lo = max(10.0, min(float(lo), nyq * 0.80))
+    hi = max(lo + 10.0, min(float(hi), nyq * 0.92))
+    return signal.butter(int(order), [lo, hi], btype='bandpass', fs=float(rate),
+                         output='sos')
+
+
+@lru_cache(maxsize=32)
+def _lowpass_sos(rate: int, hz: float = _LOWPASS_HZ, order: int = _LAYER_LOWPASS_ORDER):
+    nyq = float(rate) / 2.0
+    hz = max(20.0, min(float(hz), nyq * 0.90))
+    return signal.butter(int(order), hz, btype='low', fs=float(rate), output='sos')
+
+
+# ---------------------------------------------------------------------------
+# Recipes
+
+
+@dataclass(frozen=True)
+class _Recipe:
+    """Transient sound atom: damped modes + band-limited noise burst."""
+    dur: float
+    modes: Tuple[Tuple[float, float, float], ...]  # (freq_hz, amp, decay_s)
+    noise_lo: float
+    noise_hi: float
+    noise_amp: float
+    noise_tau: float
+    attack: float
+    peak: float
+    grain: float = 0.0
+    grain_hz: float = 0.0
+    width: float = 0.06  # stereo private-noise energy fraction
+
+
+@dataclass(frozen=True)
+class _LayerRecipe:
+    """Sustained layer: band-limited stereo noise with slow modulation."""
+    lo: float
+    hi: float
+    amp: float
+    mods: Tuple[Tuple[float, float], ...] = ()  # (rate_hz, depth)
+    corr: float = 0.94  # L/R correlation (slightly decorrelated, stable centre)
+
+
+_GENERIC_RECIPE = _Recipe(
+    dur=0.26,
+    modes=((84.0, 0.85, 0.085), (162.0, 0.52, 0.050), (245.0, 0.30, 0.028)),
+    noise_lo=150.0, noise_hi=290.0, noise_amp=0.55, noise_tau=0.045,
+    attack=0.002, peak=0.65,
+)
+
+
+# Base recipe per event is the "default" variant.  Variant overrides below
+# change durations, modal frequencies/weights, noise band and level.
+_TRANSIENT_BASE: Dict[str, _Recipe] = {
+    'weapon.fire': _Recipe(
+        dur=0.30,
+        modes=((80.0, 0.85, 0.085), (172.0, 0.55, 0.050), (258.0, 0.50, 0.024)),
+        noise_lo=165.0, noise_hi=298.0, noise_amp=0.85, noise_tau=0.034,
+        attack=0.0013, peak=0.84,
+    ),
+    'combat.parry': _Recipe(
+        dur=0.30,
+        modes=((78.0, 0.75, 0.085), (165.0, 0.60, 0.060), (230.0, 0.36, 0.036)),
+        noise_lo=150.0, noise_hi=292.0, noise_amp=0.35, noise_tau=0.034,
+        attack=0.0016, peak=0.68,
+    ),
+    'combat.block': _Recipe(
+        dur=0.24,
+        modes=((66.0, 0.95, 0.070), (110.0, 0.64, 0.045), (180.0, 0.34, 0.025)),
+        noise_lo=70.0, noise_hi=200.0, noise_amp=0.46, noise_tau=0.030,
+        attack=0.0020, peak=0.66,
+    ),
+    'combat.clash': _Recipe(
+        dur=0.32,
+        modes=((70.0, 0.75, 0.075), (160.0, 0.55, 0.050), (235.0, 0.45, 0.036)),
+        noise_lo=150.0, noise_hi=292.0, noise_amp=0.36, noise_tau=0.034,
+        attack=0.0016, peak=0.68,
+    ),
+    'combat.hit': _Recipe(
+        dur=0.22,
+        modes=((95.0, 0.75, 0.065), (165.0, 0.55, 0.036), (235.0, 0.30, 0.020)),
+        noise_lo=140.0, noise_hi=282.0, noise_amp=0.45, noise_tau=0.028,
+        attack=0.0018, peak=0.62,
+    ),
+    'motion.footstep': _Recipe(
+        dur=0.22,
+        modes=((82.0, 0.70, 0.065), (150.0, 0.54, 0.038), (225.0, 0.32, 0.022)),
+        noise_lo=140.0, noise_hi=282.0, noise_amp=0.56, noise_tau=0.034,
+        attack=0.0020, peak=0.58,
+    ),
+    'motion.swing': _Recipe(
+        dur=0.28,
+        modes=((70.0, 0.38, 0.075), (132.0, 0.28, 0.055)),
+        noise_lo=145.0, noise_hi=292.0, noise_amp=0.80, noise_tau=0.068,
+        attack=0.0030, peak=0.46, grain=0.20, grain_hz=10.0, width=0.09,
+    ),
+    'motion.land': _Recipe(
+        dur=0.24,
+        modes=((72.0, 0.70, 0.070), (140.0, 0.50, 0.036), (215.0, 0.25, 0.020)),
+        noise_lo=100.0, noise_hi=252.0, noise_amp=0.40, noise_tau=0.030,
+        attack=0.0020, peak=0.58,
+    ),
+    'motion.bow_release': _Recipe(
+        dur=0.26,
+        modes=((112.0, 0.74, 0.075), (205.0, 0.50, 0.036), (72.0, 0.45, 0.080)),
+        noise_lo=150.0, noise_hi=285.0, noise_amp=0.40, noise_tau=0.030,
+        attack=0.0018, peak=0.60,
+    ),
+    'ui.tick': _Recipe(
+        dur=0.12,
+        modes=((152.0, 0.58, 0.025), (230.0, 0.34, 0.015)),
+        noise_lo=140.0, noise_hi=260.0, noise_amp=0.20, noise_tau=0.012,
+        attack=0.0015, peak=0.32,
+    ),
+    'impact': _Recipe(
+        dur=0.34,
+        modes=((58.0, 1.00, 0.110), (105.0, 0.60, 0.060), (172.0, 0.35, 0.036)),
+        noise_lo=80.0, noise_hi=252.0, noise_amp=0.55, noise_tau=0.045,
+        attack=0.0020, peak=0.80,
+    ),
+}
+
+_TRANSIENT_OVERRIDES: Dict[Tuple[str, str], dict] = {
+    # weapon.fire
+    ('weapon.fire', 'pistol'): dict(
+        modes=((78.0, 0.80, 0.085), (175.0, 0.55, 0.048), (260.0, 0.55, 0.022)),
+        noise_lo=172.0, noise_hi=298.0, noise_amp=0.90, noise_tau=0.032,
+        peak=0.85,
+    ),
+    ('weapon.fire', 'rifle'): dict(
+        dur=0.45,
+        modes=((52.0, 1.10, 0.170), (96.0, 0.65, 0.085), (215.0, 0.40, 0.045)),
+        noise_lo=130.0, noise_hi=292.0, noise_amp=0.75, noise_tau=0.060,
+        peak=0.88,
+    ),
+    ('weapon.fire', 'smg'): dict(
+        dur=0.22,
+        modes=((95.0, 0.70, 0.060), (185.0, 0.65, 0.035), (270.0, 0.50, 0.018)),
+        noise_lo=190.0, noise_hi=298.0, noise_amp=0.76, noise_tau=0.025,
+        peak=0.72, attack=0.0012,
+    ),
+    ('weapon.fire', 'shotgun'): dict(
+        dur=0.50,
+        modes=((44.0, 1.20, 0.220), (68.0, 0.85, 0.160), (140.0, 0.50, 0.075),
+               (235.0, 0.25, 0.030)),
+        noise_lo=100.0, noise_hi=282.0, noise_amp=0.95, noise_tau=0.075,
+        peak=0.92, attack=0.0018,
+    ),
+    ('weapon.fire', 'sniper'): dict(
+        dur=0.55,
+        modes=((40.0, 1.30, 0.260), (58.0, 0.75, 0.200), (130.0, 0.45, 0.090),
+               (265.0, 0.40, 0.030)),
+        noise_lo=120.0, noise_hi=290.0, noise_amp=0.70, noise_tau=0.065,
+        peak=0.90, attack=0.0020,
+    ),
+    ('weapon.fire', 'bow'): dict(
+        dur=0.24,
+        modes=((128.0, 0.75, 0.085), (215.0, 0.50, 0.045), (88.0, 0.40, 0.110)),
+        noise_lo=150.0, noise_hi=282.0, noise_amp=0.35, noise_tau=0.035,
+        peak=0.55, attack=0.0025,
+    ),
+    # combat.parry
+    ('combat.parry', 'perfect'): dict(
+        dur=0.36,
+        modes=((82.0, 0.85, 0.100), (205.0, 0.55, 0.070), (255.0, 0.65, 0.060),
+               (288.0, 0.35, 0.035)),
+        noise_lo=210.0, noise_hi=298.0, noise_amp=0.40, noise_tau=0.030,
+        peak=0.78, attack=0.0012,
+    ),
+    ('combat.parry', 'normal'): dict(
+        peak=0.68,
+    ),
+    # combat.clash
+    ('combat.clash', 'steel'): dict(
+        dur=0.42,
+        modes=((205.0, 0.60, 0.160), (265.0, 0.65, 0.120), (288.0, 0.40, 0.080),
+               (120.0, 0.35, 0.070)),
+        noise_lo=220.0, noise_hi=298.0, noise_amp=0.30, noise_tau=0.030,
+        peak=0.76, attack=0.0012,
+    ),
+    ('combat.clash', 'wood'): dict(
+        dur=0.28,
+        modes=((88.0, 0.95, 0.070), (135.0, 0.60, 0.045), (188.0, 0.30, 0.030)),
+        noise_lo=80.0, noise_hi=210.0, noise_amp=0.45, noise_tau=0.030,
+        peak=0.62,
+    ),
+    ('combat.clash', 'stone'): dict(
+        dur=0.30,
+        modes=((62.0, 0.85, 0.060), (145.0, 0.55, 0.035), (265.0, 0.35, 0.018)),
+        noise_lo=170.0, noise_hi=295.0, noise_amp=0.65, noise_tau=0.028,
+        peak=0.68, attack=0.0015, grain=0.35, grain_hz=19.0,
+    ),
+    # combat.hit
+    ('combat.hit', 'light'): dict(
+        dur=0.18,
+        modes=((118.0, 0.70, 0.055), (205.0, 0.55, 0.028), (268.0, 0.30, 0.016)),
+        noise_lo=170.0, noise_hi=298.0, noise_amp=0.45, noise_tau=0.022,
+        peak=0.55, attack=0.0015,
+    ),
+    ('combat.hit', 'heavy'): dict(
+        dur=0.38,
+        modes=((50.0, 1.15, 0.150), (82.0, 0.80, 0.090), (155.0, 0.45, 0.050)),
+        noise_lo=90.0, noise_hi=260.0, noise_amp=0.70, noise_tau=0.055,
+        peak=0.82,
+    ),
+    ('combat.hit', 'flesh'): dict(
+        dur=0.26,
+        modes=((58.0, 0.95, 0.090), (102.0, 0.60, 0.050), (160.0, 0.25, 0.030)),
+        noise_lo=80.0, noise_hi=200.0, noise_amp=0.50, noise_tau=0.040,
+        peak=0.60, attack=0.0030,
+    ),
+    # motion.footstep
+    ('motion.footstep', 'grass'): dict(
+        dur=0.20,
+        modes=((62.0, 0.55, 0.055), (118.0, 0.35, 0.035)),
+        noise_lo=70.0, noise_hi=190.0, noise_amp=0.85, noise_tau=0.045,
+        attack=0.0030, peak=0.42, grain=0.30, grain_hz=18.0,
+    ),
+    ('motion.footstep', 'stone'): dict(
+        dur=0.18,
+        modes=((95.0, 0.65, 0.045), (210.0, 0.60, 0.020), (275.0, 0.40, 0.012)),
+        noise_lo=190.0, noise_hi=298.0, noise_amp=0.55, noise_tau=0.018,
+        attack=0.0015, peak=0.58,
+    ),
+    ('motion.footstep', 'wood'): dict(
+        dur=0.22,
+        modes=((118.0, 0.85, 0.060), (178.0, 0.60, 0.040), (72.0, 0.50, 0.075)),
+        noise_lo=120.0, noise_hi=262.0, noise_amp=0.30, noise_tau=0.022,
+        peak=0.55,
+    ),
+    ('motion.footstep', 'metal'): dict(
+        dur=0.32,
+        modes=((238.0, 0.65, 0.120), (282.0, 0.50, 0.090), (192.0, 0.45, 0.100),
+               (88.0, 0.30, 0.050)),
+        noise_lo=200.0, noise_hi=298.0, noise_amp=0.35, noise_tau=0.030,
+        attack=0.0012, peak=0.62,
+    ),
+    ('motion.footstep', 'gravel'): dict(
+        dur=0.24,
+        modes=((72.0, 0.55, 0.050), (155.0, 0.35, 0.030), (245.0, 0.30, 0.020)),
+        noise_lo=170.0, noise_hi=295.0, noise_amp=0.85, noise_tau=0.040,
+        peak=0.48, grain=0.55, grain_hz=27.0,
+    ),
+    ('motion.footstep', 'sand'): dict(
+        dur=0.22,
+        modes=((58.0, 0.50, 0.060), (110.0, 0.30, 0.040)),
+        noise_lo=85.0, noise_hi=210.0, noise_amp=0.85, noise_tau=0.050,
+        attack=0.0030, peak=0.38, grain=0.30, grain_hz=15.0,
+    ),
+    ('motion.footstep', 'snow'): dict(
+        dur=0.23,
+        modes=((68.0, 0.50, 0.050), (150.0, 0.30, 0.035)),
+        noise_lo=130.0, noise_hi=270.0, noise_amp=0.75, noise_tau=0.045,
+        attack=0.0025, peak=0.44, grain=0.50, grain_hz=22.0,
+    ),
+    ('motion.footstep', 'water'): dict(
+        dur=0.28,
+        modes=((75.0, 0.55, 0.070), (130.0, 0.45, 0.060), (220.0, 0.30, 0.045)),
+        noise_lo=100.0, noise_hi=292.0, noise_amp=0.80, noise_tau=0.070,
+        peak=0.48, grain=0.35, grain_hz=17.0,
+    ),
+    ('motion.footstep', 'mud'): dict(
+        dur=0.25,
+        modes=((52.0, 0.70, 0.075), (88.0, 0.40, 0.050), (145.0, 0.25, 0.035)),
+        noise_lo=75.0, noise_hi=190.0, noise_amp=0.60, noise_tau=0.050,
+        attack=0.0030, peak=0.42, grain=0.25, grain_hz=11.0,
+    ),
+    ('motion.footstep', 'leaves'): dict(
+        dur=0.24,
+        modes=((58.0, 0.35, 0.040), (125.0, 0.30, 0.035), (230.0, 0.30, 0.030)),
+        noise_lo=160.0, noise_hi=298.0, noise_amp=0.90, noise_tau=0.045,
+        peak=0.42, grain=0.55, grain_hz=23.0,
+    ),
+    ('motion.footstep', 'ice'): dict(
+        dur=0.20,
+        modes=((102.0, 0.60, 0.045), (235.0, 0.55, 0.026), (280.0, 0.45, 0.014)),
+        noise_lo=205.0, noise_hi=298.0, noise_amp=0.60, noise_tau=0.020,
+        attack=0.0012, peak=0.55,
+    ),
+    # motion.swing
+    ('motion.swing', 'blade'): dict(
+        dur=0.28,
+        modes=((80.0, 0.30, 0.060), (190.0, 0.25, 0.040)),
+        noise_lo=175.0, noise_hi=298.0, noise_amp=0.95, noise_tau=0.060,
+        attack=0.0025, peak=0.50, grain=0.20, grain_hz=12.0, width=0.08,
+    ),
+    # motion.land
+    ('motion.land', 'light'): dict(
+        peak=0.58,
+    ),
+    ('motion.land', 'heavy'): dict(
+        dur=0.42,
+        modes=((42.0, 1.25, 0.160), (64.0, 0.85, 0.110), (118.0, 0.50, 0.055)),
+        noise_lo=70.0, noise_hi=242.0, noise_amp=0.65, noise_tau=0.050,
+        peak=0.85,
+    ),
+    # motion.bow_release
+    ('motion.bow_release', 'arrow'): dict(
+        dur=0.24,
+        modes=((125.0, 0.70, 0.065), (235.0, 0.55, 0.030), (82.0, 0.40, 0.070)),
+        noise_lo=175.0, noise_hi=298.0, noise_amp=0.50, noise_tau=0.025,
+        attack=0.0015, peak=0.62,
+    ),
+    # ui.tick
+    ('ui.tick', 'move'): dict(
+        dur=0.10,
+        modes=((185.0, 0.55, 0.020), (255.0, 0.25, 0.012)),
+        noise_lo=180.0, noise_hi=292.0, noise_amp=0.18, noise_tau=0.010,
+        attack=0.0012, peak=0.28,
+    ),
+    ('ui.tick', 'confirm'): dict(
+        dur=0.18,
+        modes=((152.0, 0.55, 0.040), (228.0, 0.55, 0.028), (110.0, 0.30, 0.030)),
+        noise_lo=120.0, noise_hi=262.0, noise_amp=0.15, noise_tau=0.015,
+        peak=0.38,
+    ),
+    ('ui.tick', 'cancel'): dict(
+        dur=0.18,
+        modes=((232.0, 0.50, 0.030), (152.0, 0.55, 0.045), (105.0, 0.35, 0.035)),
+        noise_lo=110.0, noise_hi=242.0, noise_amp=0.15, noise_tau=0.015,
+        peak=0.36,
+    ),
+    ('ui.tick', 'error'): dict(
+        dur=0.24,
+        modes=((88.0, 0.70, 0.060), (122.0, 0.60, 0.050), (166.0, 0.30, 0.030)),
+        noise_lo=70.0, noise_hi=192.0, noise_amp=0.30, noise_tau=0.030,
+        peak=0.45,
+    ),
+    # impact
+    ('impact', 'blunt'): dict(
+        peak=0.80,
+    ),
+    ('impact', 'explosion'): dict(
+        dur=0.60,
+        modes=((40.0, 1.30, 0.280), (58.0, 0.95, 0.200), (98.0, 0.55, 0.100),
+               (160.0, 0.30, 0.055)),
+        noise_lo=50.0, noise_hi=282.0, noise_amp=1.00, noise_tau=0.130,
+        peak=0.95, grain=0.20, grain_hz=6.0,
+    ),
+}
+
+
+def _build_transient_recipes() -> Dict[Tuple[str, str], _Recipe]:
+    out: Dict[Tuple[str, str], _Recipe] = {}
+    for event, variants in TRANSIENT_VARIANTS.items():
+        base = _TRANSIENT_BASE.get(event, _GENERIC_RECIPE)
+        for variant in variants:
+            over = _TRANSIENT_OVERRIDES.get((event, variant))
+            if over:
+                out[(event, variant)] = replace(base, **over)
+            else:
+                out[(event, variant)] = base
+    return out
+
+
+_TRANSIENT_RECIPES = _build_transient_recipes()
+
+
+_LAYER_BASE: Dict[str, _LayerRecipe] = {
+    'ambience.weather': _LayerRecipe(
+        lo=55.0, hi=250.0, amp=0.80,
+        mods=((0.20, 0.35), (0.34, 0.20), (12.0, 0.10)),
+        corr=0.88,
+    ),
+    'motion.bow_draw': _LayerRecipe(
+        lo=72.0, hi=165.0, amp=0.62,
+        mods=((0.38, 0.14), (3.2, 0.08)),
+        corr=0.95,
+    ),
+}
+
+_LAYER_OVERRIDES: Dict[Tuple[str, str], dict] = {
+    ('ambience.weather', 'wind'): dict(
+        lo=46.0, hi=172.0, amp=0.95,
+        mods=((0.17, 0.48), (0.31, 0.24), (0.07, 0.16)),
+        corr=0.90,
+    ),
+    ('ambience.weather', 'rain'): dict(
+        lo=165.0, hi=298.0, amp=0.82,
+        mods=((0.45, 0.14), (21.0, 0.26), (34.0, 0.16)),
+        corr=0.82,
+    ),
+    ('motion.bow_draw', 'taut'): dict(
+        lo=92.0, hi=192.0, amp=0.58,
+        mods=((0.55, 0.12), (6.5, 0.08)),
+        corr=0.96,
+    ),
+}
+
+
+def _build_layer_recipes() -> Dict[Tuple[str, str], _LayerRecipe]:
+    out: Dict[Tuple[str, str], _LayerRecipe] = {}
+    for event, variants in LAYER_VARIANTS.items():
+        base = _LAYER_BASE.get(event)
+        if base is None:
+            continue
+        for variant in variants:
+            over = _LAYER_OVERRIDES.get((event, variant))
+            out[(event, variant)] = replace(base, **over) if over else base
+    return out
+
+
+_LAYER_RECIPES = _build_layer_recipes()
+
+
+def _resolve_transient_recipe(event, variant) -> Optional[_Recipe]:
+    variants = TRANSIENT_VARIANTS.get(event)
+    if variants is None:
+        return None
+    key = (event, variant)
+    recipe = _TRANSIENT_RECIPES.get(key)
+    if recipe is not None:
+        return recipe
+    if (event, 'default') in _TRANSIENT_RECIPES:
+        return _TRANSIENT_RECIPES[(event, 'default')]
+    recipe = _TRANSIENT_RECIPES.get((event, variants[0])) if variants else None
+    return recipe if recipe is not None else _GENERIC_RECIPE
+
+
+def _resolve_layer_recipe(event, variant) -> Optional[_LayerRecipe]:
+    variants = LAYER_VARIANTS.get(event)
+    if variants is None:
+        return None
+    recipe = _LAYER_RECIPES.get((event, variant))
+    if recipe is not None:
+        return recipe
+    recipe = _LAYER_RECIPES.get((event, 'default'))
+    if recipe is not None:
+        return recipe
+    return _LAYER_RECIPES.get((event, variants[0])) if variants else None
+
+
+# ---------------------------------------------------------------------------
+# Rendering helpers
+
+
+@lru_cache(maxsize=96)
+def _transient_base(recipe: _Recipe, rate: int):
+    """Seed-independent modal waveform and edge window, cached per recipe."""
+    n = max(1, int(round(float(recipe.dur) * rate)))
+    t = np.arange(n, dtype=np.float64) / float(rate)
+    modal = np.zeros(n, dtype=np.float64)
+    for freq, amp, tau in recipe.modes:
+        f = min(max(float(freq), 20.0), rate * 0.45)
+        tau = max(float(tau), 1e-4)
+        modal += float(amp) * np.exp(-t / tau) * np.sin(2.0 * np.pi * f * t)
+    attack = _smooth_attack(t, float(recipe.attack))
+    dur = max(float(recipe.dur), 1.0 / rate)
+    tail = min(_TAIL_S, dur * 0.25)
+    if tail > 0.0:
+        tail_env = _smooth_attack(np.maximum(0.0, dur - t), tail)
+    else:
+        tail_env = np.ones(n, dtype=np.float64)
+    win = attack * tail_env
+    wsum = float(np.sum(win))
+    if wsum <= 1e-12:
+        win = np.ones(n, dtype=np.float64)
+        wsum = float(n)
+    modal.setflags(write=False)
+    win.setflags(write=False)
+    return t, modal, win, wsum
+
+
+def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
+                      rate: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Render one stereo transient voice (float32, pan applied, peak bounded)."""
+    t, modal, win, wsum = _transient_base(recipe, int(rate))
+    n = t.shape[0]
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
+
+    # Band-limited stereo noise: common component plus a small private part so
+    # the centre stays stable while L/R have slight texture decorrelation.
+    raw = rng.standard_normal((2, n))
+    a, b = raw[0], raw[1]
+    w = max(0.0, min(0.25, float(recipe.width)))
+    common = math.sqrt(max(0.0, 1.0 - w))
+    private = math.sqrt(w)
+    stack = np.empty((2, n), dtype=np.float64)
+    stack[0] = common * a + private * b
+    stack[1] = common * a - private * b
+    bp = _bandpass_sos(int(rate), recipe.noise_lo, recipe.noise_hi, 4)
+    noise = signal.sosfilt(bp, stack, axis=1)
+
+    noise_env = np.exp(-t / max(float(recipe.noise_tau), 1e-4))
+    if recipe.grain > 0.0 and recipe.grain_hz > 0.0:
+        phase = ((int(seed) * 2654435761) & 0xFFFF) / 65536.0 * 2.0 * math.pi
+        grain_mod = 0.5 + 0.5 * np.cos(2.0 * np.pi * float(recipe.grain_hz) * t + phase)
+        noise_env *= (1.0 - float(recipe.grain)) + float(recipe.grain) * grain_mod
+
+    both = np.empty((2, n), dtype=np.float64)
+    noise_scale = float(recipe.noise_amp) * noise_env
+    both[0] = modal + noise[0] * noise_scale
+    both[1] = modal + noise[1] * noise_scale
+
+    # Final band limit, comfortably below the audible range.
+    lp = _lowpass_sos(int(rate), _LOWPASS_HZ, _TRANSIENT_LOWPASS_ORDER)
+    out = signal.sosfilt(lp, both, axis=1)
+
+    # Windowed DC removal: exact zero mean and zero endpoints.
+    left = out[0]
+    right = out[1]
+    c_l = float(np.sum(left * win)) / wsum
+    c_r = float(np.sum(right * win)) / wsum
+    left = (left - c_l) * win
+    right = (right - c_r) * win
+
+    peak = max(float(np.max(np.abs(left))), float(np.max(np.abs(right))))
+    if not math.isfinite(peak) or peak <= 1e-12:
+        z = np.zeros(n, dtype=np.float32)
+        return z, z.copy()
+
+    gain = float(recipe.peak) * _intensity_gain(intensity)
+    if gain <= 0.0:
+        z = np.zeros(n, dtype=np.float32)
+        return z, z.copy()
+    scale = gain / peak
+    gl, gr = _pan_gains(pan)
+    if gl == 0.0:
+        left = np.zeros(n, dtype=np.float64)
+    else:
+        left = left * (scale * gl)
+    if gr == 0.0:
+        right = np.zeros(n, dtype=np.float64)
+    else:
+        right = right * (scale * gr)
+    left = np.nan_to_num(left, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    right = np.nan_to_num(right, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return left.astype(np.float32), right.astype(np.float32)
+
+
+class _Voice:
+    __slots__ = ('session_id', 'start_pos', 'end_pos', 'recipe', 'intensity',
+                 'pan', 'seed', 'wl', 'wr')
+
+    def __init__(self, session_id, start_pos, recipe, intensity, pan, seed, rate):
+        self.session_id = session_id
+        self.start_pos = int(start_pos)
+        self.recipe = recipe
+        self.intensity = _clamp(intensity, 0.0, 1.0, 0.0)
+        self.pan = _clamp(pan, -1.0, 1.0, 0.0)
+        self.seed = int(seed)
+        n = max(1, int(round(float(recipe.dur) * rate)))
+        self.end_pos = self.start_pos + n
+        self.wl: Optional[np.ndarray] = None
+        self.wr: Optional[np.ndarray] = None
+
+    def ensure_rendered(self, rate):
+        if self.wl is None or self.wr is None:
+            self.wl, self.wr = _render_transient(self.recipe, self.intensity,
+                                                 self.pan, self.seed, rate)
+
+
+class _LayerState:
+    __slots__ = (
+        'key', 'session_id', 'ident', 'event', 'variant', 'recipe',
+        'intensity', 'pan', 'target_pan', 'pan_cur', 'amp_cur', 'target_amp',
+        'gain', 'on', 'expire_at', 'age', 'phase_seed', 'rng',
+        'sos_bp', 'sos_lp', 'zi_bp_l', 'zi_bp_r', 'zi_lp_l', 'zi_lp_r',
+    )
+
+    def __init__(self, key, session_id, ident, event, variant, recipe,
+                 intensity, pan, seed, expire_at, rate):
+        self.key = key
+        self.session_id = int(session_id)
+        self.ident = ident
+        self.event = event
+        self.variant = variant
+        self.recipe = recipe
+        self.intensity = _clamp(intensity, 0.0, 1.0, 0.0)
+        self.pan = _clamp(pan, -1.0, 1.0, 0.0)
+        self.target_pan = self.pan
+        self.pan_cur = self.pan
+        self.target_amp = float(recipe.amp) * _intensity_gain(self.intensity)
+        self.amp_cur = self.target_amp
+        self.gain = 0.0
+        self.on = True
+        self.expire_at = int(expire_at)
+        self.age = 0
+        self.phase_seed = ((int(seed) * 40503) & 0xFFFF) / 65536.0 * 2.0 * math.pi
+        self.rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
+        self.sos_bp = _bandpass_sos(int(rate), recipe.lo, recipe.hi, 4)
+        self.sos_lp = _lowpass_sos(int(rate), _LOWPASS_HZ, _LAYER_LOWPASS_ORDER)
+        self.zi_bp_l = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
+        self.zi_bp_r = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
+        self.zi_lp_l = np.zeros((self.sos_lp.shape[0], 2), dtype=np.float64)
+        self.zi_lp_r = np.zeros((self.sos_lp.shape[0], 2), dtype=np.float64)
+
+    def set_recipe(self, recipe, rate):
+        changed = (recipe != self.recipe)
+        self.recipe = recipe
+        self.target_amp = float(recipe.amp) * _intensity_gain(self.intensity)
+        if changed:
+            self.sos_bp = _bandpass_sos(int(rate), recipe.lo, recipe.hi, 4)
+            self.zi_bp_l = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
+            self.zi_bp_r = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
+
+
+# ---------------------------------------------------------------------------
+# Synth
+
+
+class HapticSynth:
+    """Deterministic stereo haptic event/layer synthesizer."""
+
+    def __init__(self, rate: int = 48000):
+        try:
+            r = int(rate)
+        except (TypeError, ValueError):
+            raise ValueError('rate must be a positive integer') from None
+        if r <= 0:
+            raise ValueError('rate must be a positive integer')
+        self.rate = r
+        self._sample_pos = 0
+        self._voices: List[_Voice] = []
+        self._layers: Dict[Tuple[int, object], _LayerState] = {}
+        self._dropped = 0
+        self._voice_seed_counter = 0
+        self._layer_seed_counter = 0
+        self._lock = threading.RLock()
+
+    # -- introspection ---------------------------------------------------
+    @property
+    def sample_pos(self) -> int:
+        with self._lock:
+            return int(self._sample_pos)
+
+    @property
+    def layer_count(self) -> int:
+        with self._lock:
+            self._expire_layers(self._sample_pos)
+            return len(self._layers)
+
+    def _purge_finished_voices(self, pos: Optional[int] = None):
+        p = self._sample_pos if pos is None else pos
+        if self._voices:
+            self._voices = [v for v in self._voices if v.end_pos > p]
+
+    def has_active_voices(self) -> bool:
+        with self._lock:
+            self._purge_finished_voices()
+            return bool(self._voices)
+
+    def has_active_layers(self) -> bool:
+        with self._lock:
+            self._expire_layers(self._sample_pos)
+            return bool(self._layers)
+
+    def active(self) -> bool:
+        with self._lock:
+            self._purge_finished_voices()
+            self._expire_layers(self._sample_pos)
+            return bool(self._voices or self._layers)
+
+    def status(self) -> dict:
+        with self._lock:
+            self._purge_finished_voices()
+            self._expire_layers(self._sample_pos)
+            return {
+                'voices': len(self._voices),
+                'layers': len(self._layers),
+                'dropped': int(self._dropped),
+            }
+
+    # -- commands --------------------------------------------------------
+    def handle_event(self, session_id: int, cmd: Event) -> None:
+        with self._lock:
+            try:
+                event = cmd.event
+                variant = cmd.variant
+                intensity = cmd.intensity
+                pan = cmd.pan
+            except AttributeError:
+                return
+            if not isinstance(event, str):
+                return
+            if not isinstance(variant, str):
+                variant = 'default'
+            recipe = _resolve_transient_recipe(event, variant)
+            if recipe is None:
+                return
+            gain = _intensity_gain(intensity)
+            if gain <= 0.0:
+                return
+            self._purge_finished_voices()
+            if len(self._voices) >= MAX_VOICES:
+                # Never pre-render into a full voice pool; drop the newest
+                # event (counted) so bursts cannot stall the audio thread.
+                self._dropped += 1
+                return
+            self._voice_seed_counter += 1
+            seed = (0x9E3779B1 * self._voice_seed_counter + 0x51ED270B) & 0xFFFFFFFF
+            voice = _Voice(session_id, self._sample_pos, recipe, intensity, pan,
+                           seed, self.rate)
+            voice.ensure_rendered(self.rate)  # trigger-time pre-render
+            self._voices.append(voice)
+
+    def handle_layer(self, session_id: int, cmd: Layer, lease_ms: int = LEASE_MS) -> None:
+        with self._lock:
+            try:
+                ident = cmd.id
+                on = bool(cmd.on)
+            except AttributeError:
+                return
+            key = (int(session_id), ident)
+            existing = self._layers.get(key)
+            if not on:
+                if existing is not None:
+                    # Release fades out at the current pan/intensity; off
+                    # commands normally omit those fields.
+                    existing.on = False
+                return
+            event = getattr(cmd, 'event', None)
+            variant = getattr(cmd, 'variant', 'default')
+            if not isinstance(event, str):
+                return
+            if not isinstance(variant, str):
+                variant = 'default'
+            recipe = _resolve_layer_recipe(event, variant)
+            if recipe is None:
+                return
+            try:
+                lease = float(lease_ms)
+            except (TypeError, ValueError):
+                lease = 1000.0
+            if not math.isfinite(lease) or lease < 0.0:
+                lease = 0.0
+            lease_samples = int(round(lease * self.rate / 1000.0))
+            expire_at = self._sample_pos + lease_samples
+            intensity = _clamp(getattr(cmd, 'intensity', 0.0), 0.0, 1.0, 0.0)
+            pan = _clamp(getattr(cmd, 'pan', 0.0), -1.0, 1.0, 0.0)
+
+            if existing is not None:
+                # Update/refresh in place.  Preserve the noise/filter state when
+                # the timbre is unchanged so updates stay click-free.
+                same_recipe = (existing.event == event and existing.variant == variant
+                               and existing.recipe == recipe)
+                existing.on = True
+                existing.expire_at = expire_at
+                existing.intensity = intensity
+                existing.pan = pan
+                existing.target_pan = pan
+                existing.target_amp = float(recipe.amp) * _intensity_gain(intensity)
+                if not same_recipe:
+                    existing.event = event
+                    existing.variant = variant
+                    existing.set_recipe(recipe, self.rate)
+                    existing.age = 0
+                return
+
+            # Expire stale layers before capacity checks so a replacement at a
+            # lease boundary is not rejected behind fading slots.  Only active
+            # (on) layers count toward capacity; fading layers are harmless.
+            self._expire_layers(self._sample_pos)
+            active = [l for l in self._layers.values() if l.on]
+            per_session = sum(1 for l in active
+                              if l.session_id == int(session_id))
+            if per_session >= MAX_LAYERS_PER_SESSION or len(active) >= MAX_LAYERS:
+                self._dropped += 1
+                return
+            self._layer_seed_counter += 1
+            seed = (0x85EBCA6B * self._layer_seed_counter + 0x27D4EB2F) & 0xFFFFFFFF
+            layer = _LayerState(key, session_id, ident, event, variant, recipe,
+                                intensity, pan, seed, expire_at, self.rate)
+            self._layers[key] = layer
+
+    def clear_session(self, session_id: int) -> None:
+        with self._lock:
+            sid = int(session_id)
+            if self._voices:
+                self._voices = [v for v in self._voices if v.session_id != sid]
+            # Remove this session's layers immediately: no stale layer or
+            # capacity reservation can survive a closed/cleared session.
+            drop = [k for k, l in self._layers.items() if l.session_id == sid]
+            for k in drop:
+                del self._layers[k]
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._voices.clear()
+            self._layers.clear()
+
+    # -- layer expiry ----------------------------------------------------
+    def _expire_layers(self, pos: int):
+        for layer in self._layers.values():
+            if layer.on and pos >= layer.expire_at:
+                layer.on = False
+
+    # -- rendering -------------------------------------------------------
+    def _render_layer_chunk(self, layer: _LayerState, n: int) -> Tuple[np.ndarray, np.ndarray]:
+        if n <= 0:
+            z = np.zeros(0, dtype=np.float64)
+            return z, z.copy()
+        rate = float(self.rate)
+
+        # Fade envelope: linear per sample toward 1 (on) or 0 (released).
+        target_gain = 1.0 if layer.on else 0.0
+        g0 = layer.gain
+        if abs(target_gain - g0) <= 1e-12:
+            fade = np.full(n, target_gain, dtype=np.float64)
+            layer.gain = target_gain
+        else:
+            fade_s = _FADE_IN_S if target_gain > g0 else _FADE_OUT_S
+            step = (target_gain - g0)  # magnitude normalized below
+            step = math.copysign(1.0 / (max(fade_s, 1e-4) * rate), step)
+            g = g0 + step * np.arange(n, dtype=np.float64)
+            if step > 0.0:
+                g = np.minimum(g, target_gain)
+                g_next = min(target_gain, g0 + step * n)
+            else:
+                g = np.maximum(g, target_gain)
+                g_next = max(target_gain, g0 + step * n)
+            fade = g
+            layer.gain = g_next
+
+        # Smoothed amplitude (recipe gain * intensity curve).
+        target_amp = layer.target_amp
+        cur_amp = layer.amp_cur
+        if abs(target_amp - cur_amp) <= 1e-12:
+            amp_vals = target_amp
+            layer.amp_cur = target_amp
+        else:
+            tau = max(_AMP_SMOOTH_S, 1e-4)
+            decay = np.exp(-np.arange(1, n + 1, dtype=np.float64) / (rate * tau))
+            vals = target_amp + (cur_amp - target_amp) * decay
+            amp_vals = vals
+            layer.amp_cur = float(vals[-1])
+
+        # Smoothed pan.
+        target_pan = layer.target_pan
+        cur_pan = layer.pan_cur
+        if abs(target_pan - cur_pan) <= 1e-12:
+            pan_vals = target_pan
+            layer.pan_cur = target_pan
+        else:
+            tau = max(_PAN_SMOOTH_S, 1e-4)
+            decay = np.exp(-np.arange(1, n + 1, dtype=np.float64) / (rate * tau))
+            vals = target_pan + (cur_pan - target_pan) * decay
+            pan_vals = vals
+            layer.pan_cur = float(vals[-1])
+        if isinstance(pan_vals, np.ndarray):
+            gl = 1.0 - np.maximum(0.0, pan_vals)
+            gr = 1.0 + np.minimum(0.0, pan_vals)
+        else:
+            gl, gr = _pan_gains(pan_vals)
+
+        # Stereo band-limited noise with slight L/R decorrelation.
+        pair = layer.rng.standard_normal((2, n))
+        a, b = pair[0], pair[1]
+        rho = max(0.0, min(1.0, float(layer.recipe.corr)))
+        side = math.sqrt(max(0.0, 1.0 - rho * rho))
+        nl = a
+        nr = rho * a + side * b
+        yl, layer.zi_bp_l = signal.sosfilt(layer.sos_bp, nl, zi=layer.zi_bp_l)
+        yr, layer.zi_bp_r = signal.sosfilt(layer.sos_bp, nr, zi=layer.zi_bp_r)
+
+        # Slow modulation (wind swell / rain grain / bow tension flutter).
+        t = (layer.age + np.arange(n, dtype=np.float64)) / rate
+        mod = np.ones(n, dtype=np.float64)
+        for j, (mrate, depth) in enumerate(layer.recipe.mods):
+            depth = max(0.0, min(1.0, float(depth)))
+            if depth <= 0.0 or float(mrate) <= 0.0:
+                continue
+            phase = layer.phase_seed + j * 1.7
+            s = 0.5 + 0.5 * np.sin(2.0 * np.pi * float(mrate) * t + phase)
+            mod *= (1.0 - depth) + depth * s
+        layer.age += n
+
+        env = fade * amp_vals * mod
+        raw_l = yl * env * gl
+        raw_r = yr * env * gr
+        out_l, layer.zi_lp_l = signal.sosfilt(layer.sos_lp, raw_l, zi=layer.zi_lp_l)
+        out_r, layer.zi_lp_r = signal.sosfilt(layer.sos_lp, raw_r, zi=layer.zi_lp_r)
+        return out_l, out_r
+
+    def _process_chunk(self, n: int) -> Tuple[np.ndarray, np.ndarray]:
+        pos = self._sample_pos
+        left = np.zeros(n, dtype=np.float64)
+        right = np.zeros(n, dtype=np.float64)
+        any_audio = False
+
+        # Voices (pre-rendered lazily on first overlap).
+        for voice in self._voices:
+            if voice.end_pos <= pos or voice.start_pos >= pos + n:
+                continue
+            voice.ensure_rendered(self.rate)
+            dst = max(0, voice.start_pos - pos)
+            src = max(0, pos - voice.start_pos)
+            length = min(n - dst, voice.wl.shape[0] - src)
+            if length <= 0:
+                continue
+            left[dst:dst + length] += voice.wl[src:src + length]
+            right[dst:dst + length] += voice.wr[src:src + length]
+            any_audio = True
+
+        # Layers.
+        for layer in list(self._layers.values()):
+            if layer.on and pos >= layer.expire_at:
+                layer.on = False
+            if not layer.on and layer.gain <= 0.0:
+                # Fully faded (or never rendered while closing): drop it.
+                continue
+            el, er = self._render_layer_chunk(layer, n)
+            left += el
+            right += er
+            any_audio = True
+
+        # Drop voices that finished in this chunk and layers that faded out.
+        if self._voices:
+            end_pos = pos + n
+            self._voices = [v for v in self._voices if v.end_pos > end_pos]
+        dead_layers = [k for k, l in self._layers.items()
+                       if not l.on and l.gain <= 0.0]
+        for k in dead_layers:
+            del self._layers[k]
+
+        self._sample_pos = pos + n
+        if not any_audio:
+            return (np.zeros(n, dtype=np.float32), np.zeros(n, dtype=np.float32))
+        left = np.nan_to_num(left, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        right = np.nan_to_num(right, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        return left.astype(np.float32), right.astype(np.float32)
+
+    def process(self, n: int = 480):
+        try:
+            total = int(n)
+        except (TypeError, ValueError):
+            raise ValueError('n must be a non-negative integer') from None
+        if total < 0:
+            raise ValueError('n must be a non-negative integer')
+        with self._lock:
+            if total == 0:
+                return (np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32))
+            self._purge_finished_voices()
+            self._expire_layers(self._sample_pos)
+            if not self._voices and not self._layers:
+                self._sample_pos += total
+                return (np.zeros(total, dtype=np.float32),
+                        np.zeros(total, dtype=np.float32))
+            if total <= HOP:
+                return self._process_chunk(total)
+            out_l = np.empty(total, dtype=np.float32)
+            out_r = np.empty(total, dtype=np.float32)
+            done = 0
+            while done < total:
+                step = min(HOP, total - done)
+                wl, wr = self._process_chunk(step)
+                out_l[done:done + step] = wl
+                out_r[done:done + step] = wr
+                done += step
+            return out_l, out_r
+
+
+__all__ = [
+    'HapticSynth', 'RATE', 'HOP', 'MAX_VOICES', 'MAX_LAYERS', 'MAX_LAYERS_PER_SESSION',
+    'Event', 'Layer', 'TRANSIENT_VARIANTS', 'LAYER_VARIANTS',
+]

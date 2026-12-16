@@ -84,6 +84,7 @@ class Engine:
         self.status = {'device': None, 'bus': None, 'virtual': False, 'battery': None, 'haptics': False,
                        'mic': False, 'audio': False, 'error': None,
                        'bridge': 'off', 'bridge_error': None,
+                       'event_port': None, 'event_error': None,
                        'mic_level': 0.0, 'mic_input_rms': 0.0, 'mic_output_rms': 0.0,
                        'mic_error': None, 'mic_denoise': False, 'mic_gate': False,
                        'mic_rnnoise': False, 'mic_rnnoise_available': False,
@@ -113,6 +114,54 @@ class Engine:
         self._tap_check_at = 0.0
         self._audio_retry_at = 0.0
         self._mic_retry_at = 0.0
+        self._event_inbox = None
+        self._event_server = None
+        self._haptic_mixer = None
+
+    # ---------- event server ----------
+    def _start_event_server(self):
+        if self._event_server is not None:
+            return
+        try:
+            from .event_server import EventInbox, EventServer
+            from .haptic_mixer import HapticMixer
+            inbox = EventInbox()
+            mixer = HapticMixer(inbox)
+            server = EventServer(inbox)
+            ok = server.start()
+            st = server.status()
+            self.status['event_port'] = st.get('port') if ok else None
+            self.status['event_error'] = None if ok else (st.get('error') or '事件服务启动失败')
+            if ok:
+                self._event_inbox = inbox
+                self._haptic_mixer = mixer
+                self._event_server = server
+            else:
+                try:
+                    server.stop()
+                except Exception:
+                    pass
+        except Exception as exc:
+            self.status['event_error'] = f'{type(exc).__name__}: {exc}'
+
+    def _discard_pending_events(self):
+        mixer = self._haptic_mixer
+        if mixer is not None:
+            try:
+                mixer.discard_pending()
+            except Exception:
+                pass
+
+    def _stop_event_server(self):
+        server, self._event_server = self._event_server, None
+        self._event_inbox = None
+        self._haptic_mixer = None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                pass
+        self.status['event_port'] = None
 
     # ---------- lifecycle ----------
     def start(self):
@@ -146,6 +195,7 @@ class Engine:
             self.status['error'] = f'无法获取引擎锁: {exc}'
             return False
         self.running.set()
+        self._start_event_server()
         self._run_thread = threading.Thread(target=self._run, daemon=True,
                                             name='ds5-engine')
         self._run_thread.start()
@@ -218,6 +268,7 @@ class Engine:
                 pass
             self._bridge = None
             self.status['bridge'] = 'off'
+        self._stop_event_server()
         self._release_lock()
 
     def _bridge_auto_on(self):
@@ -338,7 +389,10 @@ class Engine:
         while self.running.is_set():
             dev = self._pick_device(timeout=5)
             if dev is None:
+                self._discard_pending_events()
                 continue
+            # Events that arrived while no device was available are stale.
+            self._discard_pending_events()
             try:
                 self.link = PadLink(dev)
             except OSError as exc:
@@ -387,6 +441,7 @@ class Engine:
     def _setup_pipeline(self, dev):
         if not self.running.is_set():
             return
+        self._discard_pending_events()
         self._make_dsp()
         if not self.running.is_set():
             return
@@ -468,6 +523,7 @@ class Engine:
                 with self._tap_lock:
                     current, self._tap = self._tap, None
                 return abort_audio(current)
+            self._discard_pending_events()
             if not getattr(self, '_audio_thread', None) or not self._audio_thread.is_alive():
                 self._audio_thread = threading.Thread(target=self._audio_loop, daemon=True,
                                                      name='ds5-audio')
@@ -551,6 +607,11 @@ class Engine:
         if audio_thread is not None and audio_thread is not threading.current_thread():
             try:
                 audio_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        if self._haptic_mixer is not None:
+            try:
+                self._haptic_mixer.clear()
             except Exception:
                 pass
         if (getattr(self, '_audio_thread', None) is audio_thread
@@ -873,10 +934,21 @@ class Engine:
     def _process_block(self, block):
         left = block[:, 0].astype(np.float64)
         right = block[:, 1].astype(np.float64)
+        mixer = getattr(self, '_haptic_mixer', None)
         if not self.config.get('haptics_enabled'):
             wl = wr = np.zeros(HOP, np.float32)
+            if mixer is not None:
+                try:
+                    mixer.process(wl, wr, enabled=False)
+                except Exception as exc:
+                    self.status['event_error'] = f'{type(exc).__name__}: {exc}'
         else:
             wl, wr = self._engine.process(left, right)
+            if mixer is not None:
+                try:
+                    wl, wr = mixer.process(wl, wr, enabled=True)
+                except Exception as exc:
+                    self.status['event_error'] = f'{type(exc).__name__}: {exc}'
         self._write_audio(wl, wr)
 
     def _write_audio(self, wl, wr):
@@ -970,6 +1042,8 @@ class Engine:
     def _tick(self):
         if not self.running.is_set() or self.link is None:
             return
+        if self._out is None:
+            self._discard_pending_events()
         if self.link.battery:
             self.status['battery'] = self.link.battery
         self._apply_speaker()

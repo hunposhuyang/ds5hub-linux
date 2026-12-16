@@ -1,0 +1,639 @@
+"""Tests for the deterministic DualSense grip event/layer synthesizer."""
+import math
+import os
+import sys
+import time
+import unittest
+
+import numpy as np
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from ds5.event_proto import (  # noqa: E402
+    Event,
+    Layer,
+    LAYER_VARIANTS,
+    TRANSIENT_VARIANTS,
+)
+from ds5.event_synth import (  # noqa: E402
+    HOP,
+    RATE,
+    HapticSynth,
+    MAX_LAYERS,
+    MAX_LAYERS_PER_SESSION,
+    MAX_VOICES,
+)
+
+
+def event_cmd(event='weapon.fire', variant='pistol', intensity=1.0, pan=0.0, seq=1):
+    return Event(event=event, variant=variant, intensity=intensity, pan=pan, seq=seq)
+
+
+def layer_on(ident='rain', event='ambience.weather', variant='rain',
+             intensity=1.0, pan=0.0):
+    return Layer(id=ident, on=True, event=event, variant=variant,
+                 intensity=intensity, pan=pan)
+
+
+def layer_off(ident='rain'):
+    return Layer(id=ident, on=False, event=None, variant='default',
+                 intensity=0.0, pan=0.0)
+
+
+def render_event(event, variant, intensity=1.0, pan=0.0, max_blocks=90):
+    synth = HapticSynth()
+    synth.handle_event(1, event_cmd(event, variant, intensity, pan))
+    lefts, rights = [], []
+    blocks = 0
+    while blocks < max_blocks:
+        wl, wr = synth.process(HOP)
+        lefts.append(wl)
+        rights.append(wr)
+        blocks += 1
+        if not synth.active():
+            break
+    left = np.concatenate(lefts) if lefts else np.zeros(0, np.float32)
+    right = np.concatenate(rights) if rights else np.zeros(0, np.float32)
+    return left, right, blocks, synth
+
+
+def render_layer(event, variant, intensity=1.0, pan=0.0, blocks=60,
+                 lease_ms=5000):
+    synth = HapticSynth()
+    synth.handle_layer(1, layer_on('l', event, variant, intensity, pan),
+                       lease_ms=lease_ms)
+    lefts, rights = [], []
+    for _ in range(blocks):
+        wl, wr = synth.process(HOP)
+        lefts.append(wl)
+        rights.append(wr)
+    return (np.concatenate(lefts), np.concatenate(rights), synth)
+
+
+def peak(x):
+    return float(np.max(np.abs(x))) if np.size(x) else 0.0
+
+
+def rms(x):
+    x = np.asarray(x, dtype=np.float64)
+    return float(math.sqrt(float(np.mean(x * x)))) if x.size else 0.0
+
+
+def spectral_high_ratio(x, cutoff=500.0):
+    x = np.asarray(x, dtype=np.float64).ravel()
+    if x.size == 0:
+        return 0.0
+    power = np.abs(np.fft.rfft(x)) ** 2
+    freqs = np.fft.rfftfreq(x.size, d=1.0 / RATE)
+    total = float(np.sum(power))
+    if total <= 0.0:
+        return 0.0
+    return float(np.sum(power[freqs > cutoff]) / total)
+
+
+class EventSynthTests(unittest.TestCase):
+    def test_constants_and_silence(self):
+        self.assertEqual(RATE, 48000)
+        self.assertEqual(HOP, 480)
+        self.assertGreaterEqual(MAX_VOICES, 16)
+        self.assertLessEqual(MAX_VOICES, 24)
+        self.assertEqual(MAX_LAYERS, 8)
+        self.assertEqual(MAX_LAYERS_PER_SESSION, 4)
+
+        synth = HapticSynth()
+        self.assertEqual(synth.sample_pos, 0)
+        self.assertFalse(synth.active())
+        self.assertFalse(synth.has_active_voices())
+        self.assertFalse(synth.has_active_layers())
+        self.assertEqual(synth.layer_count, 0)
+        st = synth.status()
+        self.assertEqual(st['voices'], 0)
+        self.assertEqual(st['layers'], 0)
+        self.assertEqual(st['dropped'], 0)
+
+        wl, wr = synth.process()
+        self.assertEqual(wl.shape, (HOP,))
+        self.assertEqual(wr.shape, (HOP,))
+        self.assertEqual(wl.dtype, np.float32)
+        self.assertEqual(wr.dtype, np.float32)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+        self.assertEqual(synth.sample_pos, HOP)
+
+        wl2, wr2 = synth.process(123)
+        self.assertEqual(wl2.shape, (123,))
+        np.testing.assert_array_equal(wl2, np.zeros(123, dtype=np.float32))
+        np.testing.assert_array_equal(wr2, np.zeros(123, dtype=np.float32))
+        self.assertEqual(synth.sample_pos, HOP + 123)
+        self.assertFalse(synth.active())
+
+        wl0, wr0 = synth.process(0)
+        self.assertEqual(wl0.shape, (0,))
+        self.assertEqual(synth.sample_pos, HOP + 123)
+
+        with self.assertRaises(ValueError):
+            HapticSynth(rate=0)
+
+    def test_all_transient_variants_and_fallback(self):
+        self.assertIn('weapon.fire', TRANSIENT_VARIANTS)
+        tested = 0
+        for event, variants in TRANSIENT_VARIANTS.items():
+            for variant in variants:
+                with self.subTest(event=event, variant=variant):
+                    left, right, blocks, synth = render_event(event, variant)
+                    self.assertGreater(left.size, 0)
+                    self.assertTrue(np.isfinite(left).all())
+                    self.assertTrue(np.isfinite(right).all())
+                    p = max(peak(left), peak(right))
+                    self.assertGreater(p, 0.01, f'{event}/{variant} too quiet')
+                    self.assertLessEqual(p, 1.1, f'{event}/{variant} too loud')
+                    self.assertFalse(synth.active(),
+                                     f'{event}/{variant} did not finish')
+                    self.assertFalse(synth.has_active_voices())
+                    self.assertEqual(synth.status()['voices'], 0)
+                    tested += 1
+        self.assertGreaterEqual(tested, 30)
+
+        # Unknown variant safely falls back to the event's default recipe and
+        # produces the same waveform as requesting 'default' explicitly.
+        l_def, r_def, _, _ = render_event('weapon.fire', 'default')
+        l_bad, r_bad, _, s_bad = render_event('weapon.fire', 'no-such-variant')
+        self.assertEqual(l_bad.size, l_def.size)
+        np.testing.assert_array_equal(l_bad, l_def)
+        np.testing.assert_array_equal(r_bad, r_def)
+        self.assertFalse(s_bad.active())
+
+        # Unknown events / zero intensity never crash or leave active state.
+        s = HapticSynth()
+        s.handle_event(1, event_cmd('no.such.event', 'default', 1.0, 0.0))
+        s.handle_event(1, event_cmd('weapon.fire', 'pistol', 0.0, 0.0))
+        self.assertFalse(s.active())
+        wl, wr = s.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+
+    def test_material_distinction(self):
+        grass_l, grass_r, _, _ = render_event('motion.footstep', 'grass')
+        metal_l, metal_r, _, _ = render_event('motion.footstep', 'metal')
+        self.assertGreater(max(peak(grass_l), peak(grass_r)),
+                           max(peak(metal_l), peak(metal_r)) * 0.2)
+        n = min(grass_l.size, metal_l.size)
+        self.assertGreater(float(np.max(np.abs(grass_l[:n] - metal_l[:n]))), 0.05)
+        self.assertGreater(float(np.sqrt(np.mean((grass_l[:n] - metal_l[:n]) ** 2))), 0.01)
+
+        steel_l, steel_r, _, _ = render_event('combat.clash', 'steel')
+        wood_l, wood_r, _, _ = render_event('combat.clash', 'wood')
+        n = min(steel_l.size, wood_l.size)
+        self.assertGreater(float(np.max(np.abs(steel_l[:n] - wood_l[:n]))), 0.05)
+        # Steel rings longer and carries more high texture than wood.
+        self.assertGreater(steel_l.size, wood_l.size)
+        self.assertGreater(spectral_high_ratio(steel_l[:16000]),
+                           spectral_high_ratio(wood_l[:16000]) * 2.0)
+
+        wind_l, wind_r, _ = render_layer('ambience.weather', 'wind', blocks=50)
+        rain_l, rain_r, _ = render_layer('ambience.weather', 'rain', blocks=50)
+        self.assertGreater(rms(wind_l), 0.005)
+        self.assertGreater(rms(rain_l), 0.005)
+        diff_rms = math.sqrt((float(np.mean((wind_l - rain_l) ** 2)) +
+                              float(np.mean((wind_r - rain_r) ** 2))) / 2.0)
+        self.assertGreater(diff_rms, 0.005)
+        self.assertNotAlmostEqual(spectral_high_ratio(wind_l), spectral_high_ratio(rain_l),
+                                  places=4)
+
+    def test_determinism_sample_exact(self):
+        def run_sequence():
+            synth = HapticSynth()
+            out_l, out_r = [], []
+            synth.handle_layer(11, layer_on('wind', 'ambience.weather', 'wind', 0.7, -0.3),
+                               lease_ms=400)
+            synth.handle_event(22, event_cmd('weapon.fire', 'shotgun', 0.8, 0.4, 1))
+            synth.handle_event(11, event_cmd('motion.footstep', 'gravel', 0.6, -0.7, 2))
+            for i in range(90):
+                if i == 15:
+                    synth.handle_layer(11, layer_on('wind', 'ambience.weather', 'wind',
+                                                    0.95, -0.3), lease_ms=600)
+                if i == 25:
+                    synth.handle_event(22, event_cmd('impact', 'explosion', 1.0, 0.0, 3))
+                if i == 45:
+                    synth.handle_layer(22, layer_on('bow', 'motion.bow_draw', 'taut',
+                                                    0.5, 0.2), lease_ms=400)
+                if i == 65:
+                    synth.handle_layer(22, layer_off('bow'))
+                if i == 70:
+                    synth.handle_event(11, event_cmd('ui.tick', 'confirm', 0.7, 0.5, 4))
+                wl, wr = synth.process(HOP)
+                out_l.append(wl)
+                out_r.append(wr)
+            return np.concatenate(out_l), np.concatenate(out_r), synth.status()
+
+        a_l, a_r, a_st = run_sequence()
+        b_l, b_r, b_st = run_sequence()
+        np.testing.assert_array_equal(a_l, b_l)
+        np.testing.assert_array_equal(a_r, b_r)
+        self.assertEqual(a_st['dropped'], b_st['dropped'])
+        self.assertEqual(a_st['voices'], b_st['voices'])
+        self.assertEqual(a_st['layers'], b_st['layers'])
+
+    def test_pan_independent_channels(self):
+        for event, variant in (('weapon.fire', 'pistol'), ('impact', 'blunt')):
+            left, right, _, _ = render_event(event, variant, pan=-1.0)
+            self.assertGreater(peak(left), 0.1)
+            self.assertEqual(peak(right), 0.0)
+            self.assertTrue(np.all(right == 0))
+
+            left, right, _, _ = render_event(event, variant, pan=1.0)
+            self.assertEqual(peak(left), 0.0)
+            self.assertTrue(np.all(left == 0))
+            self.assertGreater(peak(right), 0.1)
+
+            left, right, _, _ = render_event(event, variant, pan=0.0)
+            self.assertGreater(peak(left), 0.1)
+            self.assertGreater(peak(right), 0.1)
+            self.assertTrue(np.any(left != 0))
+            self.assertTrue(np.any(right != 0))
+
+        # Half pan keeps both sides alive but favours the left one.
+        left, right, _, _ = render_event('weapon.fire', 'rifle', pan=-0.5)
+        self.assertGreater(rms(left), rms(right) * 1.2)
+        self.assertGreater(rms(right), 0.001)
+
+        for variant in ('wind', 'rain'):
+            left, right, _ = render_layer('ambience.weather', variant, pan=-1.0, blocks=40)
+            self.assertGreater(peak(left), 0.001)
+            self.assertEqual(peak(right), 0.0)
+            left, right, _ = render_layer('ambience.weather', variant, pan=1.0, blocks=40)
+            self.assertEqual(peak(left), 0.0)
+            self.assertGreater(peak(right), 0.001)
+            left, right, _ = render_layer('ambience.weather', variant, pan=0.0, blocks=40)
+            self.assertGreater(rms(left), 0.001)
+            self.assertGreater(rms(right), 0.001)
+
+    def test_intensity_zero_and_monotonic(self):
+        for event, variant in (('weapon.fire', 'pistol'), ('impact', 'explosion')):
+            left, right, _, synth = render_event(event, variant, intensity=0.0)
+            self.assertEqual(peak(left), 0.0)
+            self.assertEqual(peak(right), 0.0)
+            self.assertFalse(synth.active())
+
+            peaks = []
+            rms_values = []
+            for inten in (0.2, 0.5, 1.0):
+                l, r, _, _ = render_event(event, variant, intensity=inten)
+                peaks.append(max(peak(l), peak(r)))
+                rms_values.append(rms(l))
+            self.assertLess(peaks[0], peaks[1])
+            self.assertLess(peaks[1], peaks[2])
+            self.assertLess(rms_values[0], rms_values[1])
+            self.assertLess(rms_values[1], rms_values[2])
+
+        # Layer intensity 0 -> silent; increasing intensity is monotonic.
+        zl, zr, zs = render_layer('ambience.weather', 'rain', intensity=0.0, blocks=40)
+        self.assertLessEqual(max(peak(zl), peak(zr)), 1e-9)
+        self.assertTrue(zs.has_active_layers())
+
+        steady = []
+        for inten in (0.2, 0.5, 1.0):
+            l, r, _ = render_layer('ambience.weather', 'rain', intensity=inten,
+                                   blocks=60)
+            steady.append(rms(l[24000:]))
+        self.assertLess(steady[0], steady[1])
+        self.assertLess(steady[1], steady[2])
+        self.assertLess(steady[2], 0.12)  # sustained layer stays low-energy
+
+    def test_dc_free_and_band_limited(self):
+        representatives = [
+            ('weapon.fire', 'rifle'),
+            ('motion.footstep', 'metal'),
+            ('ui.tick', 'error'),
+            ('impact', 'explosion'),
+        ]
+        for event, variant in representatives:
+            with self.subTest(event=event, variant=variant):
+                left, right, _, _ = render_event(event, variant, intensity=1.0)
+                self.assertLess(abs(float(np.mean(left))), 1e-4)
+                self.assertLess(abs(float(np.mean(right))), 1e-4)
+                self.assertLess(abs(float(np.mean(np.concatenate([left, right])))), 1e-4)
+                joined = np.concatenate([left, right])
+                self.assertLess(spectral_high_ratio(joined, 500.0), 5e-3)
+                self.assertLess(spectral_high_ratio(joined, 400.0), 5e-3)
+
+        for event, variant in (('ambience.weather', 'wind'),
+                               ('ambience.weather', 'rain'),
+                               ('motion.bow_draw', 'taut')):
+            with self.subTest(layer=f'{event}/{variant}'):
+                left, right, _ = render_layer(event, variant, blocks=100)
+                steady_l, steady_r = left[24000:], right[24000:]
+                self.assertLess(abs(float(np.mean(steady_l))), 5e-3)
+                self.assertLess(abs(float(np.mean(steady_r))), 5e-3)
+                joined = np.concatenate([steady_l, steady_r])
+                self.assertLess(spectral_high_ratio(joined, 500.0), 2e-2)
+                self.assertLess(max(peak(steady_l), peak(steady_r)), 0.5)
+
+    def test_voice_natural_end_and_large_process(self):
+        synth = HapticSynth()
+        synth.handle_event(1, event_cmd('impact', 'explosion', 1.0, 0.0))
+        self.assertTrue(synth.has_active_voices())
+        self.assertTrue(synth.active())
+        blocks = 0
+        while synth.active() and blocks < 90:
+            wl, wr = synth.process(HOP)
+            self.assertTrue(np.isfinite(wl).all())
+            self.assertTrue(np.isfinite(wr).all())
+            blocks += 1
+        self.assertFalse(synth.active())
+        self.assertLessEqual(blocks, 70)  # duration <= 600 ms plus one block
+        self.assertGreater(blocks, 0)
+        wl, wr = synth.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+        self.assertEqual(synth.sample_pos, blocks * HOP + HOP)
+        self.assertEqual(synth.status()['voices'], 0)
+
+        # One large process() call also completes the voice and ends in zero.
+        big = HapticSynth()
+        big.handle_event(1, event_cmd('ui.tick', 'move', 1.0, 0.0))
+        wl, wr = big.process(RATE)
+        self.assertEqual(wl.shape, (RATE,))
+        self.assertEqual(big.sample_pos, RATE)
+        self.assertFalse(big.active())
+        np.testing.assert_array_equal(wl[-1000:], np.zeros(1000, dtype=np.float32))
+        np.testing.assert_array_equal(wr[-1000:], np.zeros(1000, dtype=np.float32))
+
+    def test_layer_ttl_refresh_and_expiry(self):
+        synth = HapticSynth()
+        synth.handle_layer(1, layer_on('rain'), lease_ms=100)
+        self.assertTrue(synth.has_active_layers())
+        # Process 80 ms, then refresh the lease before the first expiry.
+        for _ in range(8):
+            synth.process(HOP)
+        self.assertEqual(synth.sample_pos, 8 * HOP)
+        synth.handle_layer(1, layer_on('rain', intensity=0.9), lease_ms=100)
+        self.assertEqual(synth.layer_count, 1)
+        self.assertEqual(synth.status()['dropped'], 0)
+        # New expiry is at 180 ms; still active at 160 ms.
+        for _ in range(8):
+            synth.process(HOP)
+        self.assertTrue(synth.has_active_layers())
+        wl, wr = synth.process(HOP)  # 160..170 ms
+        self.assertGreater(peak(wl) + peak(wr), 0.0001)
+
+        # After expiry the layer fades out within ~150 ms and disappears,
+        # leaving strict silence and inactive state well inside one second.
+        expired_at = 18 * HOP
+        inactive_at = None
+        for i in range(100):
+            wl, wr = synth.process(HOP)
+            if not synth.active():
+                inactive_at = synth.sample_pos
+                break
+        self.assertIsNotNone(inactive_at, 'expired layer never became inactive')
+        self.assertGreaterEqual(inactive_at, expired_at)
+        self.assertLessEqual(inactive_at - expired_at, RATE)  # <= 1 s after expiry
+        self.assertFalse(synth.has_active_layers())
+        self.assertEqual(synth.layer_count, 0)
+        wl, wr = synth.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+
+        # A single large process call also expires and clears the layer.
+        big = HapticSynth()
+        big.handle_layer(1, layer_on('wind'), lease_ms=100)
+        wl, wr = big.process(RATE)
+        self.assertFalse(big.active())
+        self.assertEqual(big.status()['layers'], 0)
+        np.testing.assert_array_equal(wl[-HOP:], np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr[-HOP:], np.zeros(HOP, dtype=np.float32))
+
+    def test_layer_off_smooth_fade_and_retrigger(self):
+        synth = HapticSynth()
+        synth.handle_layer(1, layer_on('rain', intensity=1.0), lease_ms=5000)
+        for _ in range(30):
+            wl, wr = synth.process(HOP)
+        self.assertTrue(synth.active())
+        before = wl.copy()
+        self.assertGreater(peak(before), 0.001)
+
+        synth.handle_layer(1, layer_off('rain'))
+        self.assertTrue(synth.has_active_layers(), 'fading layer must stay active')
+        blocks_after = 0
+        first_block = None
+        fade_rms = []
+        while synth.has_active_layers() and blocks_after < 60:
+            wl, wr = synth.process(HOP)
+            if first_block is None:
+                first_block = wl.copy()
+            fade_rms.append(rms(wl))
+            blocks_after += 1
+        self.assertIsNotNone(first_block)
+        # Not an instant hard mute: audio remains on the first released block.
+        self.assertGreater(peak(first_block), 0.001)
+        self.assertGreater(fade_rms[0], 0.001)
+        self.assertLess(blocks_after, 35)  # ~150 ms fade + 10 ms block granularity
+        self.assertGreaterEqual(blocks_after, 5)  # not instantaneous
+        self.assertFalse(synth.has_active_layers())
+        self.assertFalse(synth.active())
+        wl, wr = synth.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+
+        # Re-triggering while fading revives the same layer smoothly.
+        synth2 = HapticSynth()
+        synth2.handle_layer(1, layer_on('rain'), lease_ms=5000)
+        for _ in range(30):
+            synth2.process(HOP)
+        synth2.handle_layer(1, layer_off('rain'))
+        for _ in range(3):
+            synth2.process(HOP)
+        synth2.handle_layer(1, layer_on('rain', intensity=0.8), lease_ms=5000)
+        self.assertEqual(synth2.layer_count, 1)
+        for _ in range(40):
+            wl, wr = synth2.process(HOP)
+        self.assertTrue(synth2.has_active_layers())
+        self.assertGreater(peak(wl), 0.001)
+
+        # Invalid layer commands are ignored without raising.
+        synth3 = HapticSynth()
+        synth3.handle_layer(1, Layer('x', True, None, 'default', 1.0, 0.0))
+        synth3.handle_layer(1, layer_on('x', 'unknown.event', 'default'))
+        synth3.handle_layer(1, layer_on('x', 'ambience.weather', 'unknown-variant'))
+        self.assertEqual(synth3.layer_count, 1)  # variant fell back to default
+        self.assertTrue(synth3.has_active_layers())
+
+    def test_clear_session_isolation_and_clear_all(self):
+        # Layers: session 1 hard-left, session 2 hard-right.
+        synth = HapticSynth()
+        synth.handle_layer(1, layer_on('a', 'ambience.weather', 'rain', 1.0, -1.0),
+                           lease_ms=5000)
+        synth.handle_layer(2, layer_on('b', 'ambience.weather', 'wind', 1.0, 1.0),
+                           lease_ms=5000)
+        for _ in range(20):
+            wl, wr = synth.process(HOP)
+        self.assertEqual(synth.layer_count, 2)
+        self.assertGreater(peak(wl), 0.001)
+        self.assertGreater(peak(wr), 0.001)
+
+        synth.clear_session(1)
+        self.assertEqual(synth.layer_count, 1)
+        self.assertEqual(synth.status()['layers'], 1)
+        self.assertTrue(synth.has_active_layers())
+        for _ in range(10):
+            wl, wr = synth.process(HOP)
+            self.assertEqual(peak(wl), 0.0)
+            self.assertGreater(peak(wr), 0.001)
+        self.assertTrue(synth.active())
+
+        # Clearing an unrelated session changes nothing.
+        synth.clear_session(999)
+        self.assertEqual(synth.layer_count, 1)
+        self.assertTrue(synth.active())
+
+        synth.clear_session(2)
+        self.assertEqual(synth.layer_count, 0)
+        self.assertFalse(synth.active())
+        wl, wr = synth.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+
+        # Voices are also session-scoped and removed immediately.
+        v = HapticSynth()
+        v.handle_event(101, event_cmd('weapon.fire', 'rifle', 1.0, -1.0, 1))
+        v.handle_event(202, event_cmd('combat.hit', 'heavy', 1.0, 1.0, 2))
+        for _ in range(2):
+            v.process(HOP)
+        self.assertTrue(v.has_active_voices())
+        v.clear_session(101)
+        wl, wr = v.process(HOP)
+        self.assertEqual(peak(wl), 0.0)
+        self.assertGreater(peak(wr), 0.001)
+        self.assertTrue(v.has_active_voices())
+        v.clear_session(202)
+        self.assertFalse(v.has_active_voices())
+        self.assertFalse(v.active())
+        wl, wr = v.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+
+        # clear_all drops voices and layers immediately.
+        c = HapticSynth()
+        c.handle_layer(1, layer_on('r', 'ambience.weather', 'rain'), lease_ms=5000)
+        c.handle_event(2, event_cmd('weapon.fire', 'pistol'))
+        c.process(HOP)
+        self.assertTrue(c.active())
+        c.clear_all()
+        self.assertFalse(c.active())
+        self.assertEqual(c.layer_count, 0)
+        self.assertEqual(c.status()['voices'], 0)
+        wl, wr = c.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+
+    def test_expired_layer_can_be_replaced_at_lease_boundary(self):
+        synth = HapticSynth()
+        for i in range(MAX_LAYERS_PER_SESSION):
+            synth.handle_layer(1, layer_on(f's{i}'), lease_ms=10)
+        self.assertEqual(synth.status()['dropped'], 0)
+        synth.process(HOP)  # advance past the 10 ms lease
+        synth.handle_layer(1, layer_on('replacement'), lease_ms=5000)
+        st = synth.status()
+        self.assertEqual(st['dropped'], 0)
+        self.assertTrue(synth.has_active_layers())
+        self.assertGreaterEqual(st['layers'], 1)
+
+    def test_voice_and_layer_limits_no_crash(self):
+        # Voice cap: extras are dropped without pre-rendering; count is capped.
+        synth = HapticSynth()
+        for i in range(MAX_VOICES + 12):
+            synth.handle_event(1, event_cmd('weapon.fire', 'pistol', 1.0, 0.0, i))
+        st = synth.status()
+        self.assertEqual(st['voices'], MAX_VOICES)
+        self.assertEqual(st['dropped'], 12)
+        wl, wr = synth.process(HOP)
+        self.assertTrue(np.isfinite(wl).all())
+        self.assertTrue(np.isfinite(wr).all())
+        # Individual voices are peak-bounded <= ~0.95; simultaneous voices
+        # sum linearly here (the downstream mixer/limiter handles the bus).
+        self.assertLessEqual(peak(wl), MAX_VOICES * 1.0)
+        self.assertLessEqual(peak(wr), MAX_VOICES * 1.0)
+        synth.clear_all()
+
+        # Per-session layer limit (4), global limit (8): excess rejected.
+        ls = HapticSynth()
+        for i in range(MAX_LAYERS_PER_SESSION + 3):
+            ls.handle_layer(1, layer_on(f'a{i}', 'ambience.weather', 'rain', 0.5, 0.0),
+                            lease_ms=5000)
+        self.assertEqual(ls.layer_count, MAX_LAYERS_PER_SESSION)
+        self.assertEqual(ls.status()['layers'], MAX_LAYERS_PER_SESSION)
+        self.assertGreaterEqual(ls.status()['dropped'], 3)
+
+        for sid in (2, 3):
+            for i in range(MAX_LAYERS_PER_SESSION + 2):
+                ls.handle_layer(sid, layer_on(f'b{sid}_{i}', 'ambience.weather',
+                                              'wind', 0.5, 0.0), lease_ms=5000)
+        self.assertEqual(ls.layer_count, MAX_LAYERS)
+        self.assertEqual(ls.status()['layers'], MAX_LAYERS)
+
+        wl, wr = ls.process(HOP)
+        self.assertTrue(np.isfinite(wl).all())
+        self.assertTrue(np.isfinite(wr).all())
+        # Each sustained layer is low-energy; a handful may sum linearly.
+        self.assertLessEqual(peak(wl), 2.0)
+        self.assertLessEqual(peak(wr), 2.0)
+
+        # Updating an existing layer key does not consume extra capacity.
+        before = ls.status()['layers']
+        ls.handle_layer(1, layer_on('a0', 'ambience.weather', 'default', 0.9, 0.2),
+                        lease_ms=5000)
+        self.assertEqual(ls.status()['layers'], before)
+
+        ls.clear_all()
+        self.assertFalse(ls.active())
+
+    def test_two_second_stress_scenario_timing(self):
+        synth = HapticSynth()
+        synth.handle_layer(1, layer_on('rain', 'ambience.weather', 'rain', 0.8, -0.2),
+                           lease_ms=10000)
+        synth.handle_layer(2, layer_on('draw', 'motion.bow_draw', 'taut', 0.5, 0.4),
+                           lease_ms=10000)
+        sequence = [
+            ('weapon.fire', 'pistol'), ('motion.footstep', 'gravel'),
+            ('combat.clash', 'steel'), ('ui.tick', 'confirm'),
+            ('impact', 'blunt'), ('combat.hit', 'flesh'),
+            ('motion.swing', 'blade'), ('weapon.fire', 'smg'),
+        ]
+        start = time.perf_counter()
+        blocks = 0
+        for i in range(200):  # 200 * 10 ms = 2 s
+            if i % 3 == 0:
+                event, variant = sequence[(i // 3) % len(sequence)]
+                synth.handle_event(1 + (i % 3), event_cmd(event, variant,
+                                                          0.6 + 0.1 * (i % 4),
+                                                          ((i % 5) - 2) / 2.0, i))
+            if i == 50:
+                synth.handle_event(2, event_cmd('weapon.fire', 'shotgun', 1.0, 0.0, 999))
+            if i == 80:
+                synth.handle_layer(2, layer_off('draw'))
+            if i == 120:
+                synth.handle_layer(1, layer_on('rain', 'ambience.weather', 'rain',
+                                               0.9, -0.2), lease_ms=10000)
+            if i == 160:
+                synth.clear_session(3)
+            wl, wr = synth.process(HOP)
+            self.assertTrue(np.isfinite(wl).all())
+            self.assertTrue(np.isfinite(wr).all())
+            self.assertEqual(wl.shape, (HOP,))
+            self.assertEqual(wr.shape, (HOP,))
+            blocks += 1
+        elapsed = time.perf_counter() - start
+        print(f'\n2 s multi-event/multi-layer synth scenario: {elapsed * 1000:.1f} ms '
+              f'for {blocks} blocks')
+        self.assertEqual(blocks, 200)
+        self.assertEqual(synth.sample_pos, 200 * HOP)
+        self.assertLess(elapsed, 1.0)
+        synth.clear_all()
+        self.assertFalse(synth.active())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

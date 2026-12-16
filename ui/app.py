@@ -276,8 +276,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         g2 = self._group(page, '开关')
         g2.add(_switch_row(
-            '音频触觉（系统音频 → 握把）',
-            '系统声音实时转为握把振动；关闭仅停用该合成，不影响原声音频触觉与振动。',
+            '音频与事件触觉（握把）',
+            '系统音频与事件触觉总开关；关闭不影响原生振动与音频触觉。',
             self.config, 'haptics_enabled', self._apply))
         g2.add(_switch_row(
             '手柄扬声器 / 耳机输出',
@@ -312,8 +312,12 @@ class MainWindow(Adw.ApplicationWindow):
         parts = []
         parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
         parts.append('触觉管线: ' + ('运行' if st.get('haptics') else '停止'))
-        parts.append('音频→触觉合成: ' + (
+        parts.append('音频/事件→触觉合成: ' + (
             '开' if self.config.get('haptics_enabled') else '关'))
+        if st.get('event_port'):
+            parts.append(f"事件端口: {st['event_port']}")
+        if st.get('event_error'):
+            parts.append('事件服务错误: ' + str(st['event_error']))
         if st.get('error'):
             parts.append('错误: ' + str(st['error']))
         self.lbl_audio.set_subtitle(' · '.join(parts))

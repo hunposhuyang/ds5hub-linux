@@ -1,0 +1,347 @@
+import unittest
+
+from ds5 import event_proto as proto
+from ds5.event_proto import (
+    Control, Event, Hello, Layer, Ping, ProtocolError, SessionClosed,
+    decode_json_line, encode_json, make_error, make_pong, make_welcome,
+    parse_command, parse_hello,
+)
+
+
+class ProtocolErrorTests(unittest.TestCase):
+    def test_error_fields_and_defaults(self):
+        err = ProtocolError('bad_request')
+        self.assertEqual(err.code, 'bad_request')
+        self.assertEqual(err.msg, '')
+        self.assertFalse(err.fatal)
+        self.assertEqual(str(err), '')
+
+        err = ProtocolError('bad_version', 'nope', fatal=True)
+        self.assertEqual(err.code, 'bad_version')
+        self.assertEqual(err.msg, 'nope')
+        self.assertTrue(err.fatal)
+        self.assertEqual(str(err), 'nope')
+
+
+class ConstantsAndRegistryTests(unittest.TestCase):
+    def test_constants(self):
+        self.assertEqual(proto.PROTOCOL_VERSION, 1)
+        self.assertEqual(proto.DEFAULT_PORT, 27832)
+        self.assertEqual(proto.MAX_LINE_BYTES, 4096)
+        self.assertEqual(proto.LEASE_MS, 1000)
+        self.assertEqual(proto.HELLO_TIMEOUT, 2.0)
+        self.assertEqual(proto.HEARTBEAT_TIMEOUT, 3.0)
+        self.assertEqual(proto.MAX_CLIENTS, 8)
+        self.assertEqual(proto.MAX_LAYERS_PER_SESSION, 4)
+        self.assertEqual(proto.MAX_LAYERS_TOTAL, 8)
+        self.assertEqual(proto.EVENT_RATE_HZ, 100)
+        self.assertEqual(proto.EVENT_BURST, 32)
+        self.assertEqual(proto.GLOBAL_EVENT_RATE_HZ, 300)
+        self.assertEqual(proto.GLOBAL_EVENT_BURST, 24)
+        self.assertEqual(proto.EVENT_MAX_LINE, proto.MAX_LINE_BYTES)
+
+    def test_registries_have_defaults_and_key_variants(self):
+        self.assertEqual(len(proto.TRANSIENT_VARIANTS), 11)
+        self.assertEqual(len(proto.LAYER_VARIANTS), 2)
+        for variants in proto.TRANSIENT_VARIANTS.values():
+            self.assertIn('default', variants)
+        for variants in proto.LAYER_VARIANTS.values():
+            self.assertIn('default', variants)
+        self.assertIn('sniper', proto.TRANSIENT_VARIANTS['weapon.fire'])
+        self.assertIn('perfect', proto.TRANSIENT_VARIANTS['combat.parry'])
+        self.assertIn('ice', proto.TRANSIENT_VARIANTS['motion.footstep'])
+        self.assertIn('taut', proto.LAYER_VARIANTS['motion.bow_draw'])
+        self.assertIn('rain', proto.LAYER_VARIANTS['ambience.weather'])
+
+
+class DecodeJsonLineTests(unittest.TestCase):
+    def test_valid_object(self):
+        obj = decode_json_line(b'{"type":"ping","n":1}')
+        self.assertEqual(obj, {'type': 'ping', 'n': 1})
+
+    def test_exact_size_limit_allowed(self):
+        base = b'{"type":"ping"}'
+        raw = base + b' ' * (proto.MAX_LINE_BYTES - len(base))
+        self.assertEqual(len(raw), proto.MAX_LINE_BYTES)
+        self.assertEqual(decode_json_line(raw), {'type': 'ping'})
+
+    def test_too_large_is_fatal(self):
+        raw = b'{"type":"ping"}' + b' ' * proto.MAX_LINE_BYTES
+        with self.assertRaises(ProtocolError) as ctx:
+            decode_json_line(raw)
+        self.assertEqual(ctx.exception.code, 'too_large')
+        self.assertTrue(ctx.exception.fatal)
+
+    def test_invalid_utf8_is_fatal(self):
+        with self.assertRaises(ProtocolError) as ctx:
+            decode_json_line(b'{"x":"\xff"}')
+        self.assertEqual(ctx.exception.code, 'bad_json')
+        self.assertTrue(ctx.exception.fatal)
+
+    def test_empty_and_whitespace_lines(self):
+        for raw in (b'', b'   ', b'\n'):
+            with self.assertRaises(ProtocolError) as ctx:
+                decode_json_line(raw)
+            self.assertEqual(ctx.exception.code, 'bad_json')
+            self.assertTrue(ctx.exception.fatal)
+
+    def test_nan_and_infinity_rejected(self):
+        for raw in (b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}'):
+            with self.assertRaises(ProtocolError) as ctx:
+                decode_json_line(raw)
+            self.assertEqual(ctx.exception.code, 'bad_json')
+            self.assertTrue(ctx.exception.fatal)
+
+    def test_non_object_top_level(self):
+        for raw in (b'[]', b'"x"', b'1', b'null', b'true'):
+            with self.assertRaises(ProtocolError) as ctx:
+                decode_json_line(raw)
+            self.assertEqual(ctx.exception.code, 'bad_json')
+            self.assertTrue(ctx.exception.fatal)
+
+    def test_malformed_json(self):
+        with self.assertRaises(ProtocolError) as ctx:
+            decode_json_line(b'{"type":')
+        self.assertEqual(ctx.exception.code, 'bad_json')
+        self.assertTrue(ctx.exception.fatal)
+
+
+class HelloTests(unittest.TestCase):
+    def test_valid(self):
+        self.assertEqual(parse_hello({'type': 'hello', 'v': 1, 'client': 'game/1.0-a_b'}),
+                         Hello(v=1, client='game/1.0-a_b'))
+        self.assertEqual(parse_hello({'type': 'hello', 'v': 1, 'client': 'x'}).client, 'x')
+        name = 'a' * 64
+        self.assertEqual(parse_hello({'type': 'hello', 'v': 1, 'client': name}).client, name)
+
+    def test_wrong_type(self):
+        with self.assertRaises(ProtocolError) as ctx:
+            parse_hello({'type': 'event', 'v': 1, 'client': 'game'})
+        self.assertEqual(ctx.exception.code, 'bad_request')
+        self.assertFalse(ctx.exception.fatal)
+
+    def test_bad_version(self):
+        for v in (0, 2, '1', 1.0, True, None):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_hello({'type': 'hello', 'v': v, 'client': 'game'})
+            self.assertEqual(ctx.exception.code, 'bad_version')
+            self.assertTrue(ctx.exception.fatal)
+
+    def test_bad_client(self):
+        for client in ('', '.game', '-game', 'game name', 'game$', 'a' * 65, 5, None):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_hello({'type': 'hello', 'v': 1, 'client': client})
+            self.assertEqual(ctx.exception.code, 'bad_request')
+        with self.assertRaises(ProtocolError) as ctx:
+            parse_hello({'type': 'hello', 'v': 1})
+        self.assertEqual(ctx.exception.code, 'bad_request')
+
+
+class EventCommandTests(unittest.TestCase):
+    def test_defaults(self):
+        ev = parse_command({'type': 'event', 'event': 'ui.tick'})
+        self.assertEqual(ev, Event(event='ui.tick', variant='default', intensity=0.6,
+                                   pan=0.0, seq=None))
+
+    def test_variants_and_seq(self):
+        ev = parse_command({'type': 'event', 'event': 'weapon.fire', 'variant': 'sniper',
+                            'intensity': 1, 'pan': -1, 'seq': 0})
+        self.assertEqual(ev, Event(event='weapon.fire', variant='sniper', intensity=1.0,
+                                   pan=-1.0, seq=0))
+        ev = parse_command({'type': 'event', 'event': 'motion.footstep', 'variant': 'ice',
+                            'seq': (1 << 53) - 1, 'extra': 'ignored'})
+        self.assertEqual(ev.seq, (1 << 53) - 1)
+        self.assertEqual(parse_command({'type': 'event', 'event': 'impact',
+                                        'variant': 'explosion'}).variant, 'explosion')
+        self.assertEqual(parse_command({'type': 'event', 'event': 'combat.clash',
+                                        'variant': 'wood'}).variant, 'wood')
+
+    def test_clamp(self):
+        ev = parse_command({'type': 'event', 'event': 'impact', 'intensity': 3.5,
+                            'pan': -9})
+        self.assertEqual(ev.intensity, 1.0)
+        self.assertEqual(ev.pan, -1.0)
+        ev = parse_command({'type': 'event', 'event': 'impact', 'intensity': -2,
+                            'pan': 9})
+        self.assertEqual(ev.intensity, 0.0)
+        self.assertEqual(ev.pan, 1.0)
+
+    def test_unknown_event_and_variant(self):
+        for payload in (
+            {'type': 'event', 'event': 'nope'},
+            {'type': 'event'},
+            {'type': 'event', 'event': 5},
+            {'type': 'event', 'event': 'ui.tick', 'variant': 'boom'},
+            {'type': 'event', 'event': 'ui.tick', 'variant': None},
+            {'type': 'event', 'event': 'ambience.weather', 'variant': 'rain'},
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command(payload)
+            self.assertEqual(ctx.exception.code, 'unsupported_name')
+            self.assertFalse(ctx.exception.fatal)
+
+    def test_bad_numbers(self):
+        for field, value in (('intensity', 'loud'), ('intensity', True),
+                             ('intensity', float('nan')), ('intensity', float('inf')),
+                             ('pan', None), ('pan', False), ('pan', float('-inf')),
+                             ('pan', 10 ** 400)):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command({'type': 'event', 'event': 'impact', field: value})
+            self.assertEqual(ctx.exception.code, 'bad_request')
+
+    def test_bad_seq(self):
+        for seq in (-1, True, False, 1.0, '1', None, 2 ** 53, 2 ** 53 + 1):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command({'type': 'event', 'event': 'impact', 'seq': seq})
+            self.assertEqual(ctx.exception.code, 'bad_request')
+
+
+class LayerCommandTests(unittest.TestCase):
+    def test_on_defaults(self):
+        layer = parse_command({'type': 'layer', 'id': 'amb', 'event': 'ambience.weather'})
+        self.assertEqual(layer, Layer(id='amb', on=True, event='ambience.weather',
+                                      variant='default', intensity=0.4, pan=0.0))
+
+    def test_on_variant_and_clamp(self):
+        layer = parse_command({'type': 'layer', 'id': 'bow_1', 'on': True,
+                               'event': 'motion.bow_draw', 'variant': 'taut',
+                               'intensity': 7, 'pan': -4, 'unknown': 1})
+        self.assertEqual(layer, Layer(id='bow_1', on=True, event='motion.bow_draw',
+                                      variant='taut', intensity=1.0, pan=-1.0))
+        layer = parse_command({'type': 'layer', 'id': 'w', 'event': 'ambience.weather',
+                               'variant': 'rain', 'intensity': -1, 'pan': 4})
+        self.assertEqual(layer.intensity, 0.0)
+        self.assertEqual(layer.pan, 1.0)
+
+    def test_off_omitted_fields(self):
+        layer = parse_command({'type': 'layer', 'id': 'amb', 'on': False})
+        self.assertEqual(layer, Layer(id='amb', on=False, event=None,
+                                      variant='default', intensity=0.0, pan=0.0))
+
+    def test_off_valid_provided_fields(self):
+        layer = parse_command({'type': 'layer', 'id': 'amb', 'on': False,
+                               'event': 'ambience.weather', 'variant': 'rain'})
+        self.assertFalse(layer.on)
+        self.assertIsNone(layer.event)
+        self.assertEqual(layer.variant, 'default')
+        layer = parse_command({'type': 'layer', 'id': 'amb', 'on': False,
+                               'variant': 'default'})
+        self.assertFalse(layer.on)
+
+    def test_off_invalid_provided_fields(self):
+        for payload in (
+            {'type': 'layer', 'id': 'amb', 'on': False, 'event': 'nope'},
+            {'type': 'layer', 'id': 'amb', 'on': False, 'event': 'ambience.weather',
+             'variant': 'nope'},
+            {'type': 'layer', 'id': 'amb', 'on': False, 'variant': 'rain'},
+            {'type': 'layer', 'id': 'amb', 'on': False, 'variant': None},
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command(payload)
+            self.assertEqual(ctx.exception.code, 'unsupported_name')
+
+    def test_bad_id_and_on(self):
+        for ident in ('', 'a' * 33, 'bad/id', 'bad id', 'bad$', None, 5):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command({'type': 'layer', 'id': ident,
+                               'event': 'ambience.weather'})
+            self.assertEqual(ctx.exception.code, 'bad_request')
+        ident32 = 'A' * 32
+        self.assertEqual(parse_command({'type': 'layer', 'id': ident32,
+                                        'event': 'ambience.weather'}).id, ident32)
+        for on in (1, 0, 'true', None):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command({'type': 'layer', 'id': 'amb', 'on': on,
+                               'event': 'ambience.weather'})
+            self.assertEqual(ctx.exception.code, 'bad_request')
+
+    def test_unknown_event_and_numbers(self):
+        for payload in (
+            {'type': 'layer', 'id': 'a'},
+            {'type': 'layer', 'id': 'a', 'event': 'ui.tick'},
+            {'type': 'layer', 'id': 'a', 'event': 'ambience.weather', 'variant': 'snow'},
+            {'type': 'layer', 'id': 'a', 'on': True, 'event': 'ambience.weather',
+             'variant': 1},
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command(payload)
+            self.assertEqual(ctx.exception.code, 'unsupported_name')
+        for field, value in (('intensity', 'x'), ('intensity', True),
+                             ('intensity', float('nan')), ('pan', float('inf')),
+                             ('pan', None)):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command({'type': 'layer', 'id': 'a',
+                               'event': 'ambience.weather', field: value})
+            self.assertEqual(ctx.exception.code, 'bad_request')
+
+
+class ControlPingAndCommandTests(unittest.TestCase):
+    def test_control(self):
+        cmd = parse_command({'type': 'control', 'op': 'clear', 'junk': 1})
+        self.assertEqual(cmd, Control('clear'))
+
+    def test_control_bad_op(self):
+        for payload in ({'type': 'control'}, {'type': 'control', 'op': 'stop'},
+                        {'type': 'control', 'op': None}):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command(payload)
+            self.assertEqual(ctx.exception.code, 'bad_request')
+            self.assertFalse(ctx.exception.fatal)
+
+    def test_ping(self):
+        self.assertEqual(parse_command({'type': 'ping', 'x': 1}), Ping())
+
+    def test_unknown_type_and_non_dict(self):
+        for payload in ({'type': 'nope'}, {}, {'type': 5}, [], 'ping', None):
+            with self.assertRaises(ProtocolError) as ctx:
+                parse_command(payload)
+            self.assertEqual(ctx.exception.code, 'bad_request')
+            self.assertFalse(ctx.exception.fatal)
+
+
+class WireBuilderTests(unittest.TestCase):
+    def test_make_error(self):
+        self.assertEqual(make_error('bad_request', 'oops'),
+                         {'type': 'error', 'code': 'bad_request', 'msg': 'oops'})
+        self.assertEqual(make_error('bad_json'),
+                         {'type': 'error', 'code': 'bad_json', 'msg': ''})
+
+    def test_make_welcome(self):
+        self.assertEqual(make_welcome(7), {
+            'type': 'welcome', 'v': 1, 'sid': 7, 'lease_ms': 1000,
+            'limits': {'max_clients': 8, 'max_line': 4096},
+        })
+        self.assertEqual(make_welcome(1, 500)['lease_ms'], 500)
+
+    def test_make_pong(self):
+        self.assertEqual(make_pong(), {'type': 'pong'})
+
+    def test_encode_json_compact_and_roundtrip(self):
+        raw = encode_json({'type': 'ping', 'name': '手柄'})
+        self.assertTrue(raw.endswith(b'\n'))
+        self.assertEqual(raw.count(b'\n'), 1)
+        self.assertIn('手柄'.encode('utf-8'), raw)
+        self.assertEqual(raw, '{"type":"ping","name":"手柄"}\n'.encode('utf-8'))
+        self.assertEqual(decode_json_line(raw.rstrip(b'\n')), {'type': 'ping', 'name': '手柄'})
+
+    def test_encode_json_rejects_nan(self):
+        with self.assertRaises(ValueError):
+            encode_json({'x': float('nan')})
+
+
+class DataClassTests(unittest.TestCase):
+    def test_frozen_and_defaults(self):
+        ev = Event('ui.tick', 'default', 0.6, 0.0)
+        self.assertIsNone(ev.seq)
+        with self.assertRaises(Exception):
+            ev.intensity = 0.1
+        with self.assertRaises(Exception):
+            Ping().x = 1
+        with self.assertRaises(Exception):
+            SessionClosed().x = 1
+        self.assertNotEqual(Ping(), SessionClosed())
+        self.assertEqual(Hello(1, 'a'), Hello(1, 'a'))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -9,8 +9,8 @@ DEFAULTS = {
     # transport
     'connection': 'auto',            # auto | usb | bt
     'bridge_auto': True,             # manage the Bluetooth -> virtual USB bridge inside the app
-    # haptics: only the system-audio -> grip DSP synthesis; native game
-    # vibration / native audio haptics on the controller are unaffected
+    # software grip haptics: system-audio -> grip DSP and the local event
+    # layer; native game vibration / native audio haptics are unaffected
     'haptics_enabled': True,
     # speaker (hardware route/volume; audio follows the system output device)
     'speaker_enabled': True,
