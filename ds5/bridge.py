@@ -1,9 +1,10 @@
 """Bluetooth DualSense -> virtual USB DualSense bridge over USB/IP.
 
-Detaches the real Bluetooth HID device from hid-playstation (using hid-generic
-for the raw hidraw transport), reads raw 0x31 reports, and serves a full
-composite DualSense (UAC1 audio + HID) over USB/IP to vhci-hcd, so the kernel
-binds hid-playstation + snd-usb-audio to the virtual device.
+Keeps the real Bluetooth HID device bound to its current driver (usually
+hid-playstation, whose hidraw node already provides the raw transport), grabs
+its duplicate evdev nodes, reads raw 0x31 reports, and serves a full composite
+DualSense (UAC1 audio + HID) over USB/IP to vhci-hcd, so the kernel binds
+hid-playstation + snd-usb-audio to the virtual device.
 """
 import errno
 import fcntl
@@ -29,17 +30,9 @@ from .usbip.server import DeviceBackend, UsbipServer
 STREAM_PERIOD = 480 / 45000.0
 FEATURE_CACHE = pathlib.Path(__file__).parent / 'usbip' / 'feature_cache.json'
 SYSFS_ROOT = pathlib.Path('/sys')
-HID_DRIVERS_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'drivers'
-HID_DEVICES_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'devices'
 HIDRAW_CLASS_ROOT = SYSFS_ROOT / 'class' / 'hidraw'
 INPUT_CLASS_ROOT = SYSFS_ROOT / 'class' / 'input'
 DEV_ROOT = pathlib.Path('/dev')
-UNBIND_PATH = HID_DRIVERS_ROOT / 'playstation' / 'unbind'
-BIND_PATH = HID_DRIVERS_ROOT / 'playstation' / 'bind'
-GENERIC_BIND = HID_DRIVERS_ROOT / 'hid-generic' / 'bind'
-GENERIC_UNBIND = HID_DRIVERS_ROOT / 'hid-generic' / 'unbind'
-DRIVER_PLAYSTATION = 'playstation'
-DRIVER_HID_GENERIC = 'hid-generic'
 EVIOCGRAB = 0x40044590
 UAC_MUTE = 0x01
 UAC_VOLUME = 0x02
@@ -48,26 +41,6 @@ UAC_MIC_UNIT = 5
 DEFAULT_LOCAL_MAC = bytes((0x01, 0x00, 0x00, 0x00, 0x00, 0x00))
 
 log = logging.getLogger(__name__)
-
-
-def _write_sysfs(path, text):
-    with open(path, 'w') as f:
-        f.write(text)
-
-
-def _driver_file(driver, action, sysfs_root=None):
-    if sysfs_root is None:
-        if driver == DRIVER_PLAYSTATION:
-            return pathlib.Path(UNBIND_PATH if action == 'unbind' else BIND_PATH)
-        return pathlib.Path(GENERIC_UNBIND if action == 'unbind' else GENERIC_BIND)
-    return (pathlib.Path(sysfs_root) / 'bus' / 'hid' / 'drivers'
-            / driver / action)
-
-
-def _devices_root(sysfs_root=None):
-    if sysfs_root is None:
-        return pathlib.Path(HID_DEVICES_ROOT)
-    return pathlib.Path(sysfs_root) / 'bus' / 'hid' / 'devices'
 
 
 def _hidraw_class_root(sysfs_root=None):
@@ -91,27 +64,6 @@ def hid_device_id(dev: HidDevice, sysfs_root=None) -> str:
     """Sysfs hid device id (e.g. 0005:054C:0CE6.0017) for a hidraw node."""
     link = _hidraw_device_link(dev, sysfs_root)
     return os.path.basename(os.path.realpath(link))
-
-
-def _driver_bound(driver, hid_id, sysfs_root=None) -> bool:
-    driver_dir = _driver_file(driver, 'unbind', sysfs_root).parent
-    if os.path.lexists(driver_dir / hid_id):
-        return True
-    dev_link = _devices_root(sysfs_root) / hid_id / 'driver'
-    if os.path.lexists(dev_link):
-        try:
-            return os.path.basename(os.path.realpath(dev_link)) == driver
-        except OSError:
-            return False
-    return False
-
-
-def _driver_error(action, driver, hid_id, path, exc):
-    if isinstance(exc, PermissionError):
-        return (f'无法{action} {driver} 驱动 ({path}): 权限不足；'
-                f'请运行 sudo tools/setup_root.sh '
-                f'(或 echo {hid_id} | sudo tee {path})')
-    return f'无法{action} {driver} 驱动 ({path}): {exc}'
 
 
 def wait_hidraw(uniq, timeout=3.0, *, hid_id=None, sysfs_root=None, dev_root=None):
@@ -148,6 +100,11 @@ def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None
         devnode = dev_root_path / 'input' / os.path.basename(node)
         try:
             fd = os.open(str(devnode), os.O_RDONLY | os.O_NONBLOCK)
+        except PermissionError as exc:
+            # Only joystick event nodes get a uaccess ACL by default; the
+            # motion-sensor/touchpad nodes are optional duplicates.
+            log.warning('skip %s (permission denied: %s)', devnode, exc)
+            continue
         except OSError as exc:
             if errors is not None:
                 errors.append(f'无法打开 {devnode}: {exc}')
@@ -155,6 +112,12 @@ def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None
         try:
             fcntl.ioctl(fd, EVIOCGRAB, 1)
             grabbed.append(fd)
+        except PermissionError as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            log.warning('skip %s (permission denied: %s)', devnode, exc)
         except OSError as exc:
             try:
                 os.close(fd)
@@ -629,12 +592,6 @@ class Bridge:
         self.grabbed = []
         self._error = None
         self._running = False
-        self.driver_state = 'bound'
-        self.driver_error = None
-        self.unbound_drivers = []
-        self._original_drivers = []
-        self._generic_bound_by_us = False
-        self._driver_prepared = False
 
     @property
     def error(self):
@@ -667,59 +624,6 @@ class Bridge:
     @running.setter
     def running(self, value):
         self._running = bool(value)
-
-    def _prepare_driver_binding(self, hid_id):
-        self._driver_prepared = True
-        originals = [d for d in (DRIVER_PLAYSTATION, DRIVER_HID_GENERIC)
-                     if _driver_bound(d, hid_id, self.sysfs_root)]
-        self._original_drivers = originals
-        if DRIVER_PLAYSTATION in originals:
-            path = _driver_file(DRIVER_PLAYSTATION, 'unbind', self.sysfs_root)
-            try:
-                _write_sysfs(path, hid_id)
-            except (PermissionError, OSError) as exc:
-                raise RuntimeError(_driver_error('解绑', DRIVER_PLAYSTATION, hid_id, path, exc))
-            if DRIVER_PLAYSTATION not in self.unbound_drivers:
-                self.unbound_drivers.append(DRIVER_PLAYSTATION)
-            self.driver_state = 'detached'
-            if DRIVER_HID_GENERIC not in originals:
-                path = _driver_file(DRIVER_HID_GENERIC, 'bind', self.sysfs_root)
-                try:
-                    _write_sysfs(path, hid_id)
-                except (PermissionError, OSError) as exc:
-                    raise RuntimeError(_driver_error('绑定', DRIVER_HID_GENERIC, hid_id, path, exc))
-                self._generic_bound_by_us = True
-        elif DRIVER_HID_GENERIC in originals:
-            # hid-generic already provides the raw hidraw node.
-            pass
-
-    def _restore_driver_binding(self):
-        if not self._driver_prepared:
-            return
-        hid_id = self.hid_id
-        sysfs_root = self.sysfs_root
-        if self._generic_bound_by_us:
-            path = _driver_file(DRIVER_HID_GENERIC, 'unbind', sysfs_root)
-            try:
-                _write_sysfs(path, hid_id)
-            except (PermissionError, OSError) as exc:
-                self.driver_error = _driver_error('解绑', DRIVER_HID_GENERIC, hid_id, path, exc)
-                if not self.error:
-                    self.error = self.driver_error
-            self._generic_bound_by_us = False
-        for drv in self._original_drivers:
-            if drv == DRIVER_PLAYSTATION and drv in self.unbound_drivers:
-                path = _driver_file(drv, 'bind', sysfs_root)
-                try:
-                    _write_sysfs(path, hid_id)
-                except (PermissionError, OSError) as exc:
-                    self.driver_error = _driver_error('绑定', drv, hid_id, path, exc)
-                    if not self.error:
-                        self.error = self.driver_error
-        self.unbound_drivers = []
-        self._original_drivers = []
-        self._driver_prepared = False
-        self.driver_state = 'restored'
 
     def _start_server(self, backend):
         requested = self._requested_port
@@ -756,7 +660,6 @@ class Bridge:
             if self.running:
                 return True
             self.error = None
-            self.driver_error = None
             self._attached = False
             self.attached_port = None
             if any(d.bus == 'usb' and not d.virtual for d in self._enumerate_all()):
@@ -780,7 +683,6 @@ class Bridge:
                     hid_id = (hid_device_id(dev, self.sysfs_root)
                               if self.sysfs_root is not None else hid_device_id(dev))
                     self.hid_id = hid_id
-                    self._prepare_driver_binding(hid_id)
                     newdev = wait_hidraw(
                         getattr(dev, 'uniq', '') or None, timeout=1.5,
                         hid_id=hid_id, sysfs_root=self.sysfs_root,
@@ -826,12 +728,6 @@ class Bridge:
                         os.close(fd)
                     except OSError:
                         pass
-                try:
-                    self._restore_driver_binding()
-                except Exception as exc2:
-                    self.driver_error = str(exc2)
-                    if not self.error:
-                        self.error = self.driver_error
                 self._running = False
                 return False
             self.dev = dev
@@ -890,10 +786,4 @@ class Bridge:
                 except OSError:
                     pass
             self.grabbed = []
-            try:
-                self._restore_driver_binding()
-            except Exception as exc:
-                self.driver_error = str(exc)
-                if not self.error:
-                    self.error = self.driver_error
             self._running = False

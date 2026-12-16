@@ -140,7 +140,7 @@ class MainWindow(Adw.ApplicationWindow):
         parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
         parts.append('触觉引擎: ' + ('运行' if st.get('haptics') else '停止'))
         if st.get('error'):
-            parts.append('错误: ' + str(st['error'])[:80])
+            parts.append('错误: ' + str(st['error']))
         self.lbl_audio.set_subtitle(' · '.join(parts))
         br = st.get('bridge')
         if br == 'running':
@@ -152,7 +152,7 @@ class MainWindow(Adw.ApplicationWindow):
         elif br == 'usb':
             self.lbl_bridge.set_subtitle('USB 直连，无需桥接')
         elif br == 'error':
-            self.lbl_bridge.set_subtitle('错误: ' + str(st.get('bridge_error'))[:90])
+            self.lbl_bridge.set_subtitle('错误: ' + str(st.get('bridge_error')))
         else:
             self.lbl_bridge.set_subtitle('关闭')
         if st.get('mic'):
@@ -165,12 +165,12 @@ class MainWindow(Adw.ApplicationWindow):
                 mic_parts.append('门控: 关')
             mic_parts.append('电平: %.3f' % float(st.get('mic_level', 0.0)))
             if st.get('mic_error'):
-                mic_parts.append('错误: ' + str(st['mic_error'])[:80])
+                mic_parts.append('错误: ' + str(st['mic_error']))
             self.lbl_mic.set_subtitle(' · '.join(mic_parts))
         else:
             err = st.get('mic_error')
             self.lbl_mic.set_subtitle(
-                '停止' + (' · 错误: ' + str(err)[:80] if err else ''))
+                '停止' + (' · 错误: ' + str(err) if err else ''))
         return True
 
     def _page_speaker(self):
