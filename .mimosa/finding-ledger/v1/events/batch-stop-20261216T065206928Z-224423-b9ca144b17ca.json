@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "mimosa-finding-ledger-batch/v1",
+  "batchId": "stop-20261216T065206928Z-224423-b9ca144b17ca",
+  "runId": "20261216T065206928Z-224423-b9ca144b17ca",
+  "runStatus": "completed",
+  "coverage": {
+    "status": "complete",
+    "reasons": []
+  },
+  "source": {
+    "component": "zcode-hook",
+    "operationId": "Stop"
+  },
+  "revision": "6c7ec9c5951b1e4c57491a450e38db90aaa19cd6",
+  "diffHash": "1408c904b671b2bf7ccd1ab8f9075dbdb472411870c2851c3ad00873b53862d7",
+  "rulesVersion": "unavailable",
+  "sessionHash": "3425fd010e7b216b95711dd24c0153ad8a6ecf768fc1aa02c422f6962c31a1b6",
+  "reportRef": ".mimosa/reports/task-review-sess_a953ed34-388f-49df-ba6b-8e3e8a0b5b91-20261216T065206928Z-224423-b9ca144b17ca.json",
+  "events": [],
+  "observedFindingIds": [],
+  "verifiedFiles": [
+    {
+      "file": "ds5/bridge.py",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "ds5/rnnoise.py",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "ds5/engine.py",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "tests/test_rnnoise.py",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "tests/test_mic_bridge.py",
+      "direct": "complete",
+      "projectContext": "partial"
+    },
+    {
+      "file": "tests/test_bridge.py",
+      "direct": "complete",
+      "projectContext": "partial"
+    }
+  ],
+  "recordedAt": "2026-12-16T06:52:07.186Z"
+}

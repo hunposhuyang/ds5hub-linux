@@ -18,6 +18,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from ds5 import mic as mic_mod  # noqa: E402
+from ds5 import rnnoise as rnnoise_mod  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
 from ds5.mic import MicBridge, MicDenoise  # noqa: E402
@@ -189,12 +190,12 @@ class _FakeMicBridge:
 
     def __init__(self, source=None, sink_name='ds5-mic-dn', strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
-                 enabled=True):
+                 enabled=True, rnnoise=False):
         self.source = source
         self.sink_name = sink_name
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
                                   highpass=highpass,
-                                  threshold_db=threshold_db)
+                                  threshold_db=threshold_db, rnnoise=rnnoise)
         self.active = False
         self.stopped = 0
         self.started = 0
@@ -225,6 +226,10 @@ class _FakeMicBridge:
         self.denoise.set_enabled(enabled)
         return self
 
+    def set_rnnoise_enabled(self, enabled):
+        self.denoise.set_rnnoise_enabled(enabled)
+        return self
+
     def status(self):
         return {
             'active': self.active,
@@ -238,6 +243,8 @@ class _FakeMicBridge:
             'strength': self.denoise.strength,
             'gate_enabled': self.denoise.gate_enabled,
             'threshold_db': self.denoise.threshold_db,
+            'rnnoise_enabled': self.denoise.rnnoise_enabled,
+            'rnnoise_available': self.denoise.rnnoise_available,
         }
 
 
@@ -318,6 +325,109 @@ class EngineMicWiringTests(unittest.TestCase):
         self.assertTrue(eng.status['mic'])
         self.assertFalse(eng.status['mic_denoise'])
         self.assertFalse(eng.status['mic_gate'])
+
+    @unittest.skipUnless(rnnoise_mod.is_available(), 'librnnoise unavailable')
+    def test_rnnoise_toggle_wired_through_engine_and_live_config(self):
+        eng = self._engine({
+            'mic_denoise': True,
+            'mic_rnnoise': True,
+        })
+        eng._sync_mic()
+        bridge = eng._mic
+        self.assertTrue(bridge.denoise.rnnoise_enabled)
+        self.assertTrue(eng.status['mic_rnnoise'])
+        self.assertTrue(eng.status['mic_rnnoise_available'])
+
+        eng.config.set('mic_rnnoise', False, save=False)
+        eng._sync_mic()
+        self.assertFalse(bridge.denoise.rnnoise_enabled)
+        self.assertFalse(eng.status['mic_rnnoise'])
+        self.assertTrue(eng.status['mic_rnnoise_available'])
+
+        eng.config.set('mic_rnnoise', True, save=False)
+        eng._sync_mic()
+        self.assertTrue(bridge.denoise.rnnoise_enabled)
+        self.assertTrue(eng.status['mic_rnnoise'])
+
+        # The spectral denoise toggle stays independent of RNNoise.
+        eng.config.set('mic_denoise', False, save=False)
+        eng._sync_mic()
+        self.assertTrue(bridge.denoise.rnnoise_enabled)
+        self.assertFalse(bridge.denoise.enabled)
+        self.assertFalse(eng.status['mic_denoise'])
+        self.assertTrue(eng.status['mic_rnnoise'])
+
+    def test_virtual_bridge_mic_runs_backend_chain_without_micbridge(self):
+        class FakeBackend:
+            def __init__(self):
+                self.controls = None
+                self.status = {
+                    'active': True, 'level': 0.2, 'input_rms': 0.4,
+                    'output_rms': 0.1, 'denoise_enabled': True,
+                    'strength': 0.7, 'gate_enabled': True,
+                    'threshold_db': -35.0, 'rnnoise_enabled': True,
+                    'rnnoise_available': True, 'error': None,
+                }
+
+            def set_mic_controls(self, denoise, strength, threshold, rnnoise):
+                self.controls = (denoise, strength, threshold, rnnoise)
+                self.status.update(
+                    denoise_enabled=denoise, strength=strength,
+                    gate_enabled=threshold > -80.0, threshold_db=threshold,
+                    rnnoise_enabled=bool(rnnoise
+                                         and self.status['rnnoise_available']))
+
+            def mic_status(self):
+                return dict(self.status)
+
+        class FakeBridge:
+            def __init__(self):
+                self.running = True
+                self.backend = FakeBackend()
+
+            def set_mic_controls(self, *args):
+                self.backend.set_mic_controls(*args)
+
+        eng = self._engine({
+            'mic_denoise': True,
+            'mic_rnnoise': True,
+            'mic_denoise_strength': 0.7,
+            'mic_gate_threshold_db': -35.0,
+        })
+        eng.link.dev.virtual = True
+        bridge = FakeBridge()
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertEqual(_FakeMicBridge.instances, [])
+        self.assertIsNone(eng._mic)
+        self.assertEqual(bridge.backend.controls,
+                         (True, 0.7, -35.0, True))
+        self.assertTrue(eng.status['mic'])
+        self.assertTrue(eng.status['mic_denoise'])
+        self.assertTrue(eng.status['mic_rnnoise'])
+        self.assertTrue(eng.status['mic_rnnoise_available'])
+        self.assertTrue(eng.status['mic_gate'])
+        self.assertAlmostEqual(eng.status['mic_gate_threshold_db'], -35.0)
+        self.assertAlmostEqual(eng.status['mic_strength'], 0.7)
+        self.assertAlmostEqual(eng.status['mic_level'], 0.2)
+        self.assertAlmostEqual(eng.status['mic_input_rms'], 0.4)
+        self.assertAlmostEqual(eng.status['mic_output_rms'], 0.1)
+
+        eng.config.set('mic_rnnoise', False, save=False)
+        eng.config.set('mic_denoise', False, save=False)
+        eng.config.set('mic_gate_threshold_db', -80.0, save=False)
+        eng._sync_mic()
+        self.assertEqual(bridge.backend.controls,
+                         (False, 0.7, -80.0, False))
+        self.assertFalse(eng.status['mic_denoise'])
+        self.assertFalse(eng.status['mic_rnnoise'])
+        self.assertFalse(eng.status['mic_gate'])
+        self.assertAlmostEqual(eng.status['mic_gate_threshold_db'], -80.0)
+
+        bridge.running = False
+        eng._sync_mic()
+        self.assertFalse(eng.status['mic'])
+        self.assertFalse(eng.status['mic_denoise'])
 
     def test_sync_mic_waits_for_card_and_source_before_start(self):
         eng = self._engine({'mic_denoise': True})

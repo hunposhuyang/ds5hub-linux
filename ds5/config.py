@@ -18,6 +18,7 @@ DEFAULTS = {
     'speaker_output': '扬声器',        # 扬声器 | 耳机
     # mic
     'mic_denoise': True,
+    'mic_rnnoise': True,               # independent RNNoise stage (librnnoise)
     'mic_denoise_strength': 0.6,       # dimensionless 0..1 (not %/dB)
     'mic_gate_threshold_db': -38.0,    # dBFS -80..-10; -80 disables the gate
 }

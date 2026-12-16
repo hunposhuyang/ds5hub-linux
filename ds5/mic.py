@@ -1,7 +1,8 @@
 """DualSense microphone denoising and PipeWire virtual-sink bridge.
 
 MicDenoise is a pure-numpy streaming spectral gate (480-sample frames at
-48 kHz, 50% overlap-add, minimum-statistics noise PSD tracking).
+48 kHz, 50% overlap-add, minimum-statistics noise PSD tracking) with an
+optional RNNoise stage backed by the system librnnoise.
 MicBridge captures the DualSense source, denoises it and feeds a runtime
 PipeWire null sink so other apps can use the cleaned mic.
 """
@@ -21,6 +22,11 @@ from .audio import (
     create_null_sink,
     destroy_pw_node,
     find_dualsense_source,
+)
+from .rnnoise import (
+    RNNoiseDenoise,
+    is_available as rnnoise_is_available,
+    load_error as rnnoise_load_error,
 )
 
 DEFAULT_SINK_NAME = 'ds5-mic-dn'
@@ -44,7 +50,7 @@ class MicDenoise:
 
     def __init__(self, strength=0.5, enabled=True, highpass=True,
                  sample_rate=RATE, frame_size=480, hop_size=None,
-                 threshold_db=-38.0):
+                 threshold_db=-38.0, rnnoise=False):
         self.sample_rate = int(sample_rate)
         self.frame_size = int(frame_size)
         self.hop_size = int(hop_size) if hop_size is not None else self.frame_size // 2
@@ -97,10 +103,13 @@ class MicDenoise:
         self._gate_enabled = False
         self._gate_open_db = -42.0
         self._gate_close_db = -48.0
+        self._rnnoise = None
+        self._rnnoise_enabled = False
         self._reset_gate_state()
         self.set_strength(strength)
         self.set_threshold_db(threshold_db)
         self._reset_state()
+        self.set_rnnoise_enabled(rnnoise)
 
     # -- public control ----------------------------------------------------
     def set_strength(self, strength):
@@ -166,6 +175,36 @@ class MicDenoise:
     def gate_enabled(self):
         with self._lock:
             return self._gate_enabled
+
+    def set_rnnoise_enabled(self, enabled):
+        with self._lock:
+            enabled = bool(enabled)
+            if enabled and self._rnnoise is None:
+                self._rnnoise = RNNoiseDenoise(self.sample_rate)
+                self._rnnoise_enabled = True
+                return self
+            if enabled != self._rnnoise_enabled:
+                self._rnnoise_enabled = enabled
+                if self._rnnoise is not None:
+                    self._rnnoise.reset()
+        return self
+
+    @property
+    def rnnoise_enabled(self):
+        with self._lock:
+            return bool(self._rnnoise_enabled and self.rnnoise_available)
+
+    @property
+    def rnnoise_available(self):
+        if self._rnnoise is not None:
+            return bool(self._rnnoise.available)
+        return bool(rnnoise_is_available())
+
+    @property
+    def rnnoise_error(self):
+        if self._rnnoise is not None:
+            return self._rnnoise.error
+        return rnnoise_load_error()
 
     # -- internal state ----------------------------------------------------
     def _reset_gate_state(self):
@@ -336,15 +375,20 @@ class MicDenoise:
             return arr.copy()
         with self._lock:
             arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+            rnnoise_on = bool(
+                self._rnnoise_enabled and self._rnnoise is not None
+                and self._rnnoise.available)
+            if self.highpass and (self._enabled or rnnoise_on):
+                arr = self._apply_highpass(arr)
+            if rnnoise_on:
+                arr = self._rnnoise.process(arr)
             if not self._enabled:
-                # Denoising is bypassed but the loudness gate still works on
-                # the raw input stream.
+                # Spectral denoising is bypassed but the loudness gate still
+                # works on the (optionally RNNoise-cleaned) stream.
                 out = self._apply_gate(arr)
                 out = np.asarray(out, dtype=np.float32).copy()
                 np.clip(out, -1.0, 1.0, out=out)
                 return out
-            if self.highpass:
-                arr = self._apply_highpass(arr)
             n_in = arr.size
 
             if self._pending.size:
@@ -391,12 +435,12 @@ class MicBridge:
 
     def __init__(self, source=None, sink_name=DEFAULT_SINK_NAME, strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
-                 enabled=True):
+                 enabled=True, rnnoise=False):
         self.source = source
         self.sink_name = sink_name
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
                                   highpass=highpass,
-                                  threshold_db=threshold_db)
+                                  threshold_db=threshold_db, rnnoise=rnnoise)
         self._denoise = self.denoise
         self.capture_backend = capture_backend
         self._lock = threading.RLock()
@@ -448,6 +492,21 @@ class MicBridge:
     def gate_enabled(self):
         with self._lock:
             return self.denoise.gate_enabled
+
+    def set_rnnoise_enabled(self, enabled):
+        with self._lock:
+            self.denoise.set_rnnoise_enabled(enabled)
+        return self
+
+    @property
+    def rnnoise_enabled(self):
+        with self._lock:
+            return self.denoise.rnnoise_enabled
+
+    @property
+    def rnnoise_available(self):
+        with self._lock:
+            return self.denoise.rnnoise_available
 
     # -- process setup -----------------------------------------------------
     def _spawn_capture(self, source):
@@ -829,6 +888,8 @@ class MicBridge:
                 'strength': float(self.denoise.strength),
                 'gate_enabled': bool(self.denoise.gate_enabled),
                 'threshold_db': float(self.denoise.threshold_db),
+                'rnnoise_enabled': bool(self.denoise.rnnoise_enabled),
+                'rnnoise_available': bool(self.denoise.rnnoise_available),
             }
 
     def __enter__(self):

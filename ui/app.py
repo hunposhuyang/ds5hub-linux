@@ -11,6 +11,15 @@ from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
 
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
+MAX_DESC_CHARS = 40
+
+
+def _desc(text):
+    """Hard limit: every control/group description is at most 40 chars."""
+    if len(text) > MAX_DESC_CHARS:
+        raise ValueError(
+            f'description exceeds {MAX_DESC_CHARS} chars ({len(text)}): {text}')
+    return text
 
 
 def _format_number(value, decimals):
@@ -49,7 +58,7 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
     The entry is the authoritative display of the current value and unit;
     the slider keeps drag control, the buttons nudge by one step.
     """
-    row = Adw.ActionRow(title=title, subtitle=subtitle)
+    row = Adw.ActionRow(title=title, subtitle=_desc(subtitle))
     row.set_title_lines(0)
     row.set_subtitle_lines(0)
 
@@ -160,7 +169,7 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
 
 
 def _switch_row(title, subtitle, config, key, on_change=None):
-    row = Adw.SwitchRow(title=title, subtitle=subtitle)
+    row = Adw.SwitchRow(title=title, subtitle=_desc(subtitle))
     row.set_title_lines(0)
     row.set_subtitle_lines(0)
     row.set_active(bool(config.get(key)))
@@ -175,7 +184,7 @@ def _switch_row(title, subtitle, config, key, on_change=None):
 
 
 def _combo_row(title, subtitle, config, key, choices, on_change=None):
-    row = Adw.ComboRow(title=title, subtitle=subtitle,
+    row = Adw.ComboRow(title=title, subtitle=_desc(subtitle),
                        model=Gtk.StringList.new(list(choices)))
     row.set_title_lines(0)
     row.set_subtitle_lines(0)
@@ -222,7 +231,8 @@ class MainWindow(Adw.ApplicationWindow):
         return page
 
     def _group(self, page, title, desc=None):
-        group = Adw.PreferencesGroup(title=title, description=desc)
+        group = Adw.PreferencesGroup(
+            title=title, description=_desc(desc) if desc else None)
         page.add(group)
         return group
 
@@ -254,16 +264,15 @@ class MainWindow(Adw.ApplicationWindow):
         g2 = self._group(page, '开关')
         g2.add(_switch_row(
             '音频触觉（系统音频 → 握把）',
-            '开启：实时分析系统声音并转化为握把振动。'
-            '关闭：仅关闭系统声音→握把振动合成，不影响手柄原声音频触觉、游戏原生振动等功能。',
+            '系统声音实时转为握把振动；关闭仅停用该合成，不影响原声音频触觉与振动。',
             self.config, 'haptics_enabled', self._apply))
         g2.add(_switch_row(
             '手柄扬声器 / 耳机输出',
-            '控制手柄喇叭/耳机硬件输出；关闭时硬件静音，不影响握把触觉。',
+            '控制手柄喇叭/耳机输出；关闭仅静音硬件，不影响握把触觉。',
             self.config, 'speaker_enabled', self._apply))
         g2.add(_switch_row(
             '麦克风降噪',
-            '开启：高通 + 频谱降噪 + 噪声门；关闭：原始信号直通，噪声门仍按阈值生效。',
+            '开启高通+频谱降噪+噪声门；关闭直通，噪声门仍按阈值生效。',
             self.config, 'mic_denoise', self._apply))
         g2.add(_switch_row(
             '蓝牙自动桥接',
@@ -307,6 +316,13 @@ class MainWindow(Adw.ApplicationWindow):
         if st.get('mic'):
             mic_parts = ['运行']
             mic_parts.append('降噪: ' + ('开' if st.get('mic_denoise') else '关'))
+            if st.get('mic_rnnoise'):
+                mic_parts.append('RNNoise: 开')
+            elif (self.config.get('mic_rnnoise')
+                  and not st.get('mic_rnnoise_available', False)):
+                mic_parts.append('RNNoise: 不可用')
+            else:
+                mic_parts.append('RNNoise: 关')
             if st.get('mic_gate'):
                 mic_parts.append(
                     '门控: %g dBFS' % float(st.get('mic_gate_threshold_db', -80.0)))
@@ -326,24 +342,23 @@ class MainWindow(Adw.ApplicationWindow):
         page = self._page()
         g = self._group(
             page, '手柄扬声器',
-            '系统输出设备选「DualSense」时手柄喇叭才发声，选其他设备时喇叭静音（握把触觉照常）。'
-            '音量为百分比（%），前置增益为硬件档位（0–7），均不是 dB。')
+            '系统输出选「DualSense」时喇叭才发声，其他设备时喇叭静音。')
         g.add(_switch_row(
             '启用硬件输出',
-            '关闭时扬声器和耳机硬件音量置 0（静音），不影响握把触觉。',
+            '关闭时喇叭/耳机硬件静音，不影响握把触觉。',
             self.config, 'speaker_enabled', self._apply))
         g.add(_combo_row(
             '输出通路',
-            '扬声器 = 手柄内置喇叭；耳机 = 3.5 mm 耳机口。',
+            '扬声器=手柄内置喇叭；耳机=3.5 mm 耳机口。',
             self.config, 'speaker_output', SPEAKER_OUTPUTS, self._apply))
         g.add(_numeric_row(
             '音量（%）',
-            '百分比（0–100%，不是 dB），线性映射到手柄硬件音量寄存器；0% 静音。',
+            '百分比 0–100%（不是 dB），线性映射硬件音量寄存器。',
             self.config, 'speaker_volume', 0, 100, 1, decimals=0, unit='%',
             on_change=self._apply))
         g.add(_numeric_row(
             '前置增益 preamp（硬件档位 0–7）',
-            '硬件档位 0–7（不是 % 也不是 dB），写入 audio_control2；档位 2 = +6 dB，仅作用于扬声器。',
+            '硬件档位 0–7（非 % 非 dB），档位 2=+6 dB，仅作用于扬声器。',
             self.config, 'speaker_preamp', 0, 7, 1, decimals=0, unit='档',
             on_change=self._apply))
         return page
@@ -352,20 +367,23 @@ class MainWindow(Adw.ApplicationWindow):
         page = self._page()
         g = self._group(
             page, '麦克风',
-            '处理链：手柄麦克风 → 80 Hz 高通 → 频谱降噪 → 噪声门 → 虚拟麦克风 ds5-mic-dn.monitor。')
+            '链路：麦克风→高通→RNNoise→频谱降噪→噪声门。')
         g.add(_switch_row(
             '降噪',
-            '开启：高通 + 频谱降噪 + 噪声门；关闭：原始信号直通，噪声门仍按下方阈值生效。',
+            '开启高通+频谱降噪+噪声门；关闭直通，噪声门仍按阈值生效。',
             self.config, 'mic_denoise', self._apply))
+        g.add(_switch_row(
+            'RNNoise 降噪',
+            '神经网络降噪，独立开关；需系统安装 librnnoise。',
+            self.config, 'mic_rnnoise', self._apply))
         g.add(_numeric_row(
             '降噪强度（0–1，无量纲）',
-            '无量纲强度 0–1（不是 % 也不是 dB）。原理：实时频谱降噪，跟踪各频点噪声并衰减；'
-            '强度越大底噪压得越干净，但弱语音损失越多。',
+            '0–1 无量纲（非 % 非 dB）；频谱降噪，越高压噪越强，弱语音损失越多。',
             self.config, 'mic_denoise_strength', 0.0, 1.0, 0.05, decimals=2,
             on_change=self._apply))
         g.add(_numeric_row(
             '静音阈值（dBFS）',
-            '单位 dBFS（−80 至 −10；−80 关闭噪声门）。输入低于阈值并保持约 150 ms 后静音门关闭。',
+            'dBFS，−80 至 −10（−80 关闭）；低于阈值约 150 ms 关门。',
             self.config, 'mic_gate_threshold_db', -80.0, -10.0, 1.0,
             decimals=1, unit='dBFS', on_change=self._apply))
         return page

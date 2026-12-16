@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "mimosa-hook-status/v1",
+  "recordedAt": "2026-12-16T06:51:18.871Z",
+  "sessionId": "sess_a953ed34-388f-49df-ba6b-8e3e8a0b5b91",
+  "event": "PostToolUse",
+  "toolName": "Edit",
+  "file": "/home/hpsy/.config/dualsense-linux/config.json",
+  "outcome": "clear",
+  "coverage": "complete",
+  "findingCount": 0,
+  "durationMs": 2,
+  "hostState": "hook_complete",
+  "reportHint": ".mimosa/reports/"
+}

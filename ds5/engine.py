@@ -86,6 +86,7 @@ class Engine:
                        'bridge': 'off', 'bridge_error': None,
                        'mic_level': 0.0, 'mic_input_rms': 0.0, 'mic_output_rms': 0.0,
                        'mic_error': None, 'mic_denoise': False, 'mic_gate': False,
+                       'mic_rnnoise': False, 'mic_rnnoise_available': False,
                        'mic_gate_threshold_db': _finite_float(
                            config.get('mic_gate_threshold_db'), -38.0),
                        'mic_strength': _finite_float(
@@ -226,6 +227,14 @@ class Engine:
         b = self._bridge
         return bool(b is not None and getattr(b, 'running', False))
 
+    def _mic_controls(self):
+        return (
+            bool(self.config.get('mic_denoise')),
+            _finite_float(self.config.get('mic_denoise_strength'), 0.6),
+            _finite_float(self.config.get('mic_gate_threshold_db'), -38.0),
+            bool(self.config.get('mic_rnnoise')),
+        )
+
     def _bridge_step(self):
         from .bridge import Bridge
         if not self.running.is_set():
@@ -262,6 +271,8 @@ class Engine:
             bt = find_device('bt')
             if bt is not None:
                 b = Bridge()
+                if hasattr(b, 'set_mic_controls'):
+                    b.set_mic_controls(*self._mic_controls())
                 self._bridge = b
                 if b.start():
                     self.status['bridge'] = 'running'
@@ -558,10 +569,12 @@ class Engine:
         self.status.update(
             mic=False, mic_level=0.0, mic_input_rms=0.0,
             mic_output_rms=0.0, mic_denoise=False, mic_gate=False,
+            mic_rnnoise=False, mic_rnnoise_available=False,
             mic_error=str(error) if error else None)
 
     @staticmethod
-    def _apply_mic_controls(bridge, denoise_on, strength, threshold):
+    def _apply_mic_controls(bridge, denoise_on, strength, threshold,
+                            rnnoise_on=None):
         denoise = getattr(bridge, 'denoise', None)
         if denoise is not None:
             if hasattr(denoise, 'set_strength'):
@@ -576,11 +589,19 @@ class Engine:
             bridge.set_threshold_db(threshold)
         elif denoise is not None and hasattr(denoise, 'set_threshold_db'):
             denoise.set_threshold_db(threshold)
+        if rnnoise_on is not None:
+            if denoise is not None and hasattr(denoise, 'set_rnnoise_enabled'):
+                denoise.set_rnnoise_enabled(rnnoise_on)
+            elif hasattr(bridge, 'set_rnnoise_enabled'):
+                bridge.set_rnnoise_enabled(rnnoise_on)
 
-    def _expose_mic_status(self, mic_status, denoise_on, strength, threshold):
+    def _expose_mic_status(self, mic_status, denoise_on, strength, threshold,
+                           rnnoise_on=None):
         active = bool(mic_status.get('active', False))
         bridge = self._mic
         denoise = getattr(bridge, 'denoise', None)
+        if rnnoise_on is None:
+            rnnoise_on = bool(self.config.get('mic_rnnoise'))
         denoise_enabled = mic_status.get('denoise_enabled')
         if denoise_enabled is None:
             if denoise is not None and hasattr(denoise, 'enabled'):
@@ -599,6 +620,24 @@ class Engine:
                     gate_enabled = threshold > -80.0
             else:
                 gate_enabled = threshold > -80.0
+        rnnoise_enabled = mic_status.get('rnnoise_enabled')
+        if rnnoise_enabled is None:
+            if denoise is not None and hasattr(denoise, 'rnnoise_enabled'):
+                try:
+                    rnnoise_enabled = denoise.rnnoise_enabled
+                except Exception:
+                    rnnoise_enabled = rnnoise_on
+            else:
+                rnnoise_enabled = rnnoise_on
+        rnnoise_available = mic_status.get('rnnoise_available')
+        if rnnoise_available is None:
+            if denoise is not None and hasattr(denoise, 'rnnoise_available'):
+                try:
+                    rnnoise_available = denoise.rnnoise_available
+                except Exception:
+                    rnnoise_available = False
+            else:
+                rnnoise_available = False
         self.status['mic'] = active
         self.status['mic_level'] = (
             _finite_float(mic_status.get('level'), 0.0) if active else 0.0)
@@ -608,6 +647,9 @@ class Engine:
             _finite_float(mic_status.get('output_rms'), 0.0) if active else 0.0)
         self.status['mic_denoise'] = bool(denoise_enabled) if active else False
         self.status['mic_gate'] = bool(gate_enabled) if active else False
+        self.status['mic_rnnoise'] = bool(rnnoise_enabled) if active else False
+        self.status['mic_rnnoise_available'] = (
+            bool(rnnoise_available) if active else False)
         self.status['mic_gate_threshold_db'] = _finite_float(
             mic_status.get('threshold_db'), threshold)
         self.status['mic_strength'] = _finite_float(
@@ -615,12 +657,41 @@ class Engine:
         err = mic_status.get('error')
         self.status['mic_error'] = str(err) if err else None
 
+    def _sync_virtual_mic(self, denoise_on, strength, threshold, rnnoise_on,
+                          apply_error=None):
+        bridge = self._bridge
+        if bridge is None or not getattr(bridge, 'running', False):
+            self._set_mic_inactive(None)
+            return
+        backend = getattr(bridge, 'backend', None)
+        if backend is None or not hasattr(backend, 'mic_status'):
+            self._set_mic_inactive(None)
+            return
+        try:
+            mic_status = backend.mic_status()
+        except Exception as exc:
+            mic_status = {'active': False, 'error': f'status failed: {exc}'}
+        if not isinstance(mic_status, dict):
+            mic_status = {'active': False, 'error': 'invalid mic status'}
+        if not mic_status.get('active', False):
+            self._set_mic_inactive(mic_status.get('error'))
+            return
+        if 'denoise_enabled' not in mic_status:
+            mic_status.update(
+                denoise_enabled=denoise_on, strength=strength,
+                gate_enabled=threshold > -80.0, threshold_db=threshold,
+                rnnoise_enabled=rnnoise_on, rnnoise_available=False)
+        self._expose_mic_status(mic_status, denoise_on, strength, threshold,
+                                rnnoise_on)
+        if apply_error and not self.status.get('mic_error'):
+            self.status['mic_error'] = apply_error
+        if str(self.status.get('error', '')).startswith('mic:'):
+            self.status['error'] = None
+
     def _sync_mic(self):
         if not self.running.is_set():
             return
-        denoise_on = bool(self.config.get('mic_denoise'))
-        strength = _finite_float(self.config.get('mic_denoise_strength'), 0.6)
-        threshold = _finite_float(self.config.get('mic_gate_threshold_db'), -38.0)
+        denoise_on, strength, threshold, rnnoise_on = self._mic_controls()
         self.status['mic_gate_threshold_db'] = threshold
         self.status['mic_strength'] = strength
         now = time.monotonic()
@@ -628,6 +699,32 @@ class Engine:
         link_stop = getattr(link, 'stop', None) if link is not None else None
         link_ready = (link is not None and
                       not (link_stop is not None and link_stop.is_set()))
+        link_dev = getattr(link, 'dev', None) if link is not None else None
+        virtual = bool(getattr(link_dev, 'virtual', False))
+        bridge_apply_error = None
+        bridge = self._bridge
+        if (bridge is not None and getattr(bridge, 'running', False)
+                and hasattr(bridge, 'set_mic_controls')):
+            try:
+                bridge.set_mic_controls(denoise_on, strength, threshold,
+                                        rnnoise_on)
+            except Exception as exc:
+                bridge_apply_error = f'参数应用失败: {exc}'
+
+        if link_ready and virtual:
+            # Bluetooth bridge mode: the virtual USB microphone itself runs
+            # the denoise/RNNoise/gate chain inside BridgeBackend, so the
+            # extra MicBridge capture into ds5-mic-dn is unnecessary.
+            if self._mic is not None:
+                mic = self._mic
+                self._mic = None
+                try:
+                    mic.stop()
+                except Exception:
+                    pass
+            self._sync_virtual_mic(denoise_on, strength, threshold, rnnoise_on,
+                                   bridge_apply_error)
+            return
 
         if self._mic is not None:
             try:
@@ -660,7 +757,7 @@ class Engine:
             apply_error = None
             try:
                 self._apply_mic_controls(self._mic, denoise_on,
-                                         strength, threshold)
+                                         strength, threshold, rnnoise_on)
             except Exception as exc:
                 apply_error = f'参数应用失败: {exc}'
             try:
@@ -679,7 +776,8 @@ class Engine:
                 self._set_mic_inactive(err)
                 self._mic_retry_at = time.monotonic() + 1.5
                 return
-            self._expose_mic_status(mic_status, denoise_on, strength, threshold)
+            self._expose_mic_status(mic_status, denoise_on, strength,
+                                    threshold, rnnoise_on)
             if apply_error and not self.status.get('mic_error'):
                 self.status['mic_error'] = apply_error
             if str(self.status.get('error', '')).startswith('mic:'):
@@ -721,9 +819,10 @@ class Engine:
         try:
             from .mic import MicBridge
             mic = MicBridge(source=source, strength=strength,
-                            threshold_db=threshold)
+                            threshold_db=threshold, rnnoise=rnnoise_on)
             self._mic = mic
-            self._apply_mic_controls(mic, denoise_on, strength, threshold)
+            self._apply_mic_controls(mic, denoise_on, strength, threshold,
+                                     rnnoise_on)
             mic.start()
             try:
                 mic_status = mic.status()
@@ -734,7 +833,8 @@ class Engine:
             if not mic_status.get('active', False):
                 err = mic_status.get('error') or 'mic bridge not active'
                 raise RuntimeError(err)
-            self._expose_mic_status(mic_status, denoise_on, strength, threshold)
+            self._expose_mic_status(mic_status, denoise_on, strength,
+                                    threshold, rnnoise_on)
             self._mic_retry_at = 0.0
             if str(self.status.get('error', '')).startswith('mic:'):
                 self.status['error'] = None

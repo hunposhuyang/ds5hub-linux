@@ -837,6 +837,87 @@ class BridgeMicTest(unittest.TestCase):
         self.assertGreater(peak, 15000)
         self.assertLess(peak, 25000)
 
+    def test_virtual_mic_denoise_and_gate_process_iso_in_audio(self):
+        from ds5 import rnnoise as rnnoise_mod
+
+        class NoiseMic:
+            def __init__(self, seed):
+                self.rng = np.random.default_rng(seed)
+
+            def read(self, n):
+                return np.clip(
+                    self.rng.normal(0, 2000, n), -32768, 32767
+                ).astype(np.int16)
+
+            def reset(self):
+                pass
+
+        def collect(backend, packets):
+            samples = []
+            for _ in range(packets):
+                out = backend.fill_iso_in_packets([192])[0]
+                mono = np.frombuffer(out, dtype='<i2')[0::2]
+                samples.append(mono.astype(np.float64) / 32768.0)
+            return np.concatenate(samples)
+
+        raw_backend = BridgeBackend(FakeBt())
+        raw_backend.mic = NoiseMic(7)
+        raw = collect(raw_backend, 200)
+
+        backend = BridgeBackend(FakeBt())
+        backend.mic = NoiseMic(7)
+        rn = rnnoise_mod.is_available()
+        backend.set_mic_controls(True, 1.0, -80.0, rn)
+        processed = collect(backend, 200)
+
+        def rms(arr):
+            return float(np.sqrt(np.mean(arr * arr)))
+
+        self.assertEqual(processed.shape, raw.shape)
+        self.assertTrue(np.all(np.isfinite(processed)))
+        self.assertLess(rms(processed[4800:]), rms(raw[4800:]) * 0.3)
+        status = backend.mic_status()
+        self.assertTrue(status['active'])
+        self.assertTrue(status['denoise_enabled'])
+        self.assertFalse(status['gate_enabled'])
+        self.assertEqual(status['rnnoise_enabled'], rn)
+        self.assertGreater(status['output_rms'], 0.0)
+
+    def test_virtual_mic_gate_mutes_low_level_signal(self):
+        class LowMic:
+            def read(self, n):
+                return np.full(n, 300, dtype=np.int16)
+
+            def reset(self):
+                pass
+
+        backend = BridgeBackend(FakeBt())
+        backend.mic = LowMic()
+        backend.set_mic_controls(False, 0.5, -30.0, False)
+        out = []
+        for _ in range(100):
+            chunk = backend.fill_iso_in_packets([192])[0]
+            mono = np.frombuffer(chunk, dtype='<i2')[0::2]
+            out.append(mono.astype(np.float64) / 32768.0)
+        y = np.concatenate(out)
+        self.assertTrue(backend.mic_status()['gate_enabled'])
+        self.assertLess(float(np.sqrt(np.mean(y[480:] ** 2))), 1e-3)
+
+    def test_virtual_mic_bypass_controls_preserve_samples(self):
+        class RampMic:
+            def read(self, n):
+                return np.arange(1, n + 1, dtype=np.int16)
+
+            def reset(self):
+                pass
+
+        backend = BridgeBackend(FakeBt())
+        backend.mic = RampMic()
+        backend.set_mic_controls(False, 0.5, -80.0, False)
+        chunk = backend.fill_iso_in_packets([196])[0]
+        mono = np.frombuffer(chunk, dtype='<i2')[0::2]
+        np.testing.assert_array_equal(mono, np.arange(1, 49, dtype=np.int16))
+
     def test_rx_loop_decodes_mic_reports_into_iso_in_audio(self):
         from ds5.btcodec import OpusEncoder
 

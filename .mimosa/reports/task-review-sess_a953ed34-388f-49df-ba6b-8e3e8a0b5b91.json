@@ -1,0 +1,228 @@
+{
+  "schema_version": "mimosa-task-review/v2",
+  "run_id": "20261216T065206928Z-224423-b9ca144b17ca",
+  "run_status": "completed",
+  "errors": [],
+  "coverage": {
+    "schema_version": "mimosa-hook-coverage/v1",
+    "status": "complete",
+    "scope": "hook_observed_diff",
+    "baseline": {
+      "complete": true,
+      "captured_files": 35,
+      "candidate_limit": 5000,
+      "truncated": false,
+      "enumeration_error_count": 0,
+      "snapshot_error_count": 0,
+      "compensated_target_count": 6
+    },
+    "change_tracking": {
+      "touched_observed": 6,
+      "touched_retained": 6,
+      "truncated": false,
+      "bash_mutation": true,
+      "bash_discovered": 6,
+      "bash_discovery_limit": 80,
+      "bash_discovery_truncated": false
+    },
+    "candidates": {
+      "eligible_files": 6,
+      "selected_files": 6,
+      "limit": 20,
+      "truncated": false
+    },
+    "scanning": {
+      "required_files": 6,
+      "scanned_files": 6,
+      "skipped_files": 0,
+      "failed_files": 0,
+      "project_checks_required": 0,
+      "project_checks_completed": 0
+    },
+    "notification": {
+      "eligible_findings": 0,
+      "detailed_findings": 0,
+      "detail_limit": 3,
+      "truncated": false
+    },
+    "reason_counts": {},
+    "reasons": [],
+    "reasons_truncated": false
+  },
+  "generated_at": "2026-12-16T06:52:06.928Z",
+  "session_id": "sess_a953ed34-388f-49df-ba6b-8e3e8a0b5b91",
+  "target": ".",
+  "revision": "6c7ec9c5951b1e4c57491a450e38db90aaa19cd6",
+  "rules_version": "unavailable",
+  "diff_hash": "1408c904b671b2bf7ccd1ab8f9075dbdb472411870c2851c3ad00873b53862d7",
+  "diff": {
+    "algorithm": "sha256",
+    "changed_file_count": 6,
+    "changed_files": [
+      {
+        "file": "ds5/bridge.py",
+        "ranges": [
+          {
+            "start": 27,
+            "end": 27
+          },
+          {
+            "start": 195,
+            "end": 201
+          },
+          {
+            "start": 208,
+            "end": 251
+          },
+          {
+            "start": 369,
+            "end": 383
+          },
+          {
+            "start": 662,
+            "end": 672
+          },
+          {
+            "start": 779,
+            "end": 780
+          }
+        ],
+        "before_hash": "b03b9680a2b6b77d408e6ec2d2e286157c7bc7e4b928ce0f505f487551d030a0",
+        "after_hash": "2a4f0a3f842e3afcfff904deef8efe30f50991fbe1bd575568828f9b6ed4585b"
+      },
+      {
+        "file": "ds5/engine.py",
+        "ranges": [
+          {
+            "start": 230,
+            "end": 237
+          },
+          {
+            "start": 274,
+            "end": 275
+          },
+          {
+            "start": 660,
+            "end": 690
+          },
+          {
+            "start": 694,
+            "end": 694
+          },
+          {
+            "start": 702,
+            "end": 727
+          }
+        ],
+        "before_hash": "de8c6276a0ad2a624c76952f5ad6b4bfd10dcf17e975796e95b5c561c6033a98",
+        "after_hash": "7b148d41bfd285d989b3f14b538acd052da0fc8fce2515f535d585a05b441f1a"
+      },
+      {
+        "file": "ds5/rnnoise.py",
+        "ranges": [
+          {
+            "start": 94,
+            "end": 96
+          },
+          {
+            "start": 115,
+            "end": 115
+          }
+        ],
+        "before_hash": "1a83c287939bfab3d93c1a9c5b37889c74749b6cfed2722c46bffbb4d2dc909c",
+        "after_hash": "40c09b1024901e137ebd6e8254aad0df8966a0218312f0d012cd1d919b06efbb"
+      },
+      {
+        "file": "tests/test_bridge.py",
+        "ranges": [
+          {
+            "start": 840,
+            "end": 920
+          }
+        ],
+        "before_hash": "d530a57a50ac094f443c6da61ade6e17a02f9471a29122a71db304b948633284",
+        "after_hash": "2445af34391ef1968303355a96f75da348dab1294b71f13b44c91a2861ff1646"
+      },
+      {
+        "file": "tests/test_mic_bridge.py",
+        "ranges": [
+          {
+            "start": 21,
+            "end": 21
+          },
+          {
+            "start": 329,
+            "end": 329
+          },
+          {
+            "start": 360,
+            "end": 431
+          }
+        ],
+        "before_hash": "e6578e6b8ff8ab03a86cc8ee422c2b2856d4d6fc432f4abaeb1f06f391a54b33",
+        "after_hash": "6d4139eda95a06d65645b19261fd0f82172d666506918764e92fde0e3f10f060"
+      },
+      {
+        "file": "tests/test_rnnoise.py",
+        "ranges": [
+          {
+            "start": 70,
+            "end": 110
+          }
+        ],
+        "before_hash": "e5d7e16dfcee89f1e20bd2f23dc4b04044f0f82155a195e7d6561cad65be2b62",
+        "after_hash": "0efd8f957aff32cb44dc07dd595665787d5d973426e98c9584c09ce69af830c2"
+      }
+    ]
+  },
+  "timing": {
+    "started_at": "2026-12-16T06:52:05.227Z",
+    "completed_at": "2026-12-16T06:52:06.928Z",
+    "duration_ms": 1701,
+    "measurement": "hook_wall_clock"
+  },
+  "tokens": {
+    "input": 0,
+    "output": 0,
+    "total": 0,
+    "model_calls": 0,
+    "measurement": "known-zero"
+  },
+  "telemetry": {
+    "schemaVersion": "mimosa-gate-telemetry/v1",
+    "profile": "gate",
+    "operation": "Stop",
+    "outcome": "complete",
+    "latencyMs": 1701,
+    "peakMemoryBytes": 193044480,
+    "memoryMeasurement": "max-observed-process-rss",
+    "scannedFiles": 6,
+    "cache": {
+      "hits": 0,
+      "misses": 0,
+      "measurement": "not-applicable"
+    },
+    "denyCount": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "total": 0,
+      "modelCalls": 0,
+      "measurement": "known-zero"
+    }
+  },
+  "finding_count": 0,
+  "rewake_finding_count": 0,
+  "evidence_boundary": {
+    "scan": "candidate",
+    "static_fix_verification": "observed_static_only",
+    "runtime_verification": "not_performed"
+  },
+  "finding_events": [],
+  "findings": [],
+  "artifacts": {
+    "immutable_report": ".mimosa/reports/task-review-sess_a953ed34-388f-49df-ba6b-8e3e8a0b5b91-20261216T065206928Z-224423-b9ca144b17ca.json",
+    "latest_report": ".mimosa/reports/task-review-sess_a953ed34-388f-49df-ba6b-8e3e8a0b5b91.json",
+    "history_summary": ".mimosa/history/run-20261216T065206928Z-224423-b9ca144b17ca.json"
+  }
+}

@@ -24,6 +24,7 @@ from . import hidproto, triggers
 from .btcodec import HapticDownsampler, SpeakerReservoir
 from .btmic import MIC_REPORT_TYPE, MicStream, mic_control_report
 from .device import HidDevice, enumerate_devices, find_device
+from .mic import MicDenoise
 from .usbip import vhci
 from .usbip.server import DeviceBackend, UsbipServer
 
@@ -191,11 +192,62 @@ class BridgeBackend(DeviceBackend):
         self.mic = MicStream()
         self.mic_enabled = False
         self.mic_packets = 0
+        self.mic_denoise = None
+        self._mic_control_lock = threading.Lock()
+        self.mic_level = 0.0
+        self._mic_in_sumsq = 0.0
+        self._mic_out_sumsq = 0.0
+        self._mic_in_count = 0
+        self._mic_out_count = 0
         self.spk_peak = 0.0
         self.hap_in_peak = 0.0
         self.iso_in_packets = 0
         self._mic_times = deque(maxlen=400)
         self._iso_times = deque(maxlen=400)
+
+    def set_mic_controls(self, denoise=True, strength=0.5,
+                         threshold_db=-38.0, rnnoise=False):
+        """Configure the live denoise/RNNoise/gate chain for the virtual mic."""
+        with self._mic_control_lock:
+            d = self.mic_denoise
+            if d is None:
+                d = MicDenoise(strength=strength, enabled=denoise,
+                               threshold_db=threshold_db, rnnoise=rnnoise)
+                self.mic_denoise = d
+            else:
+                d.set_strength(strength)
+                d.set_enabled(denoise)
+                d.set_rnnoise_enabled(rnnoise)
+                d.set_threshold_db(threshold_db)
+        return self
+
+    def mic_status(self):
+        d = self.mic_denoise
+        if d is None:
+            return {
+                'active': not self.stop.is_set(),
+                'level': float(self.mic_level),
+                'input_rms': 0.0,
+                'output_rms': 0.0,
+                'error': self.error,
+            }
+        in_rms = (float(np.sqrt(self._mic_in_sumsq / self._mic_in_count))
+                  if self._mic_in_count else 0.0)
+        out_rms = (float(np.sqrt(self._mic_out_sumsq / self._mic_out_count))
+                   if self._mic_out_count else 0.0)
+        return {
+            'active': not self.stop.is_set(),
+            'level': float(self.mic_level),
+            'input_rms': in_rms,
+            'output_rms': out_rms,
+            'denoise_enabled': bool(d.enabled),
+            'strength': float(d.strength),
+            'gate_enabled': bool(d.gate_enabled),
+            'threshold_db': float(d.threshold_db),
+            'rnnoise_enabled': bool(d.rnnoise_enabled),
+            'rnnoise_available': bool(d.rnnoise_available),
+            'error': self.error,
+        }
 
     def next_seq(self) -> int:
         with self.lock:
@@ -314,6 +366,21 @@ class BridgeBackend(DeviceBackend):
 
     def _mic_read_stereo(self, frames, gain):
         mono = self._scale_s16(self.mic.read(frames), gain)
+        proc = self.mic_denoise
+        if proc is not None and mono.size:
+            x = mono.astype(np.float32) * (1.0 / 32768.0)
+            y = proc.process(x)
+            if y.size:
+                x64 = x.astype(np.float64)
+                y64 = y.astype(np.float64)
+                self._mic_in_sumsq += float(np.sum(x64 * x64))
+                self._mic_out_sumsq += float(np.sum(y64 * y64))
+                self._mic_in_count += int(x.size)
+                self._mic_out_count += int(y.size)
+                rms = float(np.sqrt(np.mean(y64 * y64)))
+                self.mic_level = 0.8 * self.mic_level + 0.2 * rms
+                mono = np.clip(np.rint(y * 32768.0),
+                               -32768, 32767).astype(np.int16)
         return np.repeat(mono, 2).astype('<i2').tobytes()
 
     def fill_iso_in_packets(self, sizes):
@@ -592,6 +659,17 @@ class Bridge:
         self.grabbed = []
         self._error = None
         self._running = False
+        self._mic_controls = None
+
+    def set_mic_controls(self, denoise=True, strength=0.5,
+                         threshold_db=-38.0, rnnoise=False):
+        controls = (bool(denoise), float(strength), float(threshold_db),
+                    bool(rnnoise))
+        self._mic_controls = controls
+        backend = getattr(self, 'backend', None)
+        if backend is not None and hasattr(backend, 'set_mic_controls'):
+            backend.set_mic_controls(*controls)
+        return self
 
     @property
     def error(self):
@@ -698,6 +776,8 @@ class Bridge:
                 dev.open(nonblocking=False)
                 opened = True
                 backend = BridgeBackend(dev)
+                if self._mic_controls is not None:
+                    backend.set_mic_controls(*self._mic_controls)
                 backend.start()
                 server = self._start_server(backend)
                 if self.vhci_root is not None:
