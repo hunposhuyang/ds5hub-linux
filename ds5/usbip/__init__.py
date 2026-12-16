@@ -4,7 +4,6 @@ from .descriptors import (
     DEFAULT_JSON_PATH,
     capture_real,
     load_descriptors,
-    save_descriptors,
 )
 from .protocol import (
     DEFAULT_DEVID,
@@ -32,5 +31,4 @@ __all__ = [
     "UsbipServer",
     "capture_real",
     "load_descriptors",
-    "save_descriptors",
 ]

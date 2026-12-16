@@ -15,16 +15,13 @@ from __future__ import annotations
 
 import argparse
 import socket
-import struct
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from .protocol import (
     DEFAULT_DEVID,
-    NON_ISO_PACKETS,
     OP_REP_IMPORT,
-    OP_REQ_IMPORT,
     STATUS_OK,
     USBIP_VERSION,
     decode_op_header,
@@ -228,13 +225,34 @@ def attach(
         sock.close()
 
 
-def detach(port: int, vhci_root: str | Path = DEFAULT_VHCI_ROOT) -> None:
-    """Detach the virtual device on the given vhci port."""
+def detach(port: int | str, vhci_root: str | Path = DEFAULT_VHCI_ROOT) -> None:
+    """Detach the virtual device on the given vhci port or busid.
+
+    A busid resolves to its current vhci port via the status table when one is
+    available; simplified 3-field fixtures without a status table receive the
+    busid directly.
+    """
     root = _require_vhci_dir(vhci_root)
     detach_path = root / "detach"
     if not detach_path.exists():
         raise RuntimeError(f"missing vhci detach attribute: {detach_path}")
-    _write_sysfs(detach_path, str(int(port)))
+    if isinstance(port, int) and not isinstance(port, bool):
+        target = str(port)
+    else:
+        value = str(port)
+        try:
+            target = str(int(value))
+        except ValueError:
+            resolved = None
+            try:
+                for entry in parse_status(status(vhci_root)):
+                    if entry.local_busid == value:
+                        resolved = entry.port
+                        break
+            except RuntimeError:
+                pass
+            target = str(resolved) if resolved is not None else value
+    _write_sysfs(detach_path, target)
 
 
 def run_attach(
@@ -254,16 +272,6 @@ def run_attach(
         print(f"attached {busid}")
     else:
         print(f"attached {busid} on vhci port {attached_port}")
-    return 0
-
-
-def run_detach(port: int, *, vhci_root: str | Path = DEFAULT_VHCI_ROOT) -> int:
-    try:
-        detach(port, vhci_root=vhci_root)
-    except Exception as exc:
-        print(f"detach failed: {exc}", file=sys.stderr)
-        return 1
-    print(f"detached vhci port {port}")
     return 0
 
 

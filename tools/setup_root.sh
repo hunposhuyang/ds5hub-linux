@@ -1,11 +1,10 @@
 #!/bin/sh
 # One-time root setup: load vhci-hcd and make its attach/detach plus the
-# hid driver unbind/bind attributes writable for the desktop user.
-# Installs a boot service so the permissions survive reboots.
+# hid-playstation/hid-generic unbind/bind attributes writable for the desktop
+# user. Installs a boot service so the permissions survive reboots.
 set -e
 
 modprobe vhci-hcd
-modprobe uhid 2>/dev/null || true
 
 mkdir -p /etc/modules-load.d
 printf 'vhci-hcd\n' > /etc/modules-load.d/dualsense-linux.conf
@@ -45,5 +44,10 @@ systemctl daemon-reload
 systemctl enable --now dualsense-linux-perms.service
 
 echo "permissions:"
-ls -l /sys/devices/platform/vhci_hcd.0/attach /sys/devices/platform/vhci_hcd.0/detach \
-      /sys/bus/hid/drivers/playstation/{unbind,bind} 2>/dev/null || true
+ls -l \
+    /sys/devices/platform/vhci_hcd.0/attach \
+    /sys/devices/platform/vhci_hcd.0/detach \
+    /sys/bus/hid/drivers/playstation/unbind \
+    /sys/bus/hid/drivers/playstation/bind \
+    /sys/bus/hid/drivers/hid-generic/unbind \
+    /sys/bus/hid/drivers/hid-generic/bind 2>/dev/null || true

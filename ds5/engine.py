@@ -1,4 +1,4 @@
-"""Runtime: one DualSense, haptics pipeline, triggers, speaker, mic."""
+"""Runtime: one DualSense, haptics pipeline, speaker, mic."""
 import fcntl
 import os
 import threading
@@ -8,10 +8,17 @@ import numpy as np
 
 from . import config as cfgmod
 from . import hidproto, triggers
-from .device import HidDevice, enumerate_devices, evdev_nodes_for, find_device
+from .device import HidDevice, enumerate_devices, find_device
 
-RATE = 48000
 HOP = 480
+
+
+def _finite_float(value, default=0.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return number if np.isfinite(number) else float(default)
 
 
 class PadLink:
@@ -23,8 +30,6 @@ class PadLink:
         self.lock = threading.Lock()
         self.seq = 0
         self.battery = None
-        self.l2 = 0.0
-        self.r2 = 0.0
         self.stop = threading.Event()
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
@@ -43,8 +48,6 @@ class PadLink:
             except Exception:
                 continue
             if inp:
-                self.l2 = inp.get('l2', self.l2)
-                self.r2 = inp.get('r2', self.r2)
                 if inp.get('battery'):
                     self.battery = inp['battery']
 
@@ -78,26 +81,25 @@ class Engine:
         self.manage_bridge = bool(manage_bridge)
         self.link = None
         self.running = threading.Event()
-        self.state_lock = threading.Lock()
         self.status = {'device': None, 'bus': None, 'virtual': False, 'battery': None, 'haptics': False,
                        'mic': False, 'audio': False, 'error': None,
-                       'bridge': 'off', 'bridge_error': None}
+                       'bridge': 'off', 'bridge_error': None,
+                       'mic_level': 0.0, 'mic_input_rms': 0.0, 'mic_output_rms': 0.0,
+                       'mic_error': None, 'mic_denoise': False, 'mic_gate': False,
+                       'mic_gate_threshold_db': _finite_float(
+                           config.get('mic_gate_threshold_db'), -38.0),
+                       'mic_strength': _finite_float(
+                           config.get('mic_denoise_strength'), 0.6)}
         self._bridge = None
         self._bridge_retry_at = 0.0
+        self._lock_fd = None
+        self._run_thread = None
+        self._bridge_thread = None
         self._engine = None
-        self._dsp_sig = None
-        self._gate = None
-        self._gate_sig = None
         self._out = None
         self._tap = None
         self._mic = None
-        self._last_trigger_write = 0.0
-        self._trigger_state = (None, None)
-        self._sound_amp = 0.0
-        self._levels = {'in_rms': 0.0, 'haptic': 0.0}
         self._speaker_sig = None
-        self._shaper = None
-        self._shaper_sig = None
         self._card = None
         self._sink = None
         self._using_pw = False
@@ -105,7 +107,6 @@ class Engine:
         self._tap_channels = 2
         self._tap_lock = threading.Lock()
         self._sink_vol = 1.0
-        self._sink_mute = False
         self._haptic_comp = 1.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
@@ -118,23 +119,39 @@ class Engine:
             return True
         lock_dir = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
         self._lock_path = os.path.join(lock_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
+        self._lock_fd = None
         try:
-            self._lock_fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            self._lock_fd = fd
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            try:
-                os.close(self._lock_fd)
-            except Exception:
-                pass
+            fd = self._lock_fd
             self._lock_fd = None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             self.status['error'] = '另一个 DualSense 引擎实例正在运行'
             return False
-        except OSError:
+        except OSError as exc:
+            fd = self._lock_fd
             self._lock_fd = None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.status['error'] = f'无法获取引擎锁: {exc}'
+            return False
         self.running.set()
-        threading.Thread(target=self._run, daemon=True).start()
+        self._run_thread = threading.Thread(target=self._run, daemon=True,
+                                            name='ds5-engine')
+        self._run_thread.start()
         if self.manage_bridge:
-            threading.Thread(target=self._bridge_loop, daemon=True).start()
+            self._bridge_thread = threading.Thread(target=self._bridge_loop, daemon=True,
+                                                   name='ds5-bridge')
+            self._bridge_thread.start()
         return True
 
     def _release_lock(self):
@@ -150,8 +167,37 @@ class Engine:
             except OSError:
                 pass
 
+    @staticmethod
+    def _join_thread(thread, timeout):
+        if thread is None or thread is threading.current_thread():
+            return
+        try:
+            thread.join(timeout=timeout)
+        except Exception:
+            pass
+
     def stop(self):
         self.running.clear()
+        run_thread = getattr(self, '_run_thread', None)
+        self._join_thread(run_thread, 2.0)
+        if (getattr(self, '_run_thread', None) is run_thread
+                and (run_thread is None or not run_thread.is_alive())):
+            self._run_thread = None
+        audio_thread = getattr(self, '_audio_thread', None)
+        self._join_thread(audio_thread, 1.5)
+        self._teardown_pipeline()
+        link = self.link
+        if link is not None:
+            try:
+                self._apply_triggers_off()
+            except Exception:
+                pass
+            try:
+                link.close()
+            except Exception:
+                pass
+            if self.link is link:
+                self.link = None
         if self._bridge is not None:
             try:
                 self._bridge.stop()
@@ -159,44 +205,86 @@ class Engine:
                 pass
             self._bridge = None
             self.status['bridge'] = 'off'
-        self._teardown_pipeline()
-        if self.link is not None:
+        bridge_thread = getattr(self, '_bridge_thread', None)
+        self._join_thread(bridge_thread, 2.0)
+        if (getattr(self, '_bridge_thread', None) is bridge_thread
+                and (bridge_thread is None or not bridge_thread.is_alive())):
+            self._bridge_thread = None
+        if self._bridge is not None:
             try:
-                self._apply_triggers(force_off=True)
+                self._bridge.stop()
             except Exception:
                 pass
-            self.link.close()
-            self.link = None
+            self._bridge = None
+            self.status['bridge'] = 'off'
         self._release_lock()
 
     def _bridge_auto_on(self):
         return self.manage_bridge and bool(self.config.get('bridge_auto'))
 
-    def _bridge_loop(self):
+    def _bridge_running(self):
+        b = self._bridge
+        return bool(b is not None and getattr(b, 'running', False))
+
+    def _bridge_step(self):
         from .bridge import Bridge
-        while self.running.is_set():
-            want = self._bridge_auto_on()
-            usb_phys = any(d.bus == 'usb' and not d.virtual for d in enumerate_devices())
-            bt = find_device('bt')
-            b = self._bridge
-            if b is not None and b.running:
-                if not want or usb_phys or bt is None:
+        if not self.running.is_set():
+            return
+        want = self._bridge_auto_on()
+        usb_phys = any(d.bus == 'usb' and not d.virtual for d in enumerate_devices())
+        b = self._bridge
+        if b is not None and b.running:
+            if not want or usb_phys:
+                try:
                     b.stop()
-                    self._bridge = None
-                    self.status['bridge'] = 'usb' if usb_phys else 'off'
-            elif want and not usb_phys and bt is not None and time.monotonic() >= self._bridge_retry_at:
-                if b is None:
-                    b = Bridge()
-                    self._bridge = b
+                except Exception:
+                    pass
+                self._bridge = None
+                self.status['bridge'] = 'usb' if usb_phys else 'off'
+            return
+        if b is not None and not b.running:
+            err = getattr(b, 'error', None)
+            if not err:
+                err = getattr(getattr(b, 'backend', None), 'error', None)
+            try:
+                b.stop()
+            except Exception:
+                pass
+            self._bridge = None
+            b = None
+            if want and not usb_phys:
+                self.status['bridge'] = 'error'
+                if err:
+                    self.status['bridge_error'] = err
+                self._bridge_retry_at = 0.0
+        if want and not usb_phys and self._bridge is None \
+                and time.monotonic() >= self._bridge_retry_at:
+            bt = find_device('bt')
+            if bt is not None:
+                b = Bridge()
+                self._bridge = b
                 if b.start():
                     self.status['bridge'] = 'running'
                     self.status['bridge_error'] = None
                 else:
+                    err = b.error
+                    try:
+                        b.stop()
+                    except Exception:
+                        pass
+                    self._bridge = None
                     self.status['bridge'] = 'error'
-                    self.status['bridge_error'] = b.error
+                    self.status['bridge_error'] = err
                     self._bridge_retry_at = time.monotonic() + 5.0
-            elif not want or usb_phys:
-                self.status['bridge'] = 'usb' if usb_phys else 'off'
+        elif not want or usb_phys:
+            self.status['bridge'] = 'usb' if usb_phys else 'off'
+
+    def _bridge_loop(self):
+        while self.running.is_set():
+            try:
+                self._bridge_step()
+            except Exception as exc:
+                self.status['bridge_error'] = f'{type(exc).__name__}: {exc}'
             time.sleep(1.0)
 
     def _pick_device(self, timeout):
@@ -209,18 +297,31 @@ class Engine:
             if want == 'usb':
                 pick = usb[0] if usb else None
             elif want == 'bt':
-                pick = bt[0] if bt else None
+                if self._bridge_running():
+                    virt = [d for d in usb if d.virtual]
+                    pick = virt[0] if virt else None
+                else:
+                    pick = bt[0] if bt else None
             else:
                 # prefer the physical USB pad, then the virtual USB bridge;
-                # raw BT is only used when the bridge is disabled
+                # raw BT is only used when the bridge is not running
                 cands = sorted(usb, key=lambda d: d.virtual)
-                if not cands and not self._bridge_auto_on():
+                if not cands and not self._bridge_running():
                     cands = bt
                 pick = cands[0] if cands else None
             if pick is not None:
                 return pick
             time.sleep(0.4)
         return None
+
+    def _should_switch_to_virtual(self, dev):
+        if dev.bus != 'bt' or getattr(dev, 'virtual', False):
+            return False
+        if not self._bridge_running():
+            return False
+        if self.config.get('connection') not in ('auto', 'bt'):
+            return False
+        return any(d.bus == 'usb' and d.virtual for d in enumerate_devices())
 
     def _run(self):
         while self.running.is_set():
@@ -233,12 +334,24 @@ class Engine:
                 self.status['error'] = str(exc)
                 time.sleep(1.0)
                 continue
+            if not self.running.is_set():
+                try:
+                    self._apply_triggers_off()
+                except Exception:
+                    pass
+                try:
+                    self.link.close()
+                except Exception:
+                    pass
+                self.link = None
+                return
             self.status.update(device=dev.path, bus=dev.bus, virtual=dev.virtual, error=None)
-            self._trigger_state = (None, None)
             self._speaker_sig = None
             try:
                 self._setup_pipeline(dev)
                 while self.running.is_set() and not self.link.stop.is_set():
+                    if self._should_switch_to_virtual(dev):
+                        break
                     self._tick()
                     time.sleep(0.02)
             except Exception as exc:
@@ -247,7 +360,7 @@ class Engine:
                 self._teardown_pipeline()
                 if self.link is not None:
                     try:
-                        self._apply_triggers(force_off=True)
+                        self._apply_triggers_off()
                     except Exception:
                         pass
                     self.link.close()
@@ -258,41 +371,27 @@ class Engine:
     # ---------- pipeline ----------
     def _make_dsp(self):
         from .dsp import HapticEngine
-        self._engine = HapticEngine(
-            grip=self.config.get('grip_profile'),
-            trigger=self.config.get('trigger_profile'),
-            grip_gain=float(self.config.get('grip_gain')),
-            trigger_gain=float(self.config.get('trigger_gain')),
-            style=self.config.get('haptic_style'))
-        self._dsp_sig = (self.config.get('grip_profile'), self.config.get('trigger_profile'),
-                         self.config.get('haptic_style'))
-
-    def _make_gate(self):
-        from .gates import VoiceGate
-        if self.config.get('voice_gate'):
-            try:
-                self._gate = VoiceGate()
-                self._gate_sig = 'voice'
-            except Exception as exc:
-                self._gate = None
-                self.status['error'] = f'voice gate: {exc}'
-        else:
-            self._gate = None
-            self._gate_sig = 'off'
+        self._engine = HapticEngine()
 
     def _setup_pipeline(self, dev):
+        if not self.running.is_set():
+            return
         self._make_dsp()
-        self._make_gate()
-        self._apply_triggers(force=True)
+        if not self.running.is_set():
+            return
         self._apply_speaker()
+        if not self.running.is_set():
+            return
         self._open_audio(dev)
+        if not self.running.is_set():
+            return
         self._sync_mic()
-        self._sync_shaper()
 
     def _open_audio(self, dev):
+        if not self.running.is_set():
+            return False
         try:
-            from .audio import (AlsaOut, PwOut, list_dualsense_cards, find_sink_for_card,
-                                MonitorTap, pactl_default_sink)
+            from .audio import AlsaOut, PwOut, list_dualsense_cards, find_sink_for_card
             card = None
             try:
                 cards = list_dualsense_cards()
@@ -324,22 +423,48 @@ class Engine:
                 out = AlsaOut(card=card['index'] if card else None)
                 out.open()
                 self._sink = None
+            def abort_audio(tap=None):
+                for closer in (tap, out):
+                    if closer is not None:
+                        try:
+                            closer.close()
+                        except Exception:
+                            pass
+                self._out = None
+                self._sink = None
+                self._using_pw = False
+                self._tap_channels = 2
+                self._audio_retry_at = time.monotonic() + 1.0
+                return False
+            if not self.running.is_set():
+                return abort_audio()
             if sink:
                 from .audio import _run_cmd
                 _run_cmd(['pactl', 'set-sink-volume', sink, '100%'], timeout=2.0)
+            if not self.running.is_set():
+                return abort_audio()
             self._out = out
             self.status['audio'] = True
             self._vol_check_at = 0.0
             self._tap_check_at = 0.0
             if str(self.status.get('error', '')).startswith('audio:'):
                 self.status['error'] = None
-            self._swap_tap(self._build_tap())
-            if not any(t.name == 'ds5-audio' for t in threading.enumerate()):
-                pass
+            tap = self._build_tap()
+            if not self.running.is_set():
+                return abort_audio(tap)
+            self._swap_tap(tap)
+            if not self.running.is_set():
+                with self._tap_lock:
+                    current, self._tap = self._tap, None
+                return abort_audio(current)
             if not getattr(self, '_audio_thread', None) or not self._audio_thread.is_alive():
                 self._audio_thread = threading.Thread(target=self._audio_loop, daemon=True,
                                                      name='ds5-audio')
                 self._audio_thread.start()
+            if not self.running.is_set():
+                with self._tap_lock:
+                    current, self._tap = self._tap, None
+                return abort_audio(current)
             self.status['haptics'] = True
             self._audio_retry_at = 0.0
             return True
@@ -392,62 +517,14 @@ class Engine:
             return
         try:
             from .audio import sink_volume
-            self._sink_vol, self._sink_mute = sink_volume(self._sink)
+            self._sink_vol, _ = sink_volume(self._sink)
             gain = max(0.05, float(self._sink_vol)) ** 3  # PulseAudio cubic volume law
             self._haptic_comp = max(1.0, min(8.0, 1.0 / gain))
         except Exception:
             self._haptic_comp = 1.0
 
-    def _shaper_settings(self):
-        return {
-            'stick_dz_L': self.config.get('stick_dz_L'),
-            'stick_dz_R': self.config.get('stick_dz_R'),
-            'touchpad_enabled': self.config.get('touchpad_enabled'),
-            'rumble_enabled': self.config.get('rumble_enabled'),
-        }
-
-    def _sync_shaper(self):
-        if self.link is None:
-            return
-        settings = self._shaper_settings()
-        sig = tuple(sorted(settings.items()))
-        if self._shaper is not None:
-            if sig != self._shaper_sig:
-                try:
-                    self._shaper.update(settings)
-                    self._shaper_sig = sig
-                except Exception as exc:
-                    self.status['error'] = f'shaper: {exc}'
-            return
-        try:
-            from .inputshape import InputShaper
-            nodes = evdev_nodes_for(self.link.dev)
-            pad = None
-            touch = None
-            for name, path in nodes.items():
-                if 'Motion Sensors' in name or 'Headset Jack' in name:
-                    continue
-                if 'Touchpad' in name:
-                    touch = path
-                elif pad is None:
-                    pad = path
-            if pad is None:
-                return
-            self._shaper = InputShaper(settings, pad_path=pad, touchpad_path=touch)
-            self._shaper.start()
-            self._shaper_sig = sig
-        except Exception as exc:
-            self._shaper = None
-            self.status['error'] = f'shaper: {exc}'
-
     def _teardown_pipeline(self):
-        if self._shaper is not None:
-            try:
-                self._shaper.stop()
-            except Exception:
-                pass
-            self._shaper = None
-            self._shaper_sig = None
+        audio_thread = getattr(self, '_audio_thread', None)
         with self._tap_lock:
             tap, self._tap = self._tap, None
         for closer in (tap, self._out):
@@ -460,55 +537,216 @@ class Engine:
         self._sink = None
         self._using_pw = False
         self._tap_channels = 2
-        self._audio_thread = None
-        if self._mic is not None:
+        if audio_thread is not None and audio_thread is not threading.current_thread():
             try:
-                self._mic.stop()
+                audio_thread.join(timeout=1.0)
             except Exception:
                 pass
-            self._mic = None
+        if (getattr(self, '_audio_thread', None) is audio_thread
+                and (audio_thread is None or not audio_thread.is_alive())):
+            self._audio_thread = None
+        mic = self._mic
+        self._mic = None
+        if mic is not None:
+            try:
+                mic.stop()
+            except Exception:
+                pass
+        self._set_mic_inactive(None)
+
+    def _set_mic_inactive(self, error=None):
+        self.status.update(
+            mic=False, mic_level=0.0, mic_input_rms=0.0,
+            mic_output_rms=0.0, mic_denoise=False, mic_gate=False,
+            mic_error=str(error) if error else None)
+
+    @staticmethod
+    def _apply_mic_controls(bridge, denoise_on, strength, threshold):
+        denoise = getattr(bridge, 'denoise', None)
+        if denoise is not None:
+            if hasattr(denoise, 'set_strength'):
+                denoise.set_strength(strength)
+            if hasattr(denoise, 'set_enabled'):
+                denoise.set_enabled(denoise_on)
+        elif hasattr(bridge, 'set_strength'):
+            bridge.set_strength(strength)
+            if hasattr(bridge, 'set_denoise_enabled'):
+                bridge.set_denoise_enabled(denoise_on)
+        if hasattr(bridge, 'set_threshold_db'):
+            bridge.set_threshold_db(threshold)
+        elif denoise is not None and hasattr(denoise, 'set_threshold_db'):
+            denoise.set_threshold_db(threshold)
+
+    def _expose_mic_status(self, mic_status, denoise_on, strength, threshold):
+        active = bool(mic_status.get('active', False))
+        bridge = self._mic
+        denoise = getattr(bridge, 'denoise', None)
+        denoise_enabled = mic_status.get('denoise_enabled')
+        if denoise_enabled is None:
+            if denoise is not None and hasattr(denoise, 'enabled'):
+                try:
+                    denoise_enabled = denoise.enabled
+                except Exception:
+                    denoise_enabled = denoise_on
+            else:
+                denoise_enabled = denoise_on
+        gate_enabled = mic_status.get('gate_enabled')
+        if gate_enabled is None:
+            if denoise is not None and hasattr(denoise, 'gate_enabled'):
+                try:
+                    gate_enabled = denoise.gate_enabled
+                except Exception:
+                    gate_enabled = threshold > -80.0
+            else:
+                gate_enabled = threshold > -80.0
+        self.status['mic'] = active
+        self.status['mic_level'] = (
+            _finite_float(mic_status.get('level'), 0.0) if active else 0.0)
+        self.status['mic_input_rms'] = (
+            _finite_float(mic_status.get('input_rms'), 0.0) if active else 0.0)
+        self.status['mic_output_rms'] = (
+            _finite_float(mic_status.get('output_rms'), 0.0) if active else 0.0)
+        self.status['mic_denoise'] = bool(denoise_enabled) if active else False
+        self.status['mic_gate'] = bool(gate_enabled) if active else False
+        self.status['mic_gate_threshold_db'] = _finite_float(
+            mic_status.get('threshold_db'), threshold)
+        self.status['mic_strength'] = _finite_float(
+            mic_status.get('strength'), strength)
+        err = mic_status.get('error')
+        self.status['mic_error'] = str(err) if err else None
 
     def _sync_mic(self):
-        want = bool(self.config.get('mic_denoise'))
+        if not self.running.is_set():
+            return
+        denoise_on = bool(self.config.get('mic_denoise'))
+        strength = _finite_float(self.config.get('mic_denoise_strength'), 0.6)
+        threshold = _finite_float(self.config.get('mic_gate_threshold_db'), -38.0)
+        self.status['mic_gate_threshold_db'] = threshold
+        self.status['mic_strength'] = strength
+        now = time.monotonic()
+        link = self.link
+        link_stop = getattr(link, 'stop', None) if link is not None else None
+        link_ready = (link is not None and
+                      not (link_stop is not None and link_stop.is_set()))
+
         if self._mic is not None:
             try:
-                self._mic.denoise.set_strength(float(self.config.get('mic_denoise_strength')))
-                self._mic.set_threshold_db(float(self.config.get('mic_gate_threshold_db')))
-                self._mic.denoise.set_enabled(want)
-            except Exception:
-                pass
-            if not want:
+                mic_status = self._mic.status()
+            except Exception as exc:
+                mic_status = {'active': False,
+                              'error': f'status failed: {exc}'}
+            if not isinstance(mic_status, dict):
+                mic_status = {'active': False, 'error': 'invalid mic status'}
+            if not mic_status.get('active', False):
+                err = mic_status.get('error')
+                mic = self._mic
+                self._mic = None
                 try:
-                    self._mic.stop()
+                    mic.stop()
                 except Exception:
                     pass
+                self._set_mic_inactive(err)
+                self._mic_retry_at = now + 1.5
+                return
+            if not link_ready:
+                mic = self._mic
                 self._mic = None
-                self.status['mic'] = False
+                try:
+                    mic.stop()
+                except Exception:
+                    pass
+                self._set_mic_inactive(None)
+                return
+            apply_error = None
+            try:
+                self._apply_mic_controls(self._mic, denoise_on,
+                                         strength, threshold)
+            except Exception as exc:
+                apply_error = f'参数应用失败: {exc}'
+            try:
+                mic_status = self._mic.status()
+            except Exception as exc:
+                mic_status = {'active': False,
+                              'error': f'status failed: {exc}'}
+            if not isinstance(mic_status, dict) or not mic_status.get('active', False):
+                err = mic_status.get('error') if isinstance(mic_status, dict) else None
+                mic = self._mic
+                self._mic = None
+                try:
+                    mic.stop()
+                except Exception:
+                    pass
+                self._set_mic_inactive(err)
+                self._mic_retry_at = time.monotonic() + 1.5
+                return
+            self._expose_mic_status(mic_status, denoise_on, strength, threshold)
+            if apply_error and not self.status.get('mic_error'):
+                self.status['mic_error'] = apply_error
+            if str(self.status.get('error', '')).startswith('mic:'):
+                self.status['error'] = None
             return
-        if not want or self.link is None:
+
+        if not link_ready:
+            self._set_mic_inactive(None)
+            return
+        if now < getattr(self, '_mic_retry_at', 0.0):
             self.status['mic'] = False
             return
-        now = time.monotonic()
-        if now < getattr(self, '_mic_retry_at', 0.0):
+
+        card = getattr(self, '_card', None)
+        if card is None:
+            self._set_mic_inactive('手柄麦克风源未就绪（等待音频卡）')
+            self._mic_retry_at = now + 1.5
+            return
+        card_id = card.get('id') if hasattr(card, 'get') else None
+        if not card_id:
+            self._set_mic_inactive('手柄麦克风源未就绪（缺少音频卡 ID）')
+            self._mic_retry_at = now + 1.5
+            return
+        try:
+            from .audio import find_source_for_card
+            source = find_source_for_card(card_id)
+            lookup_err = None
+        except Exception as exc:
+            source = None
+            lookup_err = f'{type(exc).__name__}: {exc}'
+        if not source:
+            msg = lookup_err or f'手柄麦克风源未就绪（card={card_id}）'
+            self._set_mic_inactive(msg)
+            self._mic_retry_at = now + 1.5
+            return
+        if not self.running.is_set():
+            self._set_mic_inactive(None)
             return
         try:
             from .mic import MicBridge
-            source = None
-            card = getattr(self, '_card', None)
-            if card is not None:
-                try:
-                    from .audio import find_source_for_card
-                    source = find_source_for_card(card.get('id'))
-                except Exception:
-                    source = None
-            self._mic = MicBridge(source=source,
-                                  strength=float(self.config.get('mic_denoise_strength')),
-                                  threshold_db=float(self.config.get('mic_gate_threshold_db')))
-            self._mic.start()
-            self.status['mic'] = True
+            mic = MicBridge(source=source, strength=strength,
+                            threshold_db=threshold)
+            self._mic = mic
+            self._apply_mic_controls(mic, denoise_on, strength, threshold)
+            mic.start()
+            try:
+                mic_status = mic.status()
+            except Exception as exc:
+                mic_status = {'active': True, 'error': None}
+            if not isinstance(mic_status, dict):
+                mic_status = {'active': True}
+            if not mic_status.get('active', False):
+                err = mic_status.get('error') or 'mic bridge not active'
+                raise RuntimeError(err)
+            self._expose_mic_status(mic_status, denoise_on, strength, threshold)
+            self._mic_retry_at = 0.0
+            if str(self.status.get('error', '')).startswith('mic:'):
+                self.status['error'] = None
         except Exception as exc:
+            mic = self._mic
             self._mic = None
-            self.status['mic'] = False
+            if mic is not None:
+                try:
+                    mic.stop()
+                except Exception:
+                    pass
+            self._set_mic_inactive(str(exc))
             self.status['error'] = f'mic: {exc}'
             self._mic_retry_at = time.monotonic() + 1.5
 
@@ -519,8 +757,7 @@ class Engine:
             with self._tap_lock:
                 tap = self._tap
             if tap is None:
-                time.sleep(0.02)
-                continue
+                return
             try:
                 block = tap.read(HOP, timeout=0.06)
             except Exception as exc:
@@ -536,25 +773,10 @@ class Engine:
     def _process_block(self, block):
         left = block[:, 0].astype(np.float64)
         right = block[:, 1].astype(np.float64)
-        n = len(left)
-        rms = float(np.sqrt(np.mean(left * left + right * right) / 2.0)) if n else 0.0
-        self._levels['in_rms'] = rms
         if not self.config.get('haptics_enabled'):
             wl = wr = np.zeros(HOP, np.float32)
-            tl = tr = 0.0
         else:
-            press = (self.link.l2, self.link.r2) if self.config.get('trigger_press_gate') else (0.0, 0.0)
-            wl, wr, (tl, tr) = self._engine.process(left, right, trigger_pressed=press)
-            if self._gate is not None:
-                g = self._gate.gain(wl, wr, self._engine.impact)
-                wl = wl * g
-                wr = wr * g
-        if self.config.get('swap_grips'):
-            wl, wr = wr, wl
-        wl = wl * float(self.config.get('grip_left_gain'))
-        wr = wr * float(self.config.get('grip_right_gain'))
-        self._sound_amp = float(max(tl, tr))
-        self._levels['haptic'] = float(max(np.max(np.abs(wl)), np.max(np.abs(wr)))) if len(wl) else 0.0
+            wl, wr = self._engine.process(left, right)
         self._write_audio(wl, wr)
 
     def _write_audio(self, wl, wr):
@@ -576,31 +798,22 @@ class Engine:
             out.write_floats(buf)
         except Exception as exc:
             self.status['error'] = f'alsa: {exc}'
+            self._drop_audio_output()
 
-    # ---------- triggers / speaker ----------
-    def _apply_triggers(self, force=False, force_off=False):
+    # ---------- speaker / trigger cleanup ----------
+    def _apply_triggers_off(self):
         if self.link is None:
             return
-        if force_off or not self.config.get('triggers_enabled'):
-            left = right = triggers.effect_off()
-        else:
-            left, right = triggers.effects(self.config.data)
-            amp_l = min(8, max(0, int(round(self._sound_amp * float(self.config.get('trigger_left_gain')) * 8))))
-            amp_r = min(8, max(0, int(round(self._sound_amp * float(self.config.get('trigger_right_gain')) * 8))))
-            if self.config.get('trig_preset_L') == triggers.SOUND:
-                left = triggers.effect_vibration(amp_l, 27 + 3 * amp_l) if amp_l > 0 else triggers.effect_off()
-            if self.config.get('trig_preset_R') == triggers.SOUND:
-                right = triggers.effect_vibration(amp_r, 27 + 3 * amp_r) if amp_r > 0 else triggers.effect_off()
-        if not force and (left, right) == self._trigger_state:
-            return
-        self._trigger_state = (left, right)
-        self.link.send_output(right_effect=right, left_effect=left)
+        off = triggers.effect_off()
+        self.link.send_output(right_effect=off, left_effect=off)
 
     def _speaker_fields(self):
+        enabled = bool(self.config.get('speaker_enabled'))
         vol = max(0, min(0x64, int(round(self.config.get('speaker_volume') * 0x64 / 100))))
-        if not self.config.get('speaker_enabled'):
-            vol = 0
         hp = max(0, min(0x7F, int(round(self.config.get('speaker_volume') * 0x7F / 100))))
+        if not enabled:
+            vol = 0
+            hp = 0
         if self.config.get('speaker_output') == '耳机':
             path = 0
         else:
@@ -619,63 +832,55 @@ class Engine:
         self._speaker_sig = sig
         self.link.send_output(**fields)
 
+    def _drop_audio_output(self):
+        out, self._out = self._out, None
+        self._sink = None
+        self._using_pw = False
+        self._tap_channels = 2
+        self._audio_retry_at = time.monotonic() + 1.0
+        if out is not None:
+            try:
+                closer = getattr(out, 'close', None)
+                if closer is not None:
+                    closer()
+            except Exception:
+                pass
+
+    def _ensure_audio_target(self):
+        out = self._out
+        if out is None:
+            return False
+        try:
+            is_open = getattr(out, 'is_open', True)
+            if callable(is_open):
+                is_open = is_open()
+            if not is_open:
+                raise RuntimeError('音频输出流已关闭')
+            ensure = getattr(out, 'ensure_target', None)
+            if ensure is not None:
+                if ensure() is False and hasattr(out, 'is_open'):
+                    if not out.is_open:
+                        raise RuntimeError('音频输出流已关闭')
+            return True
+        except Exception as exc:
+            self.status['error'] = f'audio: {exc}'
+            self._drop_audio_output()
+            return False
+
     def _tick(self):
-        if self.link is None:
+        if not self.running.is_set() or self.link is None:
             return
-        if self._dsp_sig != (self.config.get('grip_profile'), self.config.get('trigger_profile'),
-                             self.config.get('haptic_style')):
-            self._make_dsp()
-        self._engine.grip_gain = float(self.config.get('grip_gain'))
-        self._engine.trigger_gain = float(self.config.get('trigger_gain'))
-        want_gate = 'voice' if self.config.get('voice_gate') else 'off'
-        if self._gate_sig != want_gate:
-            self._make_gate()
         if self.link.battery:
             self.status['battery'] = self.link.battery
         self._apply_speaker()
-        self._apply_triggers()
         if self._out is None and time.monotonic() >= getattr(self, '_audio_retry_at', 0.0):
             self._open_audio(self.link.dev)
         now = time.monotonic()
         if now >= self._tap_check_at:
             self._tap_check_at = now + 1.0
             self._refresh_tap_if_needed()
-            out = self._out
-            if out is not None:
-                try:
-                    out.ensure_target()
-                except Exception:
-                    pass
+            self._ensure_audio_target()
         if now >= self._vol_check_at:
             self._vol_check_at = now + 1.0
             self._refresh_sink_volume()
         self._sync_mic()
-        self._sync_shaper()
-
-    # ---------- control ----------
-    def test_haptics(self, kind='thump'):
-        """Local test pattern written straight to the grips."""
-        if self._out is None:
-            raise RuntimeError('音频输出不可用')
-        t = np.arange(int(RATE * 0.35)) / RATE
-        if kind == 'click':
-            n = int(RATE * 0.05)
-            one = np.sin(2 * np.pi * 150 * t[:n]) * np.exp(-t[:n] / 0.01)
-            l = np.concatenate([one, np.zeros(int(RATE * 0.1)), one]).astype(np.float32)
-            r = l
-        elif kind == 'sweep':
-            l = (np.sin(2 * np.pi * 90 * t) * np.exp(-t / 0.15)).astype(np.float32)
-            r = np.zeros_like(l)
-        else:
-            l = (np.sin(2 * np.pi * 60 * t) * np.exp(-t / 0.12)).astype(np.float32)
-            r = l
-        n = len(l)
-        buf = np.zeros((n, 4), np.float32)
-        buf[:, 2] = l * 0.85
-        buf[:, 3] = r * 0.85
-        for i in range(0, n, HOP):
-            self._out.write_floats(buf[i:i + HOP])
-        return True
-
-    def get_levels(self):
-        return dict(self._levels)

@@ -24,6 +24,9 @@ from .audio import (
 )
 
 DEFAULT_SINK_NAME = 'ds5-mic-dn'
+CAPTURE_READ_BYTES = 480 * 4  # one 10 ms mono float32 block
+STOP_JOIN_TIMEOUT = 1.5
+_UNSET = object()
 
 
 class MicDenoise:
@@ -31,7 +34,7 @@ class MicDenoise:
 
     GATE_MIN_DB = -80.0
     GATE_MAX_DB = -10.0
-    GATE_DISABLE_DB = -79.0
+    GATE_DISABLE_DB = -80.0
     GATE_HYSTERESIS_DB = 3.0
     GATE_ATTACK_MS = 5.0
     GATE_RELEASE_MS = 120.0
@@ -67,6 +70,7 @@ class MicDenoise:
         a2 = (1.0 - alpha) / a0
         self._hp_b0, self._hp_b1, self._hp_b2 = b0, b1, b2
         self._hp_a1, self._hp_a2 = a1, a2
+        self._lock = threading.RLock()
         self.highpass = bool(highpass)
         self._enabled = bool(enabled)
         self._strength = 0.5
@@ -100,56 +104,68 @@ class MicDenoise:
 
     # -- public control ----------------------------------------------------
     def set_strength(self, strength):
-        s = float(strength)
-        if s < 0.0:
-            s = 0.0
-        elif s > 1.0:
-            s = 1.0
-        self._strength = s
-        self._over = 1.5 + 1.5 * s          # over-subtraction 1.5 .. 3.0
-        self._floor_db = -18.0 - 12.0 * s   # soft floor -18 .. -30 dB
-        self._floor_lin = 10.0 ** (self._floor_db / 20.0)
+        with self._lock:
+            s = float(strength)
+            if s < 0.0:
+                s = 0.0
+            elif s > 1.0:
+                s = 1.0
+            self._strength = s
+            self._over = 1.5 + 1.5 * s          # over-subtraction 1.5 .. 3.0
+            self._floor_db = -18.0 - 12.0 * s   # soft floor -18 .. -30 dB
+            self._floor_lin = 10.0 ** (self._floor_db / 20.0)
         return self
 
     @property
     def strength(self):
-        return self._strength
+        with self._lock:
+            return self._strength
 
     def set_enabled(self, enabled):
-        enabled = bool(enabled)
-        if enabled != self._enabled:
-            self._enabled = enabled
-            self._reset_state()
+        with self._lock:
+            enabled = bool(enabled)
+            if enabled != self._enabled:
+                self._enabled = enabled
+                # The denoise path has its own streaming buffers; reset only
+                # those so the loudness gate keeps its open/hold state and
+                # cannot click when bypassing the denoiser.
+                self._reset_denoise_state()
         return self
 
     @property
     def enabled(self):
-        return self._enabled
+        with self._lock:
+            return self._enabled
 
     def set_threshold_db(self, threshold_db):
-        t = float(threshold_db)
-        if not np.isfinite(t):
-            raise ValueError('threshold_db must be finite')
-        if t < self.GATE_MIN_DB:
-            t = self.GATE_MIN_DB
-        elif t > self.GATE_MAX_DB:
-            t = self.GATE_MAX_DB
-        was_disabled = not self._gate_enabled
-        self._threshold_db = t
-        self._gate_enabled = t > self.GATE_DISABLE_DB
-        self._gate_open_db = t + self.GATE_HYSTERESIS_DB
-        self._gate_close_db = t - self.GATE_HYSTERESIS_DB
-        if was_disabled != (not self._gate_enabled):
-            self._reset_gate_state()
+        with self._lock:
+            t = float(threshold_db)
+            if not np.isfinite(t):
+                raise ValueError('threshold_db must be finite')
+            if t < self.GATE_MIN_DB:
+                t = self.GATE_MIN_DB
+            elif t > self.GATE_MAX_DB:
+                t = self.GATE_MAX_DB
+            was_disabled = not self._gate_enabled
+            self._threshold_db = t
+            self._gate_enabled = t > self.GATE_DISABLE_DB
+            self._gate_open_db = t + self.GATE_HYSTERESIS_DB
+            self._gate_close_db = t - self.GATE_HYSTERESIS_DB
+            # Changing thresholds while the gate stays enabled keeps the
+            # detector history; enabling/disabling it resets for a clean start.
+            if was_disabled != (not self._gate_enabled):
+                self._reset_gate_state()
         return self
 
     @property
     def threshold_db(self):
-        return self._threshold_db
+        with self._lock:
+            return self._threshold_db
 
     @property
     def gate_enabled(self):
-        return self._gate_enabled
+        with self._lock:
+            return self._gate_enabled
 
     # -- internal state ----------------------------------------------------
     def _reset_gate_state(self):
@@ -159,7 +175,7 @@ class MicDenoise:
         self._gate_gain = self._gate_floor_lin
         self._gate_hold = 0.0
 
-    def _reset_state(self):
+    def _reset_denoise_state(self):
         self._in_prev = np.zeros(self.hop_size, dtype=np.float64)
         self._ola = np.zeros(self.frame_size, dtype=np.float64)
         self._pending = np.zeros(0, dtype=np.float32)
@@ -172,6 +188,9 @@ class MicDenoise:
         self._warmup = 0
         self._hp_z1 = 0.0
         self._hp_z2 = 0.0
+
+    def _reset_state(self):
+        self._reset_denoise_state()
         self._reset_gate_state()
 
     @staticmethod
@@ -315,64 +334,74 @@ class MicDenoise:
             raise ValueError(f'MicDenoise expects mono audio, got shape {arr.shape}')
         if arr.size == 0:
             return arr.copy()
-        if not self._enabled:
-            return arr.copy()
-        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-        if self.highpass:
-            arr = self._apply_highpass(arr)
-        n_in = arr.size
+        with self._lock:
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+            if not self._enabled:
+                # Denoising is bypassed but the loudness gate still works on
+                # the raw input stream.
+                out = self._apply_gate(arr)
+                out = np.asarray(out, dtype=np.float32).copy()
+                np.clip(out, -1.0, 1.0, out=out)
+                return out
+            if self.highpass:
+                arr = self._apply_highpass(arr)
+            n_in = arr.size
 
-        if self._pending.size:
-            self._pending = np.concatenate((self._pending, arr))
-        else:
-            self._pending = arr.copy()
-
-        out_chunks = []
-        while self._pending.size >= self.hop_size:
-            new_hop = self._pending[:self.hop_size]
-            self._pending = self._pending[self.hop_size:]
-            frame = np.concatenate((self._in_prev, new_hop))
-            self._in_prev = new_hop.astype(np.float64)
-            y = self._process_frame(frame.astype(np.float64))
-            self._ola += y
-            hop_out = self._ola[:self.hop_size].astype(np.float32).copy()
-            out_chunks.append(self._apply_gate(hop_out))
-            self._ola[:-self.hop_size] = self._ola[self.hop_size:]
-            self._ola[-self.hop_size:] = 0.0
-
-        if out_chunks:
-            new_out = np.concatenate(out_chunks)
-            if self._out_queue.size:
-                self._out_queue = np.concatenate((self._out_queue, new_out))
+            if self._pending.size:
+                self._pending = np.concatenate((self._pending, arr))
             else:
-                self._out_queue = new_out
+                self._pending = arr.copy()
 
-        if self._out_queue.size >= n_in:
-            out = self._out_queue[:n_in].copy()
-            self._out_queue = self._out_queue[n_in:]
-        else:
-            out = np.zeros(n_in, dtype=np.float32)
-            k = self._out_queue.size
-            if k:
-                out[:k] = self._out_queue
-            self._out_queue = np.zeros(0, dtype=np.float32)
-        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
-        np.clip(out, -1.0, 1.0, out=out)
-        return out
+            out_chunks = []
+            while self._pending.size >= self.hop_size:
+                new_hop = self._pending[:self.hop_size]
+                self._pending = self._pending[self.hop_size:]
+                frame = np.concatenate((self._in_prev, new_hop))
+                self._in_prev = new_hop.astype(np.float64)
+                y = self._process_frame(frame.astype(np.float64))
+                self._ola += y
+                hop_out = self._ola[:self.hop_size].astype(np.float32).copy()
+                out_chunks.append(self._apply_gate(hop_out))
+                self._ola[:-self.hop_size] = self._ola[self.hop_size:]
+                self._ola[-self.hop_size:] = 0.0
+
+            if out_chunks:
+                new_out = np.concatenate(out_chunks)
+                if self._out_queue.size:
+                    self._out_queue = np.concatenate((self._out_queue, new_out))
+                else:
+                    self._out_queue = new_out
+
+            if self._out_queue.size >= n_in:
+                out = self._out_queue[:n_in].copy()
+                self._out_queue = self._out_queue[n_in:]
+            else:
+                out = np.zeros(n_in, dtype=np.float32)
+                k = self._out_queue.size
+                if k:
+                    out[:k] = self._out_queue
+                self._out_queue = np.zeros(0, dtype=np.float32)
+            out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+            np.clip(out, -1.0, 1.0, out=out)
+            return out
 
 
 class MicBridge:
     """Capture DualSense mic -> denoise -> runtime PipeWire virtual sink."""
 
     def __init__(self, source=None, sink_name=DEFAULT_SINK_NAME, strength=0.5,
-                 highpass=True, capture_backend='auto', threshold_db=-38.0):
+                 highpass=True, capture_backend='auto', threshold_db=-38.0,
+                 enabled=True):
         self.source = source
         self.sink_name = sink_name
-        self.denoise = MicDenoise(strength=strength, highpass=highpass,
+        self.denoise = MicDenoise(strength=strength, enabled=enabled,
+                                  highpass=highpass,
                                   threshold_db=threshold_db)
+        self._denoise = self.denoise
         self.capture_backend = capture_backend
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._generation = 0
         self._thread = None
         self._cap = None
         self._play = None
@@ -394,6 +423,31 @@ class MicBridge:
     def threshold_db(self):
         with self._lock:
             return self.denoise.threshold_db
+
+    def set_strength(self, strength):
+        with self._lock:
+            self.denoise.set_strength(strength)
+        return self
+
+    @property
+    def strength(self):
+        with self._lock:
+            return self.denoise.strength
+
+    def set_denoise_enabled(self, enabled):
+        with self._lock:
+            self.denoise.set_enabled(enabled)
+        return self
+
+    @property
+    def denoise_enabled(self):
+        with self._lock:
+            return self.denoise.enabled
+
+    @property
+    def gate_enabled(self):
+        with self._lock:
+            return self.denoise.gate_enabled
 
     # -- process setup -----------------------------------------------------
     def _spawn_capture(self, source):
@@ -467,7 +521,6 @@ class MicBridge:
         with self._lock:
             if self._active:
                 return self
-            self._stop.clear()
             self._error = None
             self._level = 0.0
             self._in_sumsq = self._out_sumsq = 0.0
@@ -478,6 +531,13 @@ class MicBridge:
                     'MicBridge: no DualSense microphone source found '
                     '(is the controller connected?)')
             self.source = source
+            self._generation += 1
+            generation = self._generation
+            stop_event = threading.Event()
+            self._stop = stop_event
+            node_id = None
+            play = None
+            cap = None
             try:
                 node_id = create_null_sink(
                     self.sink_name,
@@ -490,40 +550,99 @@ class MicBridge:
                 self._cap = cap
                 self._cap_backend = backend
                 self._denoise = self.denoise
-                self._thread = threading.Thread(
-                    target=self._pump, name='ds5-mic-bridge', daemon=True)
+                thread = threading.Thread(
+                    target=self._pump,
+                    kwargs={
+                        'generation': generation,
+                        'stop_event': stop_event,
+                        'cap': cap,
+                        'play': play,
+                        'sink_node_id': node_id,
+                    },
+                    name='ds5-mic-bridge', daemon=True)
+                self._thread = thread
                 self._active = True
-                self._thread.start()
+                thread.start()
             except Exception:
-                self._teardown_processes()
-                self._destroy_sink()
+                self._teardown_processes(cap=cap, play=play,
+                                         generation=generation)
+                self._destroy_sink(node_id=node_id, generation=generation)
+                if getattr(self, '_thread', None) is not None:
+                    self._thread = None
                 self._active = False
                 raise
             return self
 
-    def _pump(self):
-        cap = self._cap
-        play = self._play
+    def _record_error(self, message, generation=None):
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return
+            if self._error is None:
+                self._error = str(message)
+
+    def _check_children(self, cap, play, stop_event=None, generation=None):
+        if stop_event is None:
+            stop_event = self._stop
+        if generation is None:
+            generation = self._generation
+        cap_rc = cap.poll()
+        if cap_rc is not None:
+            if not stop_event.is_set():
+                self._record_error(f'capture exited rc={cap_rc}', generation)
+            return False
+        play_rc = play.poll()
+        if play_rc is not None:
+            if not stop_event.is_set():
+                self._record_error(f'playback exited rc={play_rc}', generation)
+            return False
+        return True
+
+    def _pump(self, generation=None, stop_event=None, cap=None, play=None,
+              sink_node_id=_UNSET):
+        if generation is None:
+            generation = self._generation
+        if stop_event is None:
+            stop_event = self._stop
+        if cap is None:
+            cap = self._cap
+        if play is None:
+            play = self._play
+        if sink_node_id is _UNSET:
+            sink_node_id = self._sink_node_id
+        denoise = self._denoise
         try:
             cap_fd = cap.stdout.fileno()
             os.set_blocking(cap_fd, False)
             in_bytes = bytearray()
-            while not self._stop.is_set():
+            while not stop_event.is_set():
+                if not self._check_children(cap, play, stop_event, generation):
+                    break
                 try:
                     ready, _, _ = select.select([cap_fd], [], [], 0.05)
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    if not stop_event.is_set():
+                        self._record_error(f'capture pipe error: {exc}',
+                                           generation)
                     break
                 if not ready:
-                    if cap.poll() is not None:
-                        break
                     continue
+                if not self._check_children(cap, play, stop_event, generation):
+                    break
                 try:
-                    chunk = os.read(cap_fd, 4096)
+                    chunk = os.read(cap_fd, CAPTURE_READ_BYTES)
                 except BlockingIOError:
                     continue
-                except OSError:
+                except OSError as exc:
+                    if not stop_event.is_set():
+                        self._record_error(f'capture read failed: {exc}',
+                                           generation)
                     break
                 if not chunk:
+                    if not stop_event.is_set():
+                        rc = cap.poll()
+                        suffix = f' rc={rc}' if rc is not None else ''
+                        self._record_error(f'capture closed{suffix}',
+                                           generation)
                     break
                 in_bytes.extend(chunk)
                 usable = (len(in_bytes) // 4) * 4
@@ -533,33 +652,64 @@ class MicBridge:
                 del in_bytes[:usable]
                 x = np.frombuffer(raw, dtype='<f4').astype(np.float32, copy=True)
                 x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-                y = self._denoise.process(x)
-                in_rms = float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) if x.size else 0.0
+                y = denoise.process(x)
                 out_rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2))) if y.size else 0.0
                 with self._lock:
-                    self._in_sumsq += float(np.sum(x.astype(np.float64) ** 2))
-                    self._out_sumsq += float(np.sum(y.astype(np.float64) ** 2))
-                    self._in_count += int(x.size)
-                    self._out_count += int(y.size)
-                    self._level = 0.8 * self._level + 0.2 * out_rms
+                    if generation == self._generation:
+                        self._in_sumsq += float(np.sum(x.astype(np.float64) ** 2))
+                        self._out_sumsq += float(np.sum(y.astype(np.float64) ** 2))
+                        self._in_count += int(x.size)
+                        self._out_count += int(y.size)
+                        self._level = 0.8 * self._level + 0.2 * out_rms
                 stereo = np.repeat(y, 2).astype('<f4', copy=False)
                 data = stereo.tobytes()
                 try:
-                    self._write_all(play.stdin.fileno(), data)
-                except (BrokenPipeError, OSError):
+                    self._write_all(play.stdin.fileno(), data,
+                                    stop_event=stop_event, play=play)
+                except (BrokenPipeError, OSError) as exc:
+                    if not stop_event.is_set():
+                        msg = str(exc)
+                        if 'playback' not in msg.lower():
+                            msg = f'playback write failed: {msg}'
+                        self._record_error(msg, generation)
                     break
         except Exception as exc:
             with self._lock:
-                self._error = str(exc)
+                if generation == self._generation:
+                    self._error = str(exc)
         finally:
             with self._lock:
-                self._active = False
+                current = generation == self._generation
+                unexpected = not stop_event.is_set()
+                if current:
+                    self._active = False
+                    if unexpected and self._error is None:
+                        self._error = 'mic bridge stopped unexpectedly'
+            if unexpected and current:
+                try:
+                    self._teardown_processes(cap=cap, play=play,
+                                             generation=generation)
+                except Exception:
+                    pass
+                try:
+                    self._destroy_sink(node_id=sink_node_id,
+                                       generation=generation)
+                except Exception:
+                    pass
 
-    def _write_all(self, fd, data):
+    def _write_all(self, fd, data, stop_event=None, play=None):
+        if stop_event is None:
+            stop_event = self._stop
+        if play is None:
+            play = self._play
         view = memoryview(data)
         while view:
-            if self._stop.is_set():
+            if stop_event.is_set():
                 return
+            if play is not None:
+                rc = play.poll()
+                if rc is not None:
+                    raise BrokenPipeError(f'playback exited rc={rc}')
             try:
                 n = os.write(fd, view)
             except BlockingIOError:
@@ -569,8 +719,15 @@ class MicBridge:
                 raise BrokenPipeError('playback pipe closed')
             view = view[n:]
 
-    def _teardown_processes(self):
-        for proc in (self._cap, self._play):
+    def _teardown_processes(self, cap=_UNSET, play=_UNSET, generation=None):
+        with self._lock:
+            if generation is None:
+                generation = self._generation
+            if cap is _UNSET:
+                cap = self._cap
+            if play is _UNSET:
+                play = self._play
+        for proc in (cap, play):
             if proc is None:
                 continue
             try:
@@ -578,7 +735,7 @@ class MicBridge:
                     proc.terminate()
             except Exception:
                 pass
-        for proc in (self._cap, self._play):
+        for proc in (cap, play):
             if proc is None:
                 continue
             try:
@@ -595,38 +752,64 @@ class MicBridge:
                         stream.close()
                 except Exception:
                     pass
-        self._cap = None
-        self._play = None
+        with self._lock:
+            if generation == self._generation:
+                if self._cap is cap:
+                    self._cap = None
+                if self._play is play:
+                    self._play = None
 
-    def _destroy_sink(self):
-        node_id = self._sink_node_id
-        self._sink_node_id = None
-        if node_id is not None:
-            try:
-                destroy_pw_node(node_id)
-            except Exception:
-                pass
+    def _destroy_sink(self, node_id=_UNSET, generation=None):
+        with self._lock:
+            if generation is None:
+                generation = self._generation
+            if generation != self._generation:
+                return
+            if node_id is _UNSET:
+                node_id = self._sink_node_id
+            if node_id is None or self._sink_node_id != node_id:
+                return
+            self._sink_node_id = None
+        try:
+            destroy_pw_node(node_id)
+        except Exception:
+            pass
 
     def stop(self):
         """Stop capture/playback and remove the virtual sink; never raises."""
         try:
-            self._stop.set()
+            with self._lock:
+                generation = self._generation
+                stop_event = self._stop
+                thread = self._thread
+                cap = self._cap
+                play = self._play
+                sink_node_id = self._sink_node_id
+        except Exception:
+            return
+        try:
+            stop_event.set()
         except Exception:
             pass
-        thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             try:
-                thread.join(timeout=1.5)
+                thread.join(timeout=STOP_JOIN_TIMEOUT)
             except Exception:
                 pass
-        self._thread = None
         try:
-            self._teardown_processes()
+            self._teardown_processes(cap=cap, play=play,
+                                     generation=generation)
         except Exception:
             pass
-        self._destroy_sink()
+        try:
+            self._destroy_sink(node_id=sink_node_id, generation=generation)
+        except Exception:
+            pass
         with self._lock:
-            self._active = False
+            if generation == self._generation:
+                if self._thread is thread:
+                    self._thread = None
+                self._active = False
 
     def status(self):
         with self._lock:
@@ -642,6 +825,10 @@ class MicBridge:
                 'input_rms': in_rms,
                 'output_rms': out_rms,
                 'error': self._error,
+                'denoise_enabled': bool(self.denoise.enabled),
+                'strength': float(self.denoise.strength),
+                'gate_enabled': bool(self.denoise.gate_enabled),
+                'threshold_db': float(self.denoise.threshold_db),
             }
 
     def __enter__(self):

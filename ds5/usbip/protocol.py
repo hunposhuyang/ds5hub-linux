@@ -58,18 +58,6 @@ class UsbipInterface(NamedTuple):
     sub_class: int
     protocol: int
 
-    @property
-    def bInterfaceClass(self) -> int:
-        return self.interface_class
-
-    @property
-    def bInterfaceSubClass(self) -> int:
-        return self.sub_class
-
-    @property
-    def bInterfaceProtocol(self) -> int:
-        return self.protocol
-
 
 DEFAULT_INTERFACES: tuple[UsbipInterface, ...] = (
     UsbipInterface(0x01, 0x01, 0x00),  # IF0 UAC1 AudioControl
@@ -147,10 +135,6 @@ class SubmitHeader:
     def is_iso(self) -> bool:
         return not is_non_iso(self.number_of_packets)
 
-    @property
-    def packet_count(self) -> int:
-        return 0 if is_non_iso(self.number_of_packets) else self.number_of_packets
-
 
 @dataclass
 class DecodedSubmit:
@@ -190,10 +174,6 @@ def is_non_iso(number_of_packets: int) -> bool:
 def _signed32(value: int) -> int:
     value &= 0xFFFFFFFF
     return value - 0x100000000 if value >= 0x80000000 else value
-
-
-def _unsigned32(value: int) -> int:
-    return value & 0xFFFFFFFF
 
 
 def _fixed_string(text: str, size: int) -> bytes:
@@ -703,18 +683,3 @@ def decode_ret_submit(data: bytes, payload_length: int | None = None) -> RetSubm
         direction=direction,
         ep=ep,
     )
-
-
-# Friendly aliases for callers that use encode_/pack_ naming interchangeably.
-pack_op_header = encode_op_header
-parse_op_header = decode_op_header
-pack_cmd_submit = encode_cmd_submit
-parse_cmd_submit = decode_cmd_submit
-pack_ret_submit = encode_ret_submit
-parse_ret_submit = decode_ret_submit
-pack_cmd_unlink = encode_cmd_unlink
-parse_cmd_unlink = decode_cmd_unlink
-pack_ret_unlink = encode_ret_unlink
-parse_ret_unlink = decode_ret_unlink
-pack_iso_packets = encode_iso_packets
-parse_iso_packets = decode_iso_packets

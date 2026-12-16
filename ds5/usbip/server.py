@@ -24,7 +24,6 @@ from . import descriptors as descriptor_mod
 from .protocol import (
     CMD_SUBMIT,
     CMD_UNLINK,
-    DEFAULT_DEVID,
     HEADER_SIZE,
     ISO_DESCRIPTOR_SIZE,
     NON_ISO_PACKETS,
@@ -85,6 +84,14 @@ class DeviceBackend:
 
     def on_iso_out(self, frames: bytes) -> None:
         """Host sent 4ch S16LE 48 kHz audio on ISO OUT EP 0x01."""
+
+    def submit_iso_out(self, frames: bytes) -> None:
+        """Queue or run an ISO OUT frame for EP 0x01.
+
+        The default runs on_iso_out inline. Backends with expensive ISO OUT
+        processing override this method to decouple it from the URB loop.
+        """
+        self.on_iso_out(frames)
 
     def fill_iso_in(self, max_bytes: int) -> bytes:
         """Return 2ch S16LE 48 kHz microphone audio for ISO IN EP 0x82."""
@@ -210,6 +217,7 @@ class UsbipServer:
         self._pace_heap: list = []
         self._pace_seq = 0
         self._iso_clock: dict[tuple[int, int], float] = {}
+        self._iso_frames: dict[tuple[int, int], tuple[int, int]] = {}
         self._send_locks: dict[int, threading.Lock] = {}
         self._pacer: threading.Thread | None = None
 
@@ -245,10 +253,14 @@ class UsbipServer:
         if self._accept_thread is not None and self._accept_thread.is_alive():
             return self
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.host, self.port))
-        sock.listen(8)
-        sock.settimeout(0.2)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.listen(8)
+            sock.settimeout(0.2)
+        except Exception:
+            sock.close()
+            raise
         self._listen_sock = sock
         self.port = sock.getsockname()[1]
         self._stop_event.clear()
@@ -293,6 +305,15 @@ class UsbipServer:
         for thread in threads:
             if thread is not current and thread.is_alive():
                 thread.join(timeout=1.0)
+        pacer = self._pacer
+        if pacer is not None and pacer is not current and pacer.is_alive():
+            pacer.join(timeout=2.0)
+        if pacer is None or not pacer.is_alive():
+            self._pacer = None
+        with self._pace_cv:
+            self._pace_heap.clear()
+            self._iso_clock.clear()
+            self._iso_frames.clear()
 
     def serve_forever(self) -> None:
         self.start()
@@ -381,8 +402,18 @@ class UsbipServer:
 
     # -- URB loop ----------------------------------------------------------
 
+    def _reset_alternates(self, session: _Session) -> None:
+        session.alternate_settings = {0: 0, 1: 0, 2: 0, 3: 0}
+        self._backend_call("on_alt_setting", 2, 0)
+
     def _urb_loop(self, client: socket.socket) -> None:
         session = _Session()
+        try:
+            self._urb_loop_body(client, session)
+        finally:
+            self._reset_alternates(session)
+
+    def _urb_loop_body(self, client: socket.socket, session: _Session) -> None:
         while not self._stop_event.is_set():
             header = _recv_exact(client, HEADER_SIZE)
             if header is None:
@@ -434,7 +465,8 @@ class UsbipServer:
             ep_no = submit.ep & 0x0F
             if submit.is_iso and ep_no in (1, 2) and submit.number_of_packets > 0:
                 self._enqueue_iso(client, (ep_no, submit.direction),
-                                  submit.number_of_packets, submit.seqnum, reply)
+                                  submit.number_of_packets, submit.seqnum, reply,
+                                  submit.start_frame)
             else:
                 self._send(client, reply)
 
@@ -443,12 +475,34 @@ class UsbipServer:
         with lock:
             client.sendall(data)
 
-    def _enqueue_iso(self, client, ep_key, n_packets, seqnum, reply) -> None:
+    # USB SOF frame numbers are 1 ms units and wrap at 11 bits.
+    ISO_FRAME_SECONDS = 0.001
+    ISO_FRAME_MASK = 0x7FF
+    ISO_MAX_FRAME_GAP = 200
+
+    def _enqueue_iso(self, client, ep_key, n_packets, seqnum, reply,
+                     start_frame=0) -> None:
         now = time.monotonic()
+        packets = max(1, int(n_packets))
+        duration = packets * self.ISO_FRAME_SECONDS
+        frame = int(start_frame) & self.ISO_FRAME_MASK
         with self._pace_cv:
-            prev = self._iso_clock.get(ep_key, 0.0)
-            due = max(now, prev) + 0.001 * max(1, n_packets)
-            self._iso_clock[ep_key] = due
+            next_due = self._iso_clock.get(ep_key)
+            if next_due is None:
+                due = now
+            else:
+                due = max(now, next_due)
+                prev = self._iso_frames.get(ep_key)
+                if prev is not None:
+                    prev_frame, prev_packets = prev
+                    delta = (frame - prev_frame) & self.ISO_FRAME_MASK
+                    if 0 < delta <= self.ISO_MAX_FRAME_GAP:
+                        gap = delta - prev_packets
+                        if gap > 0:
+                            due = max(now, next_due
+                                      + gap * self.ISO_FRAME_SECONDS)
+            self._iso_clock[ep_key] = due + duration
+            self._iso_frames[ep_key] = (frame, packets)
             self._pace_seq += 1
             heapq.heappush(self._pace_heap, [due, self._pace_seq, client, seqnum, reply])
             self._pace_cv.notify()
@@ -531,7 +585,7 @@ class UsbipServer:
 
         # ISO OUT: EP 0x01, 4ch S16LE 48 kHz.
         if endpoint_address == 0x01 and direction == USBIP_DIR_OUT:
-            self._backend_call("on_iso_out", bytes(out_data))
+            self._backend_call("submit_iso_out", bytes(out_data))
             status = STATUS_OK
             actual = len(out_data)
             iso_reply = (
@@ -700,7 +754,7 @@ class UsbipServer:
                 if value not in (0, 1):
                     return STATUS_STALL, b""
                 session.configuration = value
-                session.alternate_settings = {0: 0, 1: 0, 2: 0, 3: 0}
+                self._reset_alternates(session)
                 return STATUS_OK, b""
 
             if request == 0x08 and dir_in:

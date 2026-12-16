@@ -6,11 +6,15 @@ No root privileges, sysfs writes or vhci-hcd module are required.
 from __future__ import annotations
 
 import collections
+import gc
+import heapq
 import socket
 import struct
 import sys
 import tempfile
+import time
 import unittest
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +76,7 @@ class RecordingBackend(DeviceBackend):
         self.iso_in_fill = None
         self.iso_in_requests: list[int] = []
         self.audio_calls: list[tuple[int, int, int, int]] = []
+        self.alt_calls: list[tuple[int, int]] = []
         self.audio_override: dict[tuple[int, int, int], int] = {}
         self.feature_get: dict[int, bytes] = {}
         self.feature_set_ok: set[int] = set()
@@ -99,6 +104,9 @@ class RecordingBackend(DeviceBackend):
     def on_audio_control(self, unit, selector, channel, value):
         self.audio_calls.append((unit, selector, channel, value))
         return self.audio_override.get((unit, selector, channel))
+
+    def on_alt_setting(self, interface: int, alternate: int) -> None:
+        self.alt_calls.append((interface, alternate))
 
     def get_feature_report(self, report_id: int, length: int) -> bytes | None:
         value = self.feature_get.get(report_id)
@@ -755,6 +763,27 @@ class ServerTests(UsbipTestBase):
         ret = self.control_in(sock, 13, 0xA1, 0x42, 0x0100, 0x0200, 1)
         self.assertEqual(ret.status, -32)
 
+    def test_alt_setting_reset_on_set_configuration_and_disconnect(self) -> None:
+        sock = self.open_import()
+        ret = self.control_out(sock, 1, 0x01, 0x0B, 1, 2)
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(self.backend.alt_calls[-1], (2, 1))
+        # SET_CONFIGURATION resets alt settings and turns the mic off.
+        ret = self.control_out(sock, 2, 0x00, 0x09, 1, 0)
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(self.backend.alt_calls[-1], (2, 0))
+        # Client disconnect while IF2 alt1 is active also turns the mic off.
+        ret = self.control_out(sock, 3, 0x01, 0x0B, 1, 2)
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(self.backend.alt_calls[-1], (2, 1))
+        before = len(self.backend.alt_calls)
+        sock.close()
+        deadline = time.time() + 2.0
+        while time.time() < deadline and len(self.backend.alt_calls) <= before:
+            time.sleep(0.01)
+        self.assertGreater(len(self.backend.alt_calls), before)
+        self.assertEqual(self.backend.alt_calls[-1], (2, 0))
+
     def test_unlink_and_unknown_endpoint(self) -> None:
         sock = self.open_import()
         sock.sendall(proto.encode_cmd_unlink(77, 1))
@@ -766,6 +795,105 @@ class ServerTests(UsbipTestBase):
         )
         self.assertEqual(ret.status, -32)
         self.assertEqual(ret.actual_length, 0)
+
+
+class ServerResourceTests(UsbipTestBase):
+    def test_bind_failure_closes_socket_without_resource_warning(self) -> None:
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        port = holder.getsockname()[1]
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                server = UsbipServer(RecordingBackend(), host="127.0.0.1",
+                                     port=port)
+                with self.assertRaises(OSError):
+                    server.start()
+                gc.collect()
+            resource = [w for w in caught
+                        if issubclass(w.category, ResourceWarning)]
+            self.assertEqual([str(w.message) for w in resource], [])
+        finally:
+            holder.close()
+
+    def test_stop_joins_pacer_and_clears_queue_for_restart(self) -> None:
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        server.start()
+        try:
+            pacer = server._pacer
+            self.assertIsNotNone(pacer)
+            self.assertTrue(pacer.is_alive())
+            with server._pace_cv:
+                heapq.heappush(
+                    server._pace_heap,
+                    [time.monotonic() + 10.0, 999, None, 1, b"reply"],
+                )
+                server._pace_cv.notify_all()
+            server.stop()
+            self.assertIsNone(server._pacer)
+            self.assertFalse(pacer.is_alive())
+            self.assertEqual(server._pace_heap, [])
+            server.start()
+            new_pacer = server._pacer
+            self.assertIsNotNone(new_pacer)
+            self.assertIsNot(new_pacer, pacer)
+            self.assertTrue(new_pacer.is_alive())
+        finally:
+            server.stop()
+
+
+class IsoPacingTests(UsbipTestBase):
+    @staticmethod
+    def _iso_out(seq, n_packets, start_frame=0):
+        payload = bytes(n_packets * 48)
+        iso = [proto.IsoPacket(i * 48, 48) for i in range(n_packets)]
+        return proto.encode_cmd_submit(
+            seq, proto.USBIP_DIR_OUT, 1, b"\x00" * 8, payload, iso,
+            transfer_buffer_length=len(payload), start_frame=start_frame,
+            number_of_packets=n_packets)
+
+    def test_iso_urb_is_not_delayed_by_full_packet_duration(self):
+        sock = self.open_import()
+        t0 = time.monotonic()
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_OUT, 1, out_data=bytes(16 * 48),
+            transfer_length=16 * 48,
+            iso_packets=[proto.IsoPacket(i * 48, 48) for i in range(16)])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(len(ret.iso_packets), 16)
+        # A 16 ms batch must not hold the URB loop for a long delay.
+        self.assertLess(elapsed, 0.2)
+
+    def test_late_iso_urb_does_not_add_packet_duration_again(self):
+        sock = self.open_import()
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_OUT, 1, out_data=bytes(8 * 48),
+            transfer_length=8 * 48,
+            iso_packets=[proto.IsoPacket(i * 48, 48) for i in range(8)])
+        self.assertEqual(ret.status, 0)
+        time.sleep(0.015)
+        t0 = time.monotonic()
+        ret = self.submit(
+            sock, 2, proto.USBIP_DIR_OUT, 1, out_data=bytes(8 * 48),
+            transfer_length=8 * 48,
+            iso_packets=[proto.IsoPacket(i * 48, 48) for i in range(8)])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ret.status, 0)
+        self.assertLess(elapsed, 0.2)
+
+    def test_iso_replies_keep_rhythm_without_bursting(self):
+        sock = self.open_import()
+        for seq in (1, 2):
+            sock.sendall(self._iso_out(seq, 8))
+        times = []
+        for _ in range(2):
+            ret = recv_ret_submit(sock, proto.USBIP_DIR_OUT)
+            self.assertEqual(ret.status, 0)
+            times.append(time.monotonic())
+        self.assertGreaterEqual(times[1] - times[0], 0.004)
 
 
 class VhciTests(unittest.TestCase):
@@ -788,6 +916,23 @@ class VhciTests(unittest.TestCase):
             self.assertEqual(entries[1].devid, 0x00010002)
             vhci.detach(1, vhci_root=root)
             self.assertEqual((root / "detach").read_text(), "1")
+
+    def test_detach_by_busid_resolves_status_port_or_writes_busid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "detach").write_text("")
+            (root / "status").write_text(
+                "hub port sta spd dev      sockfd local_busid\n"
+                "hs  0000 004 000 00000000  000000 0-0\n"
+                "hs  0003 006 003 00010002  000005 1-1\n"
+            )
+            vhci.detach("1-1", vhci_root=root)
+            self.assertEqual((root / "detach").read_text(), "3")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "detach").write_text("")
+            vhci.detach("1-1", vhci_root=root)
+            self.assertEqual((root / "detach").read_text(), "1-1")
 
     def test_missing_vhci_gives_modprobe_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

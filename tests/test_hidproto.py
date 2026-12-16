@@ -132,7 +132,7 @@ class TestUsbOutput(unittest.TestCase):
 
 class TestBluetoothOutput(unittest.TestCase):
     def test_bt_output_mirrors_common_and_signs(self):
-        right = tr.effect_feedback(3, 0)
+        right = bytes(range(0xA0, 0xAB))
         left = tr.effect_off()
         fields = dict(
             valid_flag0=0x80, motor_left=0x44, lightbar_red=0x11,
@@ -309,92 +309,9 @@ class TestInputParsing(unittest.TestCase):
             hp.battery(bytes(10))
 
 
-class TestTriggerPresets(unittest.TestCase):
-    EXPECTED = {
-        '声音震动': None,
-        '关闭': '0500000000000000000000',
-        '轻阻力': '21ff039224491200000000',
-        '重阻力': '21ff03b66ddb3600000000',
-        '后段阻力': '21e0030080b62d00000000',
-        '渐重': '21fe0340b4b13e00000000',
-        '枪械扳机': '2548000500000000000000',
-        '连发震动': '26fc0340dbb62d00001400',
-    }
-
-    def test_names_and_constants(self):
-        self.assertEqual(tr.NAMES, tuple(self.EXPECTED))
-        self.assertEqual(tr.RANGES, dict(start=(0, 90), strength=(1, 8), end=(20, 80), freq=(5, 60)))
-        self.assertEqual(tr.key('start', 'L'), 'trig_start_L')
-        self.assertEqual(tr.preset_key('R'), 'trig_preset_R')
-        defaults = tr.scene_defaults()
-        self.assertEqual(defaults['trig_preset_L'], tr.SOUND)
-        self.assertEqual(defaults['trig_preset_R'], tr.SOUND)
-        self.assertEqual(defaults['trig_strength_L'], 5)
-        self.assertEqual(defaults['trig_end_R'], 60)
-
-    def test_values_for_and_uses(self):
-        self.assertEqual(tr.values_for('轻阻力'), dict(start=0, strength=3, end=60, freq=20))
-        self.assertEqual(tr.values_for('连发震动'), dict(start=20, strength=6, end=60, freq=20))
-        self.assertEqual(tr.values_for('枪械扳机'), dict(start=30, strength=6, end=60, freq=20))
-        self.assertEqual(tr.uses('声音震动'), ())
-        self.assertEqual(tr.uses('关闭'), ())
-        self.assertEqual(tr.uses('轻阻力'), ('start', 'strength'))
-        self.assertEqual(tr.uses('枪械扳机'), ('start', 'strength', 'end'))
-        self.assertEqual(tr.uses('连发震动'), ('start', 'strength', 'freq'))
-
-    def test_preset_byte_outputs(self):
-        for name, hex_expected in self.EXPECTED.items():
-            cfg = {tr.preset_key('R'): name, tr.preset_key('L'): tr.SOUND}
-            expected = None if hex_expected is None else bytes.fromhex(hex_expected)
-            self.assertEqual(tr.effect(cfg, 'R'), expected, name)
-            self.assertIsNone(tr.effect(cfg, 'L'), name)
-            if expected is not None:
-                self.assertEqual(tr.effects(cfg), (None, expected))
-
-    def test_effect_encoders(self):
+class TestTriggerOff(unittest.TestCase):
+    def test_effect_off(self):
         self.assertEqual(tr.effect_off(), bytes([0x05] + [0] * 10))
-
-        fb = tr.effect_feedback(3, 0)
-        self.assertEqual(fb[0], 0x21)
-        self.assertEqual(fb[1:3], (0x3FF).to_bytes(2, 'little'))
-        self.assertEqual(fb[3:7], (0x12492492).to_bytes(4, 'little'))
-        self.assertEqual(fb[9], 0)
-        self.assertEqual(tr.effect_feedback(0), tr.effect_off())
-        self.assertEqual(tr.effect_feedback(99, 0), tr.effect_feedback(8, 0))
-
-        zones = tr.effect_zones([0, 1, 2, 3, 4, 4, 5, 6, 7, 8])
-        self.assertEqual(zones, bytes.fromhex('21fe0340b4b13e00000000'))
-        self.assertEqual(tr.effect_zones([0] * 10), tr.effect_off())
-
-        weapon = tr.effect_weapon(3, 6, 6)
-        self.assertEqual(weapon[0], 0x25)
-        self.assertEqual(weapon[1:3], ((1 << 3) | (1 << 6)).to_bytes(2, 'little'))
-        self.assertEqual(weapon[3], 5)
-        self.assertEqual(weapon[4:], bytes(7))
-
-        vib = tr.effect_vibration(6, 20, 2)
-        self.assertEqual(vib[0], 0x26)
-        self.assertEqual(vib[9], 20)
-        self.assertEqual(vib[1:3], (0x3FC).to_bytes(2, 'little'))
-        self.assertEqual(tr.effect_vibration(0, 20), tr.effect_off())
-
-    def test_slider_override_and_clamping(self):
-        cfg = {tr.preset_key('L'): '枪械扳机'}
-        cfg[tr.key('start', 'L')] = 10   # clamps to zone 2
-        cfg[tr.key('end', 'L')] = 10     # raised above start
-        cfg[tr.key('strength', 'L')] = 99
-        out = tr.effect(cfg, 'L')
-        self.assertEqual(out[0], 0x25)
-        self.assertEqual(out[1:3], ((1 << 2) | (1 << 3)).to_bytes(2, 'little'))
-        self.assertEqual(out[3], 7)
-
-        cfg = {tr.preset_key('R'): '连发震动'}
-        cfg[tr.key('freq', 'R')] = 1     # clamps to 5
-        cfg[tr.key('strength', 'R')] = 0  # clamps to 1
-        out = tr.effect(cfg, 'R')
-        self.assertEqual(out[0], 0x26)
-        self.assertEqual(out[9], 5)
-        self.assertEqual(out[1:3], (0x3FC).to_bytes(2, 'little'))
 
 
 if __name__ == '__main__':

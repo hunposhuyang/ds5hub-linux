@@ -1,0 +1,554 @@
+"""Tests for MicDenoise/MicBridge decoupling, lifecycle, and Engine wiring."""
+from __future__ import annotations
+
+import os
+import select
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from ds5 import mic as mic_mod  # noqa: E402
+from ds5.config import Config  # noqa: E402
+from ds5.engine import Engine  # noqa: E402
+from ds5.mic import MicBridge, MicDenoise  # noqa: E402
+
+
+def _make_config(values=None):
+    tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+    try:
+        import json
+        json.dump(values or {}, tmp)
+        tmp.close()
+        return Config(tmp.name)
+    finally:
+        os.unlink(tmp.name)
+
+
+class _FakeProc:
+    def __init__(self, stdout=None, stdin=None, rc=None):
+        self.stdout = stdout
+        self.stdin = stdin
+        self.returncode = rc
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = 0
+
+    def kill(self):
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode if self.returncode is not None else 0
+
+
+def _pump_bridge(cap_rc=None, play_rc=None, cap_data=None, cap_open=False):
+    b = MicBridge(source='fake-src', threshold_db=-80.0)
+    b._sink_node_id = 88
+    cap_r, cap_w = os.pipe()
+    play_r, play_w = os.pipe()
+    if cap_data:
+        os.write(cap_w, cap_data)
+    if not cap_open:
+        os.close(cap_w)
+        cap_w = None
+    cap_file = os.fdopen(cap_r, 'rb', buffering=0)
+    play_file = os.fdopen(play_w, 'wb', buffering=0)
+    cap = _FakeProc(stdout=cap_file, rc=cap_rc)
+    play = _FakeProc(stdin=play_file, rc=play_rc)
+    b._cap = cap
+    b._play = play
+    b._denoise = b.denoise
+    b._thread = threading.current_thread()
+    with mock.patch.object(mic_mod, 'destroy_pw_node') as destroy:
+        b._pump()
+    st = b.status()
+    try:
+        os.close(play_r)
+    except OSError:
+        pass
+    if cap_w is not None:
+        try:
+            os.close(cap_w)
+        except OSError:
+            pass
+    for stream in (cap_file, play_file):
+        try:
+            stream.close()
+        except Exception:
+            pass
+    return b, st, destroy
+
+
+class MicBridgeLifecycleTests(unittest.TestCase):
+    def test_pump_detects_playback_exit_and_records_error(self):
+        chunk = np.zeros(480, dtype='<f4').tobytes()
+        b, st, destroy = _pump_bridge(play_rc=7, cap_data=chunk)
+        self.assertFalse(st['active'])
+        self.assertIn('playback', (st['error'] or '').lower())
+        self.assertIn('7', st['error'] or '')
+        destroy.assert_called_once_with(88)
+        self.assertIsNone(b._cap)
+        self.assertIsNone(b._play)
+
+    def test_pump_detects_capture_exit_with_rc(self):
+        b, st, destroy = _pump_bridge(cap_rc=3, play_rc=None)
+        self.assertFalse(st['active'])
+        self.assertIn('capture', (st['error'] or '').lower())
+        self.assertIn('3', st['error'] or '')
+        destroy.assert_called_once_with(88)
+
+    def test_pump_processes_capture_in_bounded_10ms_blocks(self):
+        b = MicBridge(source='fake-src', threshold_db=-80.0)
+        b._sink_node_id = 91
+        cap_r, cap_w = os.pipe()
+        play_r, play_w = os.pipe()
+        total = 3 * 480
+        os.write(cap_w, np.ones(total, dtype='<f4').tobytes())
+        os.close(cap_w)
+        cap_file = os.fdopen(cap_r, 'rb', buffering=0)
+        play_file = os.fdopen(play_w, 'wb', buffering=0)
+        cap = _FakeProc(stdout=cap_file)
+        play = _FakeProc(stdin=play_file)
+        b._cap = cap
+        b._play = play
+        seen = []
+        orig = b.denoise.process
+
+        def process(x):
+            seen.append(int(len(x)))
+            return orig(x)
+
+        b._denoise = types.SimpleNamespace(process=process)
+        b._thread = threading.current_thread()
+        received = bytearray()
+
+        def drain_playback():
+            while True:
+                chunk = os.read(play_r, 4096)
+                if not chunk:
+                    break
+                received.extend(chunk)
+
+        drainer = threading.Thread(target=drain_playback, daemon=True)
+        drainer.start()
+        try:
+            with mock.patch.object(mic_mod, 'destroy_pw_node') as destroy:
+                b._pump()
+            destroy.assert_called_once_with(91)
+        finally:
+            try:
+                play_file.close()
+            except Exception:
+                pass
+            drainer.join(timeout=2.0)
+            os.close(play_r)
+            for stream in (cap_file, play_file):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        self.assertFalse(drainer.is_alive())
+        self.assertEqual(len(received), total * 2 * 4)
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), 480)
+        self.assertEqual(sum(seen), total)
+
+    def test_status_exposes_denoise_and_gate_state(self):
+        b = MicBridge(source='fake', strength=0.3, threshold_db=-52.0,
+                      enabled=False)
+        st = b.status()
+        self.assertFalse(st['denoise_enabled'])
+        self.assertAlmostEqual(st['strength'], 0.3)
+        self.assertTrue(st['gate_enabled'])
+        self.assertAlmostEqual(st['threshold_db'], -52.0)
+        b.set_threshold_db(-80.0)
+        self.assertFalse(b.status()['gate_enabled'])
+        b.set_denoise_enabled(True)
+        self.assertTrue(b.status()['denoise_enabled'])
+        b.stop()
+
+
+class _FakeMicBridge:
+    instances = []
+    start_raises = None
+
+    def __init__(self, source=None, sink_name='ds5-mic-dn', strength=0.5,
+                 highpass=True, capture_backend='auto', threshold_db=-38.0,
+                 enabled=True):
+        self.source = source
+        self.sink_name = sink_name
+        self.denoise = MicDenoise(strength=strength, enabled=enabled,
+                                  highpass=highpass,
+                                  threshold_db=threshold_db)
+        self.active = False
+        self.stopped = 0
+        self.started = 0
+        self.metrics = {'level': 0.25, 'input_rms': 0.5, 'output_rms': 0.1}
+        self.error = None
+        _FakeMicBridge.instances.append(self)
+
+    def start(self):
+        if _FakeMicBridge.start_raises is not None:
+            raise _FakeMicBridge.start_raises
+        self.started += 1
+        self.active = True
+        return self
+
+    def stop(self):
+        self.stopped += 1
+        self.active = False
+
+    def set_threshold_db(self, threshold_db):
+        self.denoise.set_threshold_db(threshold_db)
+        return self
+
+    def set_strength(self, strength):
+        self.denoise.set_strength(strength)
+        return self
+
+    def set_denoise_enabled(self, enabled):
+        self.denoise.set_enabled(enabled)
+        return self
+
+    def status(self):
+        return {
+            'active': self.active,
+            'source': self.source,
+            'sink': self.sink_name,
+            'level': self.metrics['level'] if self.active else 0.0,
+            'input_rms': self.metrics['input_rms'] if self.active else 0.0,
+            'output_rms': self.metrics['output_rms'] if self.active else 0.0,
+            'error': self.error,
+            'denoise_enabled': self.denoise.enabled,
+            'strength': self.denoise.strength,
+            'gate_enabled': self.denoise.gate_enabled,
+            'threshold_db': self.denoise.threshold_db,
+        }
+
+
+class EngineMicWiringTests(unittest.TestCase):
+    def setUp(self):
+        _FakeMicBridge.instances = []
+        _FakeMicBridge.start_raises = None
+        self.patches = [
+            mock.patch.object(mic_mod, 'MicBridge', _FakeMicBridge),
+            mock.patch('ds5.audio.find_source_for_card',
+                       return_value='alsa_input.usb-DualSense.source'),
+        ]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self.patches])
+
+    def _engine(self, values=None):
+        cfg = _make_config(values)
+        eng = Engine(cfg, manage_bridge=False)
+        eng.running.set()
+        eng.link = types.SimpleNamespace(
+            stop=threading.Event(),
+            dev=types.SimpleNamespace(bus='usb', virtual=False))
+        eng._card = {'id': 'Controller_1'}
+        return eng
+
+    def test_mic_bridge_runs_with_denoise_disabled_and_gate_independent(self):
+        eng = self._engine({
+            'mic_denoise': False,
+            'mic_denoise_strength': 0.4,
+            'mic_gate_threshold_db': -45.0,
+        })
+        eng._sync_mic()
+        self.assertEqual(len(_FakeMicBridge.instances), 1)
+        bridge = eng._mic
+        self.assertIs(bridge, _FakeMicBridge.instances[0])
+        self.assertEqual(bridge.source, 'alsa_input.usb-DualSense.source')
+        self.assertFalse(bridge.denoise.enabled)
+        self.assertTrue(bridge.denoise.gate_enabled)
+        self.assertAlmostEqual(bridge.denoise.threshold_db, -45.0)
+        self.assertAlmostEqual(bridge.denoise.strength, 0.4)
+        self.assertTrue(eng.status['mic'])
+        self.assertFalse(eng.status['mic_denoise'])
+        self.assertTrue(eng.status['mic_gate'])
+        self.assertAlmostEqual(eng.status['mic_gate_threshold_db'], -45.0)
+        self.assertAlmostEqual(eng.status['mic_strength'], 0.4)
+        self.assertAlmostEqual(eng.status['mic_level'], 0.25)
+        self.assertAlmostEqual(eng.status['mic_input_rms'], 0.5)
+        self.assertAlmostEqual(eng.status['mic_output_rms'], 0.1)
+
+    def test_live_config_changes_update_running_mic(self):
+        eng = self._engine({
+            'mic_denoise': False,
+            'mic_denoise_strength': 0.4,
+            'mic_gate_threshold_db': -45.0,
+        })
+        eng._sync_mic()
+        bridge = eng._mic
+        self.assertFalse(bridge.denoise.enabled)
+
+        eng.config.set('mic_denoise', True, save=False)
+        eng.config.set('mic_denoise_strength', 0.9, save=False)
+        eng.config.set('mic_gate_threshold_db', -55.0, save=False)
+        eng._sync_mic()
+        self.assertTrue(bridge.denoise.enabled)
+        self.assertAlmostEqual(bridge.denoise.strength, 0.9)
+        self.assertAlmostEqual(bridge.denoise.threshold_db, -55.0)
+        self.assertTrue(eng.status['mic_denoise'])
+        self.assertTrue(eng.status['mic_gate'])
+        self.assertAlmostEqual(eng.status['mic_gate_threshold_db'], -55.0)
+        self.assertAlmostEqual(eng.status['mic_strength'], 0.9)
+
+        eng.config.set('mic_gate_threshold_db', -80.0, save=False)
+        eng.config.set('mic_denoise', False, save=False)
+        eng._sync_mic()
+        self.assertFalse(bridge.denoise.enabled)
+        self.assertFalse(bridge.denoise.gate_enabled)
+        self.assertTrue(eng.status['mic'])
+        self.assertFalse(eng.status['mic_denoise'])
+        self.assertFalse(eng.status['mic_gate'])
+
+    def test_sync_mic_waits_for_card_and_source_before_start(self):
+        eng = self._engine({'mic_denoise': True})
+        eng._card = None
+        with mock.patch.object(mic_mod, 'MicBridge') as ctor:
+            eng._sync_mic()
+            ctor.assert_not_called()
+        self.assertFalse(eng.status['mic'])
+        self.assertIsNone(eng._mic)
+        self.assertGreater(eng._mic_retry_at, time.monotonic())
+
+        eng._card = {'id': 'Controller_1'}
+        eng._mic_retry_at = 0.0
+        with mock.patch('ds5.audio.find_source_for_card', return_value=None) as find, \
+                mock.patch.object(mic_mod, 'MicBridge') as ctor:
+            eng._sync_mic()
+            ctor.assert_not_called()
+            find.assert_called_with('Controller_1')
+        self.assertFalse(eng.status['mic'])
+        self.assertIsNone(eng._mic)
+        self.assertGreater(eng._mic_retry_at, time.monotonic())
+        self.assertTrue(eng.status['mic_error'])
+
+        eng._mic_retry_at = 0.0
+        eng._sync_mic()
+        self.assertEqual(len(_FakeMicBridge.instances), 1)
+        self.assertEqual(_FakeMicBridge.instances[0].source,
+                         'alsa_input.usb-DualSense.source')
+        self.assertTrue(eng.status['mic'])
+        self.assertIsNone(eng.status['mic_error'])
+
+    def test_inactive_bridge_is_cleaned_and_rebuilt(self):
+        eng = self._engine({'mic_denoise': True})
+        eng._sync_mic()
+        first = eng._mic
+        first.active = False
+        first.error = 'capture exited rc=1'
+        eng._sync_mic()
+        self.assertEqual(first.stopped, 1)
+        self.assertIsNone(eng._mic)
+        self.assertFalse(eng.status['mic'])
+        self.assertEqual(eng.status['mic_level'], 0.0)
+        self.assertEqual(eng.status['mic_input_rms'], 0.0)
+        self.assertEqual(eng.status['mic_output_rms'], 0.0)
+        self.assertIn('capture exited rc=1', eng.status['mic_error'])
+        self.assertGreater(eng._mic_retry_at, time.monotonic())
+
+        eng._mic_retry_at = 0.0
+        eng._sync_mic()
+        self.assertEqual(len(_FakeMicBridge.instances), 2)
+        self.assertIsNot(eng._mic, first)
+        self.assertTrue(eng.status['mic'])
+        self.assertTrue(eng._mic.active)
+        self.assertIsNone(eng.status['mic_error'])
+
+    def test_expose_mic_status_gate_fallback_uses_minus_80_boundary(self):
+        eng = self._engine({'mic_denoise': True})
+        for threshold, expected in ((-80.0, False), (-79.0, True),
+                                    (-38.0, True)):
+            eng._expose_mic_status({'active': True}, True, 0.6, threshold)
+            self.assertEqual(eng.status['mic_gate'], expected, threshold)
+
+    def test_start_failure_reports_mic_error_and_allows_retry(self):
+        eng = self._engine({'mic_denoise': False})
+        _FakeMicBridge.start_raises = RuntimeError('pw-cli missing')
+        eng._sync_mic()
+        self.assertIsNone(eng._mic)
+        self.assertFalse(eng.status['mic'])
+        self.assertIn('pw-cli missing', eng.status['mic_error'])
+        self.assertIn('mic:', eng.status['error'])
+        self.assertGreater(eng._mic_retry_at, time.monotonic())
+
+        _FakeMicBridge.start_raises = None
+        eng._mic_retry_at = 0.0
+        eng._sync_mic()
+        self.assertTrue(eng.status['mic'])
+        self.assertIsNone(eng.status['mic_error'])
+        self.assertIsNone(eng.status['error'])
+
+
+class MicBridgeGenerationTests(unittest.TestCase):
+    def test_start_failure_cleans_partial_sink_and_processes(self):
+        b = MicBridge(source='fake-src', sink_name='test-sink')
+        play = _FakeProc()
+        with mock.patch.object(mic_mod, 'create_null_sink',
+                               return_value=303), \
+                mock.patch.object(b, '_spawn_playback', return_value=play), \
+                mock.patch.object(b, '_spawn_capture',
+                                  side_effect=RuntimeError('capture boom')), \
+                mock.patch.object(mic_mod, 'destroy_pw_node') as destroy:
+            with self.assertRaises(RuntimeError):
+                b.start()
+        destroy.assert_called_once_with(303)
+        self.assertFalse(b.status()['active'])
+        self.assertIsNone(b._sink_node_id)
+        self.assertIsNone(b._play)
+        self.assertIsNone(b._thread)
+        self.assertTrue(play.terminated)
+
+    def test_old_pump_after_timeout_cannot_touch_restarted_instance(self):
+        b = MicBridge(source='fake-src', sink_name='test-sink')
+        old_cap_r, old_cap_w = os.pipe()
+        old_play_r, old_play_w = os.pipe()
+        new_cap_r, new_cap_w = os.pipe()
+        new_play_r, new_play_w = os.pipe()
+        files = []
+        raw_fds = []
+
+        def proc_pair(cap_r, cap_w, play_r, play_w):
+            cap_file = os.fdopen(cap_r, 'rb', buffering=0)
+            play_file = os.fdopen(play_w, 'wb', buffering=0)
+            files.extend((cap_file, play_file))
+            raw_fds.extend((cap_w, play_r))
+            return (_FakeProc(stdout=cap_file), _FakeProc(stdin=play_file))
+
+        old_cap, old_play = proc_pair(old_cap_r, old_cap_w,
+                                      old_play_r, old_play_w)
+        new_cap, new_play = proc_pair(new_cap_r, new_cap_w,
+                                      new_play_r, new_play_w)
+        old_fd = old_cap.stdout.fileno()
+        entered_old = threading.Event()
+        release_old = threading.Event()
+        real_select = select.select
+
+        def selective_select(r, w, x, timeout):
+            if r and r[0] == old_fd:
+                entered_old.set()
+                release_old.wait(2.0)
+                return ([], [], [])
+            return real_select(r, w, x, timeout)
+
+        try:
+            with mock.patch.object(mic_mod, 'create_null_sink',
+                                   side_effect=[101, 202]), \
+                    mock.patch.object(b, '_spawn_playback',
+                                      side_effect=[old_play, new_play]), \
+                    mock.patch.object(b, '_spawn_capture',
+                                      side_effect=[(old_cap, 'pwcat'),
+                                                   (new_cap, 'pwcat')]), \
+                    mock.patch.object(mic_mod, 'destroy_pw_node') as destroy, \
+                    mock.patch.object(mic_mod.select, 'select',
+                                      side_effect=selective_select), \
+                    mock.patch.object(mic_mod, 'STOP_JOIN_TIMEOUT', 0.05):
+                b.start()
+                old_thread = b._thread
+                old_stop = b._stop
+                self.assertTrue(entered_old.wait(1.0))
+                b.stop()
+                self.assertTrue(old_stop.is_set())
+                self.assertFalse(b.status()['active'])
+                self.assertIsNone(b._sink_node_id)
+                destroy.assert_any_call(101)
+                self.assertTrue(old_thread.is_alive())
+
+                b.start()
+                new_thread = b._thread
+                self.assertIsNot(new_thread, old_thread)
+                self.assertTrue(b.status()['active'])
+                self.assertEqual(b._sink_node_id, 202)
+                self.assertIs(b._cap, new_cap)
+                self.assertIs(b._play, new_play)
+                self.assertIsNot(b._stop, old_stop)
+
+                release_old.set()
+                old_thread.join(timeout=2.0)
+                self.assertFalse(old_thread.is_alive())
+                self.assertEqual(b._sink_node_id, 202)
+                self.assertIs(b._cap, new_cap)
+                self.assertIs(b._play, new_play)
+                self.assertTrue(b.status()['active'])
+                self.assertNotIn(mock.call(202), destroy.call_args_list)
+                self.assertFalse(new_cap.terminated)
+                self.assertFalse(new_play.terminated)
+                self.assertIsNone(b.status()['error'])
+
+                b.stop()
+                self.assertIn(mock.call(202), destroy.call_args_list)
+                self.assertFalse(b.status()['active'])
+        finally:
+            release_old.set()
+            try:
+                b._stop.set()
+            except Exception:
+                pass
+            for f in files:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            for fd in raw_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+class MicConcurrencyTests(unittest.TestCase):
+    def test_concurrent_parameter_updates_stay_finite(self):
+        dn = MicDenoise(strength=0.5, enabled=True, threshold_db=-45.0)
+        stop = threading.Event()
+        errors = []
+
+        def updater():
+            try:
+                i = 0
+                while not stop.is_set():
+                    dn.set_enabled(bool(i % 2))
+                    dn.set_strength((i % 10) / 10.0)
+                    dn.set_threshold_db(-80.0 if i % 3 == 0 else -45.0)
+                    i += 1
+                    time.sleep(0.001)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t = threading.Thread(target=updater, daemon=True)
+        t.start()
+        rng = np.random.default_rng(4)
+        try:
+            for _ in range(40):
+                x = rng.normal(0.0, 0.2, 480).astype(np.float32)
+                y = dn.process(x)
+                self.assertEqual(y.shape, x.shape)
+                self.assertTrue(np.all(np.isfinite(y)))
+                self.assertGreaterEqual(float(np.min(y)), -1.0)
+                self.assertLessEqual(float(np.max(y)), 1.0)
+                time.sleep(0.001)
+        finally:
+            stop.set()
+            t.join(timeout=1.0)
+        self.assertEqual(errors, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

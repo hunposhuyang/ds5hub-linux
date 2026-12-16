@@ -127,6 +127,21 @@ class MicGateTests(unittest.TestCase):
         self.assertLess(_rms(y_muted[3 * len(y_muted) // 4:]),
                         0.01 * rms_in)
 
+    def test_gate_disabled_only_at_minus_80_boundary(self):
+        self.assertFalse(MicDenoise(threshold_db=-80.0).gate_enabled)
+        self.assertTrue(MicDenoise(threshold_db=-79.0).gate_enabled)
+        self.assertTrue(MicDenoise(threshold_db=-38.0).gate_enabled)
+        self.assertTrue(MicDenoise(
+            threshold_db=np.nextafter(-80.0, 0.0)).gate_enabled)
+        dn = MicDenoise(threshold_db=-80.0)
+        dn.set_threshold_db(-79.0)
+        self.assertTrue(dn.gate_enabled)
+        dn.set_threshold_db(-80.0)
+        self.assertFalse(dn.gate_enabled)
+        dn.set_threshold_db(-80.0001)
+        self.assertEqual(dn.threshold_db, -80.0)
+        self.assertFalse(dn.gate_enabled)
+
     def test_threshold_api_clamps_and_disables(self):
         dn = MicDenoise()
         self.assertEqual(dn.threshold_db, -38.0)
@@ -139,6 +154,49 @@ class MicGateTests(unittest.TestCase):
         dn.set_threshold_db(50.0)
         self.assertEqual(dn.threshold_db, -10.0)
         self.assertTrue(dn.gate_enabled)
+
+    def test_gate_applies_to_raw_input_when_denoise_disabled(self):
+        rng = np.random.default_rng(17)
+        noise_level = 10.0 ** (-60.0 / 20.0)
+        noise = rng.normal(0.0, noise_level, SR).astype(np.float32)
+        dn = MicDenoise(strength=0.5, enabled=False, threshold_db=-45.0)
+        y_noise = _run(dn, noise)
+        self.assertTrue(np.all(np.isfinite(y_noise)))
+        reduction_db = 20.0 * np.log10(
+            (_rms(noise) + 1e-15) / (_rms(y_noise[SR // 2:]) + 1e-15))
+        self.assertGreater(reduction_db, 40.0)
+        self.assertFalse(dn._gate_open)
+
+        tone = _tone(0.5, freq=1000.0, dbfs_rms=-20.0)
+        y_tone = _run(dn, tone)
+        self.assertTrue(dn._gate_open)
+        window = y_tone[int(0.030 * SR):int(0.060 * SR)]
+        self.assertGreater(_rms(window), 0.5 * _rms(tone))
+        self.assertGreater(_rms(window), 0.02)
+
+    def test_denoise_disabled_gate_disabled_is_passthrough(self):
+        rng = np.random.default_rng(19)
+        x = rng.normal(0.0, 0.1, 1000).astype(np.float32)
+        dn = MicDenoise(enabled=False, threshold_db=-80.0)
+        y = dn.process(x)
+        np.testing.assert_array_equal(y, x)
+
+    def test_toggle_denoise_preserves_open_gate_state(self):
+        tone = _tone(0.4, freq=1000.0, dbfs_rms=-20.0)
+        dn = MicDenoise(strength=0.5, enabled=True, threshold_db=-45.0)
+        _run(dn, tone[:int(0.2 * SR)])
+        self.assertTrue(dn._gate_open)
+        dn.set_enabled(False)
+        self.assertTrue(dn._gate_open)
+        y = _run(dn, tone)
+        self.assertTrue(dn._gate_open)
+        self.assertGreater(_rms(y[1000:]), 0.5 * _rms(tone))
+        self.assertGreater(dn._gate_gain, 0.99)
+        dn.set_enabled(True)
+        self.assertTrue(dn._gate_open)
+        y2 = _run(dn, tone)
+        self.assertTrue(np.all(np.isfinite(y2)))
+        self.assertTrue(dn._gate_open)
 
     def test_gate_disabled_at_minus_80_behaves_like_original(self):
         rng = np.random.default_rng(5)

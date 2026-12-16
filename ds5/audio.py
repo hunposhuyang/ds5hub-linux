@@ -934,18 +934,18 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0):
         desc_part = f' node.description="{safe}"'
     position = 'FL FR' if int(channels) == 2 else ' '.join(
         ['FL', 'FR'] + [f'AUX{i}' for i in range(int(channels) - 2)])
-    cmd = (
-        'create-node adapter { '
-        'factory.name=support.null-audio-sink '
+    props = (
+        '{ factory.name=support.null-audio-sink '
         f'node.name={name} '
         'media.class=Audio/Sink '
         f'audio.position=[{position}]'
         f'{desc_part} '
-        'object.linger=true }\nquit\n'
+        'object.linger=true }'
     )
     try:
-        p = subprocess.run(['pw-cli'], input=cmd, text=True,
-                           capture_output=True, timeout=timeout + 2.0)
+        p = subprocess.run(['pw-cli', 'create-node', 'adapter', props],
+                           text=True, capture_output=True,
+                           timeout=timeout + 2.0)
     except FileNotFoundError as exc:
         raise AudioError('pw-cli not found; cannot create virtual sink') from exc
     except subprocess.TimeoutExpired as exc:

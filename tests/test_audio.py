@@ -10,7 +10,9 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
+import uuid
 from unittest import mock
 
 import numpy as np
@@ -100,7 +102,7 @@ class MicDenoiseTests(unittest.TestCase):
     def test_bypass_and_control(self):
         rng = np.random.default_rng(3)
         x = rng.normal(0.0, 0.1, 1000).astype(np.float32)
-        dn = MicDenoise()
+        dn = MicDenoise(threshold_db=-80.0)
         dn.set_enabled(False)
         y = dn.process(x)
         np.testing.assert_array_equal(y, x)
@@ -375,6 +377,45 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(eps['sources'][1]['is_monitor'])
 
 
+class NullSinkHelperTests(unittest.TestCase):
+    def test_create_null_sink_replaces_stale_and_returns_node_id(self):
+        with mock.patch.object(audio, 'pw_node_id_by_name',
+                               side_effect=[55, 77]) as find, \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy, \
+                mock.patch.object(
+                    audio.subprocess, 'run',
+                    return_value=mock.Mock(returncode=0, stdout='',
+                                           stderr='')), \
+                mock.patch.object(
+                    audio, '_run_cmd',
+                    return_value=(0, '1\tds5-test\tsink\n', '')):
+            node_id = audio.create_null_sink('ds5-test', description='desc',
+                                             channels=2, timeout=0.5)
+        self.assertEqual(node_id, 77)
+        destroy.assert_called_once_with(55, timeout=0.5)
+        self.assertEqual(find.call_args_list[0],
+                         mock.call('ds5-test', timeout=0.5))
+
+    def test_create_null_sink_failure_destroys_created_node(self):
+        calls = []
+
+        def lookup(name, timeout=3.0):
+            calls.append(name)
+            return None if len(calls) == 1 else 66
+
+        with mock.patch.object(audio, 'pw_node_id_by_name',
+                               side_effect=lookup), \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy, \
+                mock.patch.object(
+                    audio.subprocess, 'run',
+                    return_value=mock.Mock(returncode=0, stdout='',
+                                           stderr='')), \
+                mock.patch.object(audio, '_run_cmd', return_value=(0, '', '')):
+            with self.assertRaises(AudioError):
+                audio.create_null_sink('ds5-test', timeout=0.05)
+        destroy.assert_called_once_with(66, timeout=0.05)
+
+
 class MicBridgeDegradeTests(unittest.TestCase):
     def test_start_raises_without_source_and_stop_is_safe(self):
         b = MicBridge(source=None)
@@ -388,6 +429,63 @@ class MicBridgeDegradeTests(unittest.TestCase):
         self.assertIn('source', st)
         self.assertIn('sink', st)
         self.assertIn('level', st)
+
+
+class MicBridgeCleanupTests(unittest.TestCase):
+    def test_stop_destroys_owned_sink_and_is_idempotent(self):
+        b = MicBridge(source='fake')
+        b._sink_node_id = 4242
+        with mock.patch.object(mic, 'destroy_pw_node') as destroy:
+            b.stop()
+            b.stop()
+        destroy.assert_called_once_with(4242)
+        self.assertIsNone(b._sink_node_id)
+
+    def test_pump_unexpected_exit_destroys_sink_and_processes(self):
+        import threading
+        b = MicBridge(source='fake')
+        b._sink_node_id = 77
+        rfd, wfd = os.pipe()
+        os.close(wfd)
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+
+        class FakeProc:
+            def __init__(self, stdout=None):
+                self.stdout = stdout
+                self.stdin = None
+                self.returncode = None
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = 0
+
+            def kill(self):
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                return self.returncode or 0
+
+        cap = FakeProc(stdout=read_file)
+        play = FakeProc()
+        b._cap = cap
+        b._play = play
+        b._denoise = b.denoise
+        b._thread = threading.current_thread()
+        with mock.patch.object(mic, 'destroy_pw_node') as destroy:
+            b._pump()
+        destroy.assert_called_once_with(77)
+        self.assertIsNone(b._sink_node_id)
+        self.assertIsNone(b._cap)
+        self.assertIsNone(b._play)
+        self.assertFalse(b._active)
+        try:
+            read_file.close()
+        except Exception:
+            pass
 
 
 @unittest.skipUnless(LIVE_CARD is not None, 'DualSense ALSA card not connected')
@@ -412,7 +510,7 @@ class LiveAlsaTests(unittest.TestCase):
                      'PipeWire runtime tools not available')
 class VirtualSinkTests(unittest.TestCase):
     def test_create_null_sink_and_cleanup(self):
-        name = 'ds5-mic-dn-test'
+        name = f'ds5-mic-dn-test-{os.getpid()}-{uuid.uuid4().hex[:8]}'
         node_id = None
         try:
             node_id = audio.create_null_sink(name, channels=2)
@@ -422,9 +520,20 @@ class VirtualSinkTests(unittest.TestCase):
         finally:
             if node_id is not None:
                 audio.destroy_pw_node(node_id)
-        rc, out, _ = audio._run_cmd(['pactl', 'list', 'short', 'sources'])
+            leftover = audio.pw_node_id_by_name(name)
+            if leftover is not None:
+                audio.destroy_pw_node(leftover)
+        deadline = time.monotonic() + 2.0
+        out = ''
+        rc = 0
+        while time.monotonic() < deadline:
+            rc, out, _ = audio._run_cmd(['pactl', 'list', 'short', 'sources'])
+            if rc != 0 or name + '.monitor' not in out:
+                break
+            time.sleep(0.02)
         if rc == 0:
             self.assertNotIn(name + '.monitor', out)
+        self.assertIsNone(audio.pw_node_id_by_name(name))
 
 
 if __name__ == '__main__':

@@ -15,10 +15,9 @@ The real device exposes four interfaces:
 from __future__ import annotations
 
 import json
-import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 VID = 0x054C
 PID = 0x0CE6
@@ -62,24 +61,12 @@ class Endpoint:
     raw: bytes = b""
 
     @property
-    def number(self) -> int:
-        return self.address & 0x0F
-
-    @property
-    def is_in(self) -> bool:
-        return bool(self.address & 0x80)
-
-    @property
     def transfer_type(self) -> int:
         return self.attributes & 0x03
 
     @property
     def is_isochronous(self) -> bool:
         return self.transfer_type == 0x01
-
-    @property
-    def is_interrupt(self) -> bool:
-        return self.transfer_type == 0x03
 
 
 @dataclass
@@ -139,13 +126,6 @@ class ParsedConfiguration:
         for item in self.interfaces:
             if item.number == number:
                 return item
-        return None
-
-    def find_endpoint(self, address: int) -> Endpoint | None:
-        for item in self.interfaces:
-            for ep in item.endpoints:
-                if ep.address == address:
-                    return ep
         return None
 
 
@@ -526,27 +506,6 @@ def capture_real(
         ) from exc
 
 
-def save_descriptors(data: dict[str, Any], path: str | Path = DEFAULT_JSON_PATH) -> Path:
-    """Save a captured descriptor dict to JSON."""
-    path = Path(path)
-    payload: dict[str, Any] = {
-        "format": 1,
-        "vid": f"{VID:04x}",
-        "pid": f"{PID:04x}",
-        "device_descriptor": bytes(data["device_descriptor"]).hex(),
-        "configuration_descriptor": bytes(data["configuration_descriptor"]).hex(),
-        "hid_report_descriptor": bytes(data["hid_report_descriptor"]).hex(),
-        "strings": {
-            "manufacturer": data.get("strings", {}).get("manufacturer", FALLBACK_MANUFACTURER),
-            "product": data.get("strings", {}).get("product", FALLBACK_PRODUCT),
-            "serial": data.get("strings", {}).get("serial", FALLBACK_SERIAL),
-        },
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return path
-
-
 def load_descriptors(path: str | Path = DEFAULT_JSON_PATH) -> dict[str, Any]:
     """Load descriptors from the committed JSON capture and validate them."""
     path = Path(path)
@@ -645,39 +604,3 @@ def serve_get_descriptor(
     if desc_type == DT_BOS:
         return None
     return None
-
-
-def configuration_summary(data: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Convenience parsed summary used by the dump tool and server device info."""
-    if data is None:
-        data = load_descriptors()
-    parsed = parse_configuration(data["configuration_descriptor"])
-    return {
-        "total_length": parsed.total_length,
-        "num_interfaces": parsed.num_interfaces,
-        "configuration_value": parsed.configuration_value,
-        "interfaces": [
-            {
-                "number": iface.number,
-                "class": iface.interface_class,
-                "subclass": iface.sub_class,
-                "protocol": iface.protocol,
-                "alternates": [
-                    {
-                        "alternate": alt.alternate,
-                        "endpoints": [
-                            {
-                                "address": ep.address,
-                                "attributes": ep.attributes,
-                                "max_packet_size": ep.max_packet_size,
-                                "interval": ep.interval,
-                            }
-                            for ep in alt.endpoints
-                        ],
-                    }
-                    for alt in iface.alternates
-                ],
-            }
-            for iface in parsed.interfaces
-        ],
-    }

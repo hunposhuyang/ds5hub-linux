@@ -29,10 +29,16 @@ def mic_control_report(seq: int, enable: bool) -> bytes:
 
 
 class MicStream:
-    """Opus mic packets -> 48 kHz mono int16 ring with a small playout buffer."""
+    """Opus mic packets -> 48 kHz mono int16 ring with an adaptive jitter buffer."""
 
-    PREBUFFER = 2400       # 50 ms
-    MAX_BUFFER = 9600      # 200 ms
+    PREBUFFER = 720         # 15 ms initial playout target
+    MIN_PREBUFFER = 480     # 10 ms
+    MAX_PREBUFFER = 2400    # 50 ms
+    UNDERRUN_STEP = 240     # +5 ms on underrun
+    RECOVERY_STEP = 120     # -2.5 ms after a stable interval
+    RECOVERY_PACKETS = 50   # ~0.5 s of stable packets per recovery step
+    MAX_BUFFER = 4800       # 100 ms hard limit
+    FADE_FRAMES = 48        # 1 ms edge fade on underrun/resume
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -40,21 +46,39 @@ class MicStream:
         self._buf = np.zeros(0, dtype=np.int16)
         self._last_counter = None
         self._playing = False
+        self._target = self.PREBUFFER
+        self._stable_packets = 0
+        self._fade_in = False
         self.packets = 0
         self.lost = 0
         self.underruns = 0
+        self.dropped = 0
         self.last_packet_at = 0.0
         self.peak = 0.0
         self.pcm_peak = 0.0
+
+    @property
+    def target_frames(self):
+        with self._lock:
+            return self._target
+
+    @property
+    def buffered_frames(self):
+        with self._lock:
+            return int(self._buf.size)
 
     def reset(self):
         with self._lock:
             self._buf = np.zeros(0, dtype=np.int16)
             self._last_counter = None
             self._playing = False
+            self._target = self.PREBUFFER
+            self._stable_packets = 0
+            self._fade_in = False
             self.packets = 0
             self.lost = 0
             self.underruns = 0
+            self.dropped = 0
 
     def _decode(self, packet: bytes):
         if self._decoder is None:
@@ -93,23 +117,57 @@ class MicStream:
                 excess = self._buf.size - self.MAX_BUFFER
                 if excess > 0:
                     self._buf = self._buf[excess:]
+                    self.dropped += int(excess)
             self.packets += 1
             self.last_packet_at = time.monotonic()
+            self._stable_packets += 1
+            if self._stable_packets >= self.RECOVERY_PACKETS:
+                self._stable_packets = 0
+                if self._target > self.MIN_PREBUFFER:
+                    self._target = max(self.MIN_PREBUFFER,
+                                       self._target - self.RECOVERY_STEP)
+
+    def _fade_edges(self, arr: np.ndarray, fade_in: bool) -> np.ndarray:
+        count = min(int(arr.size), self.FADE_FRAMES)
+        if count <= 1:
+            return arr
+        ramp = np.linspace(0.0, 1.0, count, dtype=np.float32) if fade_in \
+            else np.linspace(1.0, 0.0, count, dtype=np.float32)
+        out = arr.copy()
+        if fade_in:
+            out[:count] = np.rint(out[:count].astype(np.float32) * ramp).astype(np.int16)
+        else:
+            out[-count:] = np.rint(out[-count:].astype(np.float32) * ramp).astype(np.int16)
+        return out
 
     def read(self, n: int) -> np.ndarray:
         n = int(n)
+        if n <= 0:
+            return np.zeros(0, dtype=np.int16)
         with self._lock:
-            if not self._playing and self._buf.size < self.PREBUFFER:
-                return np.zeros(n, dtype=np.int16)
-            self._playing = True
-            out = self._buf[:n]
+            resuming = False
+            if not self._playing:
+                if self._buf.size < self._target:
+                    return np.zeros(n, dtype=np.int16)
+                self._playing = True
+                resuming = self._fade_in
+                self._fade_in = False
+            out = self._buf[:n].copy()
             self._buf = self._buf[n:]
             if out.size < n:
                 self._playing = False
+                self._fade_in = True
                 self.underruns += 1
+                self._stable_packets = 0
+                self._target = min(self.MAX_PREBUFFER,
+                                   self._target + self.UNDERRUN_STEP)
+                if out.size:
+                    out = self._fade_edges(out, False)
                 pad = np.zeros(n - out.size, dtype=np.int16)
                 out = np.concatenate((out, pad)) if out.size else pad
-            return out.copy()
+            elif resuming:
+                out = self._fade_edges(out, True)
+            return out
 
     def has_signal(self, window=0.5) -> bool:
         return (time.monotonic() - self.last_packet_at) < window
