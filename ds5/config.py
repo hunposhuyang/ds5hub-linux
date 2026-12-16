@@ -8,17 +8,18 @@ DEFAULTS = {
     # transport
     'connection': 'auto',            # auto | usb | bt
     'bridge_auto': True,             # manage the Bluetooth -> virtual USB bridge inside the app
-    # haptics
+    # haptics: only the system-audio -> grip DSP synthesis; native game
+    # vibration / native audio haptics on the controller are unaffected
     'haptics_enabled': True,
     # speaker (hardware route/volume; audio follows the system output device)
     'speaker_enabled': True,
-    'speaker_volume': 70,              # 0..100
-    'speaker_preamp': 4,               # 0..7
+    'speaker_volume': 70,              # percent 0..100 (not dB), maps to hardware volume
+    'speaker_preamp': 4,               # hardware step 0..7 (audio_control2 bits 0-2, not %/dB)
     'speaker_output': '扬声器',        # 扬声器 | 耳机
     # mic
     'mic_denoise': True,
-    'mic_denoise_strength': 0.6,       # 0..1
-    'mic_gate_threshold_db': -38.0,    # dBFS, -80 disables the gate
+    'mic_denoise_strength': 0.6,       # dimensionless 0..1 (not %/dB)
+    'mic_gate_threshold_db': -38.0,    # dBFS -80..-10; -80 disables the gate
 }
 
 CONFIG_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'dualsense-linux')

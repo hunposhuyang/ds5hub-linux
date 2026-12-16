@@ -1,4 +1,6 @@
 """GTK4 / libadwaita control panel for the DualSense toolkit."""
+import math
+
 import gi
 
 gi.require_version('Gtk', '4.0')
@@ -11,27 +13,151 @@ from ds5.engine import Engine  # noqa: E402
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
 
 
-def _scale_row(title, config, key, lo, hi, step, fmt='%.2f'):
-    row = Adw.ActionRow(title=title)
+def _format_number(value, decimals):
+    if decimals <= 0:
+        return str(int(round(float(value))))
+    return f'{float(value):.{decimals}f}'
+
+
+def _parse_number(text, decimals):
+    """Parse a user-typed number, tolerating a trailing unit suffix."""
+    s = (text or '').strip().lower()
+    for suffix in ('dbfs', 'db', '%'):
+        if s.endswith(suffix):
+            s = s[:-len(suffix)].strip()
+            break
+    if not s:
+        return None
+    try:
+        value = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    return round(value, decimals) if decimals > 0 else int(round(value))
+
+
+def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
+                 unit='', on_change=None):
+    """ActionRow with slider, +/- buttons and an Enter-to-apply value entry.
+
+    The entry is the authoritative display of the current value and unit;
+    the slider keeps drag control, the buttons nudge by one step.
+    """
+    row = Adw.ActionRow(title=title, subtitle=subtitle)
+    row.set_title_lines(0)
+    row.set_subtitle_lines(0)
+
+    def coerce(value):
+        value = max(float(lo), min(float(hi), float(value)))
+        if decimals <= 0:
+            return int(round(value))
+        return round(value, decimals)
+
+    current = coerce(config.get(key))
+
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.set_valign(Gtk.Align.CENTER)
+
+    step_text = _format_number(step, 0 if float(step).is_integer() else 2)
+    minus = Gtk.Button(label='−')
+    minus.set_valign(Gtk.Align.CENTER)
+    minus.set_focus_on_click(False)
+    minus.set_tooltip_text(f'减少 {step_text}{unit}')
+
     scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
     scale.set_hexpand(True)
     scale.set_valign(Gtk.Align.CENTER)
-    scale.set_size_request(240, -1)
-    scale.set_digits(0 if step >= 1 else 2)
-    scale.set_format_value_func(lambda _s, v, _f=fmt: _f % v)
-    scale.set_value(float(config.get(key)))
+    scale.set_size_request(200, -1)
+    scale.set_digits(max(0, decimals))
+    scale.set_draw_value(False)
+    scale.set_value(current)
 
-    def on_change(_s):
-        val = _s.get_value()
-        config.set(key, int(round(val)) if step >= 1 else val)
+    plus = Gtk.Button(label='+')
+    plus.set_valign(Gtk.Align.CENTER)
+    plus.set_focus_on_click(False)
+    plus.set_tooltip_text(f'增加 {step_text}{unit}')
 
-    scale.connect('value-changed', on_change)
-    row.add_suffix(scale)
+    entry = Gtk.Entry()
+    entry.set_width_chars(7)
+    entry.set_max_width_chars(8)
+    entry.set_alignment(1.0)
+    entry.set_valign(Gtk.Align.CENTER)
+    entry.set_text(_format_number(current, decimals))
+    lo_text = _format_number(lo, decimals)
+    hi_text = _format_number(hi, decimals)
+    suffix = f' {unit}' if unit else ''
+    entry.set_tooltip_text(
+        f'输入数值后按 Enter 应用（范围 {lo_text}–{hi_text}{suffix}）')
+
+    box.append(minus)
+    box.append(scale)
+    box.append(plus)
+    box.append(entry)
+    if unit:
+        unit_label = Gtk.Label(label=unit)
+        unit_label.add_css_class('dim-label')
+        unit_label.set_valign(Gtk.Align.CENTER)
+        box.append(unit_label)
+    row.add_suffix(box)
+
+    syncing = False
+
+    def update_aux():
+        entry.set_text(_format_number(current, decimals))
+        minus.set_sensitive(current > lo)
+        plus.set_sensitive(current < hi)
+
+    def apply(value, from_scale=False):
+        nonlocal current, syncing
+        value = coerce(value)
+        changed = value != current
+        current = value
+        if from_scale:
+            update_aux()
+        else:
+            syncing = True
+            scale.set_value(current)
+            syncing = False
+            update_aux()
+        if changed:
+            config.set(key, current)
+            if on_change:
+                on_change()
+
+    def on_scale(_scale):
+        if syncing:
+            return
+        apply(_scale.get_value(), from_scale=True)
+
+    def on_activate(_entry):
+        parsed = _parse_number(entry.get_text(), decimals)
+        if parsed is None:
+            entry.set_text(_format_number(current, decimals))
+            return
+        apply(parsed)
+
+    def on_focus_leave(*_args):
+        # Enter applies; leaving the field without Enter restores the
+        # last applied value so the entry never disagrees with config.
+        entry.set_text(_format_number(current, decimals))
+
+    minus.connect('clicked', lambda *_: apply(current - step))
+    plus.connect('clicked', lambda *_: apply(current + step))
+    scale.connect('value-changed', on_scale)
+    entry.connect('activate', on_activate)
+    focus = Gtk.EventControllerFocus()
+    focus.connect('leave', on_focus_leave)
+    entry.add_controller(focus)
+    minus.set_sensitive(current > lo)
+    plus.set_sensitive(current < hi)
     return row
 
 
 def _switch_row(title, subtitle, config, key, on_change=None):
     row = Adw.SwitchRow(title=title, subtitle=subtitle)
+    row.set_title_lines(0)
+    row.set_subtitle_lines(0)
     row.set_active(bool(config.get(key)))
 
     def handler(_r, _state):
@@ -43,8 +169,11 @@ def _switch_row(title, subtitle, config, key, on_change=None):
     return row
 
 
-def _combo_row(title, config, key, choices, on_change=None):
-    row = Adw.ComboRow(title=title, model=Gtk.StringList.new(list(choices)))
+def _combo_row(title, subtitle, config, key, choices, on_change=None):
+    row = Adw.ComboRow(title=title, subtitle=subtitle,
+                       model=Gtk.StringList.new(list(choices)))
+    row.set_title_lines(0)
+    row.set_subtitle_lines(0)
     try:
         idx = list(choices).index(config.get(key))
     except ValueError:
@@ -65,7 +194,7 @@ class MainWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title='DualSense')
         self.config = config
         self.engine = engine
-        self.set_default_size(900, 720)
+        self.set_default_size(980, 780)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -118,10 +247,23 @@ class MainWindow(Adw.ApplicationWindow):
         g.add(self.lbl_mic)
 
         g2 = self._group(page, '开关')
-        g2.add(_switch_row('音频触觉', '系统音频实时合成到手柄握把', self.config, 'haptics_enabled', self._apply))
-        g2.add(_switch_row('手柄扬声器', '把系统声音送到手柄喇叭', self.config, 'speaker_enabled', self._apply))
-        g2.add(_switch_row('麦克风降噪', '关闭后虚拟麦克风直通，静音门仍按阈值生效', self.config, 'mic_denoise', self._apply))
-        g2.add(_switch_row('蓝牙自动桥接', '蓝牙手柄自动虚拟成 USB 手柄（虚拟卡/虚拟麦克风）', self.config, 'bridge_auto'))
+        g2.add(_switch_row(
+            '音频触觉（系统音频 → 握把）',
+            '开启：实时分析系统声音并转化为握把振动。'
+            '关闭：仅关闭系统声音→握把振动合成，不影响手柄原声音频触觉、游戏原生振动等功能。',
+            self.config, 'haptics_enabled', self._apply))
+        g2.add(_switch_row(
+            '手柄扬声器 / 耳机输出',
+            '控制手柄喇叭/耳机硬件输出；关闭时硬件静音，不影响握把触觉。',
+            self.config, 'speaker_enabled', self._apply))
+        g2.add(_switch_row(
+            '麦克风降噪',
+            '开启：高通 + 频谱降噪 + 噪声门；关闭：原始信号直通，噪声门仍按阈值生效。',
+            self.config, 'mic_denoise', self._apply))
+        g2.add(_switch_row(
+            '蓝牙自动桥接',
+            '蓝牙手柄自动虚拟成 USB 手柄（含虚拟声卡/麦克风）。',
+            self.config, 'bridge_auto'))
 
         GLib.timeout_add(300, self._update_status)
         return page
@@ -138,7 +280,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_batt.set_subtitle(f'{bat}%' if bat is not None else '-')
         parts = []
         parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
-        parts.append('触觉引擎: ' + ('运行' if st.get('haptics') else '停止'))
+        parts.append('触觉管线: ' + ('运行' if st.get('haptics') else '停止'))
+        parts.append('音频→触觉合成: ' + (
+            '开' if self.config.get('haptics_enabled') else '关'))
         if st.get('error'):
             parts.append('错误: ' + str(st['error']))
         self.lbl_audio.set_subtitle(' · '.join(parts))
@@ -160,7 +304,7 @@ class MainWindow(Adw.ApplicationWindow):
             mic_parts.append('降噪: ' + ('开' if st.get('mic_denoise') else '关'))
             if st.get('mic_gate'):
                 mic_parts.append(
-                    '门控: %.0f dBFS' % float(st.get('mic_gate_threshold_db', -80.0)))
+                    '门控: %g dBFS' % float(st.get('mic_gate_threshold_db', -80.0)))
             else:
                 mic_parts.append('门控: 关')
             mic_parts.append('电平: %.3f' % float(st.get('mic_level', 0.0)))
@@ -177,19 +321,47 @@ class MainWindow(Adw.ApplicationWindow):
         page = self._page()
         g = self._group(
             page, '手柄扬声器',
-            '系统输出设备选「DualSense」时手柄喇叭和握把发声；选其他输出设备时手柄喇叭静音（握把触觉照常）。')
-        g.add(_switch_row('启用硬件输出', None, self.config, 'speaker_enabled', self._apply))
-        g.add(_combo_row('输出', self.config, 'speaker_output', SPEAKER_OUTPUTS, self._apply))
-        g.add(_scale_row('音量', self.config, 'speaker_volume', 0, 100, 1, fmt='%d'))
-        g.add(_scale_row('前置增益 preamp', self.config, 'speaker_preamp', 0, 7, 1, fmt='%d'))
+            '单位：音量为百分比（%），前置增益为硬件档位（0–7），均不是 dB；与系统音量独立相乘。')
+        g.add(_switch_row(
+            '启用硬件输出',
+            '关闭时扬声器和耳机硬件音量置 0（静音），不影响握把触觉。',
+            self.config, 'speaker_enabled', self._apply))
+        g.add(_combo_row(
+            '输出通路',
+            '扬声器 = 手柄内置喇叭；耳机 = 3.5 mm 耳机口。',
+            self.config, 'speaker_output', SPEAKER_OUTPUTS, self._apply))
+        g.add(_numeric_row(
+            '音量（%）',
+            '百分比（0–100%，不是 dB），线性映射到手柄硬件音量寄存器；0% 静音。',
+            self.config, 'speaker_volume', 0, 100, 1, decimals=0, unit='%',
+            on_change=self._apply))
+        g.add(_numeric_row(
+            '前置增益 preamp（硬件档位 0–7）',
+            '硬件档位 0–7（不是 % 也不是 dB），写入 audio_control2；档位 2 = +6 dB，仅作用于扬声器。',
+            self.config, 'speaker_preamp', 0, 7, 1, decimals=0, unit='档',
+            on_change=self._apply))
         return page
 
     def _page_mic(self):
         page = self._page()
-        g = self._group(page, '麦克风', '虚拟源 ds5-mic-dn.monitor')
-        g.add(_switch_row('降噪', '关闭后直通，静音门独立生效', self.config, 'mic_denoise', self._apply))
-        g.add(_scale_row('降噪强度', self.config, 'mic_denoise_strength', 0.0, 1.0, 0.05))
-        g.add(_scale_row('静音阈值 dBFS（-80 关闭噪声门）', self.config, 'mic_gate_threshold_db', -80.0, -10.0, 1.0, fmt='%d'))
+        g = self._group(
+            page, '麦克风',
+            '处理链：手柄麦克风 → 80 Hz 高通 → 频谱降噪 → 噪声门 → 虚拟麦克风 ds5-mic-dn.monitor。')
+        g.add(_switch_row(
+            '降噪',
+            '开启：高通 + 频谱降噪 + 噪声门；关闭：原始信号直通，噪声门仍按下方阈值生效。',
+            self.config, 'mic_denoise', self._apply))
+        g.add(_numeric_row(
+            '降噪强度（0–1，无量纲）',
+            '无量纲强度 0–1（不是 % 也不是 dB）。原理：实时频谱降噪，跟踪各频点噪声并衰减；'
+            '强度越大底噪压得越干净，但弱语音损失越多。',
+            self.config, 'mic_denoise_strength', 0.0, 1.0, 0.05, decimals=2,
+            on_change=self._apply))
+        g.add(_numeric_row(
+            '静音阈值（dBFS）',
+            '单位 dBFS（−80 至 −10；−80 关闭噪声门）。输入低于阈值并保持约 150 ms 后静音门关闭。',
+            self.config, 'mic_gate_threshold_db', -80.0, -10.0, 1.0,
+            decimals=1, unit='dBFS', on_change=self._apply))
         return page
 
 
