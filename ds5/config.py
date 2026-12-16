@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import tempfile
 import threading
 
 DEFAULTS = {
@@ -21,6 +22,8 @@ DEFAULTS = {
     'mic_rnnoise': True,               # independent RNNoise stage (librnnoise)
     'mic_denoise_strength': 0.6,       # dimensionless 0..1 (not %/dB)
     'mic_gate_threshold_db': -38.0,    # dBFS -80..-10; -80 disables the gate
+    # ui: closing the window hides it to the tray and keeps running in background
+    'minimize_to_tray': False,
 }
 
 CONFIG_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'dualsense-linux')
@@ -46,12 +49,22 @@ class Config:
             pass
 
     def save(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + '.tmp'
+        target = os.path.abspath(self.path)
+        directory = os.path.dirname(target)
+        os.makedirs(directory, exist_ok=True)
         with self.lock:
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
+            fd, tmp = tempfile.mkstemp(
+                prefix='.dualsense-config-', suffix='.tmp', dir=directory)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def get(self, key, default=None):
         with self.lock:

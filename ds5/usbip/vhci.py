@@ -62,9 +62,12 @@ def _require_vhci_dir(vhci_root: str | Path = DEFAULT_VHCI_ROOT) -> Path:
     return root
 
 
-def _write_sysfs(path: Path, text: str) -> None:
+def _write_sysfs(root: Path, name: str, text: str) -> None:
+    if name not in ("attach", "detach"):
+        raise ValueError(f"unsupported vhci attribute: {name}")
+    path = Path(root) / name
     try:
-        with open(path, "w", encoding="ascii") as handle:
+        with path.open("w", encoding="ascii") as handle:
             handle.write(text)
             handle.flush()
     except PermissionError as exc:
@@ -211,14 +214,15 @@ def attach(
             # Current Linux vhci-hcd: <port> <sockfd> <devid> <speed> decimal,
             # speed is enum usb_device_speed (3 = high speed).
             _write_sysfs(
-                attach_path,
+                root,
+                "attach",
                 f"{free_port} {sockfd} {devid} {LINUX_USB_SPEED_HIGH}",
             )
             return free_port
 
         # Simplified 3-field form from the toolkit contract: sockfd devid speed
         # (devid in hex, speed 2 = high).
-        _write_sysfs(attach_path, f"{sockfd} 0x{devid:08x} {speed}")
+        _write_sysfs(root, "attach", f"{sockfd} 0x{devid:08x} {speed}")
         return None
     finally:
         # vhci-hcd takes its own reference to the socket during attach.
@@ -252,7 +256,7 @@ def detach(port: int | str, vhci_root: str | Path = DEFAULT_VHCI_ROOT) -> None:
             except RuntimeError:
                 pass
             target = str(resolved) if resolved is not None else value
-    _write_sysfs(detach_path, target)
+    _write_sysfs(root, "detach", target)
 
 
 def run_attach(

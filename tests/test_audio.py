@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -280,9 +281,10 @@ class DiscoveryTests(unittest.TestCase):
             empty_sys = os.path.join(d, 'sound')
             os.makedirs(empty_sys)
             cards_file = os.path.join(d, 'cards')
-            with open(cards_file, 'w') as f:
-                f.write(' 0 [HDMI           ]: HDA-Intel - HDA ATI HDMI\n'
-                        '                      HDA ATI HDMI at 0xdfb20000 irq 130\n')
+            Path(cards_file).write_text(
+                ' 0 [HDMI           ]: HDA-Intel - HDA ATI HDMI\n'
+                '                      HDA ATI HDMI at 0xdfb20000 irq 130\n',
+                encoding='utf-8')
             old_sys, old_cards = audio.SYS_SOUND, audio.PROC_ASOUND_CARDS
             audio.SYS_SOUND = empty_sys
             audio.PROC_ASOUND_CARDS = cards_file
@@ -302,18 +304,17 @@ class DiscoveryTests(unittest.TestCase):
                 card_dir = os.path.join(sys_root, f'card{idx}')
                 dev_dir = os.path.join(card_dir, 'device')
                 os.makedirs(dev_dir)
-                with open(os.path.join(card_dir, 'id'), 'w') as f:
-                    f.write('Controller\n')
-                with open(os.path.join(dev_dir, 'idVendor'), 'w') as f:
-                    f.write('054c\n')
-                with open(os.path.join(dev_dir, 'idProduct'), 'w') as f:
-                    f.write(product + '\n')
+                Path(card_dir, 'id').write_text('Controller\n', encoding='utf-8')
+                Path(dev_dir, 'idVendor').write_text('054c\n', encoding='utf-8')
+                Path(dev_dir, 'idProduct').write_text(
+                    product + '\n', encoding='utf-8')
             cards_file = os.path.join(d, 'cards')
-            with open(cards_file, 'w') as f:
-                f.write(' 4 [Controller     ]: USB-Audio - DualSense Wireless Controller\n'
-                        '                      Sony DualSense Wireless Controller at usb-0000:00:1\n'
-                        ' 6 [Controller     ]: USB-Audio - DualSense Edge Wireless Controller\n'
-                        '                      Sony DualSense Edge Wireless Controller at usb-0000:00:2\n')
+            Path(cards_file).write_text(
+                ' 4 [Controller     ]: USB-Audio - DualSense Wireless Controller\n'
+                '                      Sony DualSense Wireless Controller at usb-0000:00:1\n'
+                ' 6 [Controller     ]: USB-Audio - DualSense Edge Wireless Controller\n'
+                '                      Sony DualSense Edge Wireless Controller at usb-0000:00:2\n',
+                encoding='utf-8')
             old_sys, old_cards = audio.SYS_SOUND, audio.PROC_ASOUND_CARDS
             audio.SYS_SOUND = sys_root
             audio.PROC_ASOUND_CARDS = cards_file
