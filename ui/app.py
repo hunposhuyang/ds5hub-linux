@@ -9,6 +9,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
+from ui.tray import TrayIcon  # noqa: E402
 
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
 MAX_DESC_CHARS = 40
@@ -204,11 +205,13 @@ def _combo_row(title, subtitle, config, key, choices, on_change=None):
 
 
 class MainWindow(Adw.ApplicationWindow):
-    def __init__(self, app, config: Config, engine: Engine):
+    def __init__(self, app, config: Config, engine: Engine, tray=None):
         super().__init__(application=app, title='DualSense')
         self.config = config
         self.engine = engine
+        self.tray = tray
         self.set_default_size(980, 780)
+        self.connect('close-request', self._on_close_request)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -226,6 +229,16 @@ class MainWindow(Adw.ApplicationWindow):
         stack.add_titled_with_icon(self._page_mic(), 'mic', '麦克风', 'audio-input-microphone-symbolic')
 
     # ---------- helpers ----------
+    def _on_close_request(self, *_args):
+        app = self.get_application()
+        if getattr(app, '_quitting', False):
+            return False
+        if (self.config.get('minimize_to_tray')
+                and self.tray is not None and self.tray.available):
+            self.set_visible(False)
+            return True
+        return False
+
     def _page(self):
         page = Adw.PreferencesPage()
         return page
@@ -278,6 +291,10 @@ class MainWindow(Adw.ApplicationWindow):
             '蓝牙自动桥接',
             '蓝牙手柄自动虚拟成 USB 手柄（含虚拟声卡/麦克风）。',
             self.config, 'bridge_auto'))
+        g2.add(_switch_row(
+            '关闭时最小化到托盘',
+            '关闭窗口时隐藏到托盘后台运行。',
+            self.config, 'minimize_to_tray'))
 
         GLib.timeout_add(300, self._update_status)
         return page
@@ -395,16 +412,37 @@ class App(Adw.Application):
         self.config = Config()
         self.engine = Engine(self.config)
         self.win = None
+        self.tray = None
+        self._quitting = False
 
     def do_activate(self):
         if self.win is None:
-            self.win = MainWindow(self, self.config, self.engine)
-        self.win.present()
+            self.tray = TrayIcon(
+                on_show=self._show_window, on_quit=self._quit_from_tray)
+            self.win = MainWindow(self, self.config, self.engine, self.tray)
+        self._show_window()
         self.engine.start()
 
+    def _show_window(self):
+        if self.win is None:
+            return
+        self.win.set_visible(True)
+        self.win.present()
+
+    def _quit_from_tray(self):
+        self._quitting = True
+        if self.win is not None:
+            self.win.close()
+        else:
+            self.quit()
+
     def do_shutdown(self):
-        self.engine.stop()
-        Adw.Application.do_shutdown(self)
+        try:
+            self.engine.stop()
+        finally:
+            if self.tray is not None:
+                self.tray.close()
+            Adw.Application.do_shutdown(self)
 
 
 def main():

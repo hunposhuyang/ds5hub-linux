@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2233"/>
+      <stop offset="0.55" stop-color="#10141f"/>
+      <stop offset="1" stop-color="#090b11"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.34" r="0.58">
+      <stop offset="0" stop-color="#4d8dff" stop-opacity="0.40"/>
+      <stop offset="1" stop-color="#4d8dff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="body" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#f7f9ff"/>
+      <stop offset="0.55" stop-color="#d8e0ef"/>
+      <stop offset="1" stop-color="#aab6cc"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#3d7bff"/>
+      <stop offset="0.5" stop-color="#8a5cff"/>
+      <stop offset="1" stop-color="#3d7bff"/>
+    </linearGradient>
+    <linearGradient id="pad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c3446"/>
+      <stop offset="1" stop-color="#171c28"/>
+    </linearGradient>
+    <linearGradient id="grip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d3dcec"/>
+      <stop offset="1" stop-color="#8e9bb3"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="12" y="12" width="488" height="488" rx="112" fill="url(#bg)"/>
+  <rect x="12" y="12" width="488" height="488" rx="112" fill="url(#halo)"/>
+  <rect x="20" y="20" width="472" height="472" rx="106" fill="none"
+        stroke="#6f9bff" stroke-opacity="0.25" stroke-width="4"/>
+
+  <!-- controller body shadow -->
+  <path d="M256 134 C200 134 158 146 130 164 C98 185 84 226 78 272 C70 330 72 384 102 402 C128 418 160 400 176 374 C192 348 208 334 230 328 C240 325 248 324 256 324 C264 324 272 325 282 328 C304 334 320 348 336 374 C352 400 384 418 410 402 C440 384 442 330 434 272 C428 226 414 185 382 164 C354 146 312 134 256 134 Z"
+        fill="#05070c" opacity="0.45" transform="translate(0 10)"/>
+
+  <!-- controller body -->
+  <path d="M256 134 C200 134 158 146 130 164 C98 185 84 226 78 272 C70 330 72 384 102 402 C128 418 160 400 176 374 C192 348 208 334 230 328 C240 325 248 324 256 324 C264 324 272 325 282 328 C304 334 320 348 336 374 C352 400 384 418 410 402 C440 384 442 330 434 272 C428 226 414 185 382 164 C354 146 312 134 256 134 Z"
+        fill="url(#body)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="4"/>
+
+  <!-- grip shading -->
+  <path d="M112 356 C102 374 102 394 118 402 C134 410 152 396 162 380 C150 388 128 386 112 356 Z"
+        fill="#7d8aa3" opacity="0.45"/>
+  <path d="M400 356 C410 374 410 394 394 402 C378 410 360 396 350 380 C362 388 384 386 400 356 Z"
+        fill="#7d8aa3" opacity="0.45"/>
+
+  <!-- touchpad -->
+  <rect x="194" y="156" width="124" height="72" rx="28" fill="url(#pad)"
+        stroke="#93a4bf" stroke-opacity="0.40" stroke-width="3"/>
+
+  <!-- lightbar glow + core -->
+  <path d="M186 210 Q256 254 326 210" fill="none" stroke="#5f8dff"
+        stroke-opacity="0.35" stroke-width="26" stroke-linecap="round"/>
+  <path d="M186 210 Q256 254 326 210" fill="none" stroke="url(#bar)"
+        stroke-width="10" stroke-linecap="round"/>
+
+  <!-- create / options buttons -->
+  <rect x="174" y="166" width="12" height="7" rx="3.5" fill="#2a3140"
+        transform="rotate(-22 180 169)"/>
+  <rect x="326" y="166" width="12" height="7" rx="3.5" fill="#2a3140"
+        transform="rotate(22 332 169)"/>
+
+  <!-- speaker dots -->
+  <circle cx="240" cy="256" r="2.2" fill="#7e8ba2"/>
+  <circle cx="248" cy="256" r="2.2" fill="#7e8ba2"/>
+  <circle cx="256" cy="256" r="2.2" fill="#7e8ba2"/>
+  <circle cx="264" cy="256" r="2.2" fill="#7e8ba2"/>
+  <circle cx="272" cy="256" r="2.2" fill="#7e8ba2"/>
+
+  <!-- D-pad -->
+  <rect x="140" y="242" width="16" height="52" rx="6" fill="#2a3140"/>
+  <rect x="122" y="260" width="52" height="16" rx="6" fill="#2a3140"/>
+
+  <!-- face buttons -->
+  <circle cx="366" cy="236" r="11" fill="#2a3140"/>
+  <circle cx="390" cy="262" r="11" fill="#2a3140"/>
+  <circle cx="366" cy="288" r="11" fill="#2a3140"/>
+  <circle cx="342" cy="262" r="11" fill="#2a3140"/>
+  <path d="M366 231 L371 240 L361 240 Z" fill="#c9d6ee"/>
+  <circle cx="390" cy="262" r="4.5" fill="none" stroke="#c9d6ee" stroke-width="2.5"/>
+  <path d="M366 283 V293 M361 288 H371" stroke="#c9d6ee" stroke-width="2.5" stroke-linecap="round"/>
+  <rect x="338" y="258" width="8" height="8" rx="1.5" fill="#c9d6ee"/>
+
+  <!-- sticks -->
+  <circle cx="192" cy="300" r="27" fill="url(#grip)" stroke="#6f7d96" stroke-width="2.5"/>
+  <circle cx="192" cy="300" r="17" fill="#20262f"/>
+  <circle cx="192" cy="300" r="12" fill="#2f3745" stroke="#66748d" stroke-width="2"/>
+  <circle cx="187" cy="294" r="3.5" fill="#8ea0bb" opacity="0.65"/>
+
+  <circle cx="320" cy="300" r="27" fill="url(#grip)" stroke="#6f7d96" stroke-width="2.5"/>
+  <circle cx="320" cy="300" r="17" fill="#20262f"/>
+  <circle cx="320" cy="300" r="12" fill="#2f3745" stroke="#66748d" stroke-width="2"/>
+  <circle cx="315" cy="294" r="3.5" fill="#8ea0bb" opacity="0.65"/>
+
+  <!-- center button -->
+  <circle cx="256" cy="290" r="10" fill="#232a38" stroke="#7d8ca3" stroke-width="2"/>
+  <circle cx="256" cy="290" r="3.5" fill="#9fb0ca"/>
+</svg>
