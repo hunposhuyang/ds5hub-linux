@@ -19,13 +19,18 @@ def _format_number(value, decimals):
     return f'{float(value):.{decimals}f}'
 
 
-def _parse_number(text, decimals):
-    """Parse a user-typed number, tolerating a trailing unit suffix."""
-    s = (text or '').strip().lower()
-    for suffix in ('dbfs', 'db', '%'):
-        if s.endswith(suffix):
-            s = s[:-len(suffix)].strip()
-            break
+def _parse_number(text, decimals, unit=''):
+    """Parse a user-typed number; a unit suffix must match the row's unit."""
+    s = (text or '').strip()
+    low = s.lower()
+    if unit:
+        accepted = [unit.lower()]
+        if unit == 'dBFS':
+            accepted.append('db')
+        for suffix in accepted:
+            if low.endswith(suffix):
+                s = s[:-len(suffix)].strip()
+                break
     if not s:
         return None
     try:
@@ -131,7 +136,7 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
         apply(_scale.get_value(), from_scale=True)
 
     def on_activate(_entry):
-        parsed = _parse_number(entry.get_text(), decimals)
+        parsed = _parse_number(entry.get_text(), decimals, unit)
         if parsed is None:
             entry.set_text(_format_number(current, decimals))
             return
@@ -321,7 +326,8 @@ class MainWindow(Adw.ApplicationWindow):
         page = self._page()
         g = self._group(
             page, '手柄扬声器',
-            '单位：音量为百分比（%），前置增益为硬件档位（0–7），均不是 dB；与系统音量独立相乘。')
+            '系统输出设备选「DualSense」时手柄喇叭才发声，选其他设备时喇叭静音（握把触觉照常）。'
+            '音量为百分比（%），前置增益为硬件档位（0–7），均不是 dB。')
         g.add(_switch_row(
             '启用硬件输出',
             '关闭时扬声器和耳机硬件音量置 0（静音），不影响握把触觉。',
