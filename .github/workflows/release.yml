@@ -1,0 +1,331 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - 'v*'
+
+# Read-only by default; only the publish job gets write access to releases.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Ubuntu 22.04 release artifacts
+    # Release artifacts must be produced on the Ubuntu 22.04 baseline
+    # (glibc 2.35, Python 3.10) so they remain compatible with Ubuntu 22.04.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate VERSION against tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f VERSION ]; then
+            echo "::error::VERSION file is missing"
+            exit 1
+          fi
+          # Read the whole file as a single logical value: reject extra lines,
+          # embedded newlines/CR/control characters and anything outside the
+          # version whitelist before using the value anywhere else.
+          mapfile -t version_lines < VERSION
+          if [ "${#version_lines[@]}" -ne 1 ]; then
+            echo "::error::VERSION must contain exactly one line"
+            exit 1
+          fi
+          version="${version_lines[0]}"
+          case "$version" in
+            ''|[!0-9A-Za-z]*|*[!0-9A-Za-z._+-]*|*..*)
+              echo "::error::Invalid VERSION content: '$version'"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Invalid VERSION content: '$version'"
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME:-}"
+          expected="v${version}"
+          if [ "$tag" != "$expected" ]; then
+            echo "::error::Tag '$tag' does not match VERSION '$version' (expected '$expected')"
+            exit 1
+          fi
+          {
+            echo "RELEASE_VERSION=${version}"
+            echo "RELEASE_TAG=${tag}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release version: $version (tag: $tag)"
+
+      - name: Verify Ubuntu 22.04 build baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          echo "Runner OS: ${PRETTY_NAME:-unknown}"
+          if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "22.04" ]; then
+            echo "::error::Release artifacts must be built on Ubuntu 22.04 (glibc 2.35, Python 3.10); runner is ${PRETTY_NAME:-unknown}"
+            exit 1
+          fi
+          glibc_line="$(getconf GNU_LIBC_VERSION)"
+          echo "glibc: $glibc_line"
+          case "$glibc_line" in
+            *2.35*) ;;
+            *)
+              echo "::error::Unexpected glibc version on Ubuntu 22.04 runner: $glibc_line"
+              exit 1
+              ;;
+          esac
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            python3 python3-gi python3-numpy python3-scipy \
+            gir1.2-glib-2.0 gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 \
+            libgtk-4-1 libadwaita-1-0 libgdk-pixbuf-2.0-0 libgdk-pixbuf-2.0-dev \
+            librsvg2-2 librsvg2-common libglib2.0-0 libglib2.0-bin \
+            gsettings-desktop-schemas pkg-config binutils libc-bin \
+            libasound2 libopus0 libpulse0 libpipewire-0.3-0 \
+            libpipewire-0.3-modules libspa-0.2-modules \
+            pulseaudio-utils pipewire-bin \
+            squashfs-tools libfuse2 file curl ca-certificates
+          # RNNoise is optional and may be absent from Ubuntu 22.04 repositories.
+          if apt-cache show librnnoise0 >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends librnnoise0 || \
+              echo "::warning::librnnoise0 installation failed; continuing without optional RNNoise support"
+          else
+            echo "::notice::librnnoise0 is not available in Ubuntu 22.04 repositories; continuing without optional RNNoise support"
+          fi
+
+      - name: Verify Python 3.10 and build modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 --version
+          /usr/bin/python3 - <<'PY'
+          import sys
+          if sys.version_info[:2] != (3, 10):
+              raise SystemExit(f"expected Python 3.10 on Ubuntu 22.04, got {sys.version}")
+          import gi
+          gi.require_version("Gtk", "4.0")
+          gi.require_version("Adw", "1")
+          gi.require_version("GdkPixbuf", "2.0")
+          from gi.repository import Adw, GdkPixbuf, Gtk  # noqa: F401
+          import numpy  # noqa: F401
+          import scipy  # noqa: F401
+          print("Python", sys.version.split()[0], "with gi/GTK4/libadwaita/GdkPixbuf/numpy/scipy OK")
+          PY
+
+      - name: Download appimagetool
+        shell: bash
+        env:
+          APPIMAGETOOL_VERSION: 1.9.1
+          EXPECTED_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+        run: |
+          set -euo pipefail
+          tool_dir="${RUNNER_TEMP}/appimagetool"
+          rm -rf -- "$tool_dir"
+          mkdir -p -- "$tool_dir"
+          tool="$tool_dir/appimagetool-x86_64.AppImage"
+          url="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+            -o "$tool" "$url"
+          EXPECTED="$EXPECTED_SHA256"
+          printf '%s  %s\n' "$EXPECTED" "$tool" | sha256sum -c -
+          chmod +x -- "$tool"
+          # Extract-and-run avoids requiring FUSE/AppImage mounting on runners;
+          # libfuse2 is installed as well so native execution also works.
+          APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --version
+          echo "APPIMAGETOOL=$tool" >> "$GITHUB_ENV"
+
+      - name: Download pinned AppImage runtime
+        shell: bash
+        env:
+          RUNTIME_VERSION: 20251108
+          EXPECTED_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+        run: |
+          set -euo pipefail
+          runtime_dir="${RUNNER_TEMP}/appimage-runtime"
+          rm -rf -- "$runtime_dir"
+          mkdir -p -- "$runtime_dir"
+          runtime="$runtime_dir/runtime-x86_64"
+          url="https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}/runtime-x86_64"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+            -o "$runtime" "$url"
+          printf '%s  %s\n' "$EXPECTED_RUNTIME_SHA256" "$runtime" | sha256sum -c -
+          chmod 755 -- "$runtime"
+          echo "APPIMAGE_RUNTIME=$runtime" >> "$GITHUB_ENV"
+
+      - name: Build versioned release artifacts
+        shell: bash
+        env:
+          DS5_ENFORCE_BASELINE: "1"
+          PYTHON: /usr/bin/python3
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION:?RELEASE_VERSION is not set}"
+          if [ -z "${APPIMAGE_RUNTIME:-}" ] || [ ! -r "$APPIMAGE_RUNTIME" ]; then
+            echo "::error::APPIMAGE_RUNTIME is not set or unreadable"
+            exit 1
+          fi
+          # VERSION is passed explicitly from the validated RELEASE_VERSION;
+          # fall back to the same validated value if env interpolation is empty.
+          if [ -z "${VERSION:-}" ]; then
+            export VERSION="$version"
+          fi
+          if [ "$VERSION" != "$version" ]; then
+            echo "::error::VERSION '$VERSION' does not match validated RELEASE_VERSION '$version'"
+            exit 1
+          fi
+          test -f tools/build_appimage.sh
+          test -f tools/build_tarball.sh
+          # Check the release orchestrator's syntax when present, but invoke
+          # the two packaging scripts explicitly so the workflow does not
+          # depend on tools/build_release.sh CLI details. The VERSION/tag
+          # check is performed explicitly in the validation step above.
+          if [ -f tools/build_release.sh ]; then
+            bash -n tools/build_release.sh
+          fi
+          # Scripts produce versioned outputs from VERSION:
+          #   build/DualSense-Linux-${VERSION}-x86_64.AppImage
+          #   build/DualSense-Linux-${VERSION}-x86_64.tar.gz
+          bash tools/build_appimage.sh
+          bash tools/build_tarball.sh --skip-build
+          test -s "build/DualSense-Linux-${version}-x86_64.AppImage"
+          test -s "build/DualSense-Linux-${version}-x86_64.tar.gz"
+
+      - name: Validate artifacts and generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION:?RELEASE_VERSION is not set}"
+          tag="${RELEASE_TAG:?RELEASE_TAG is not set}"
+          [ "$tag" = "v${version}" ] || {
+            echo "::error::Tag '$tag' does not match VERSION '$version'"
+            exit 1
+          }
+          appimage="build/DualSense-Linux-${version}-x86_64.AppImage"
+          tarball="build/DualSense-Linux-${version}-x86_64.tar.gz"
+          for f in "$appimage" "$tarball"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Expected release artifact is missing or empty: $f"
+              echo "build/ contents:"
+              ls -la build || true
+              exit 1
+            fi
+          done
+          file "$appimage" "$tarball"
+          appimage_type="$(file -b "$appimage")"
+          case "$appimage_type" in
+            *ELF*) ;;
+            *)
+              echo "::error::AppImage is not an ELF executable: $appimage_type"
+              exit 1
+              ;;
+          esac
+          listing="${RUNNER_TEMP}/tarball-contents.txt"
+          tar -tzf "$tarball" > "$listing"
+          if ! grep -Eq '(^|/)AppRun$' "$listing"; then
+            echo "::error::tarball is missing AppRun"
+            exit 1
+          fi
+          if ! grep -Eq '(^|/)install\.sh$' "$listing"; then
+            echo "::error::tarball is missing install.sh"
+            exit 1
+          fi
+          echo "tarball entries: $(wc -l < "$listing")"
+          (
+            cd build
+            sha256sum \
+              "DualSense-Linux-${version}-x86_64.AppImage" \
+              "DualSense-Linux-${version}-x86_64.tar.gz" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          echo "--- build/SHA256SUMS ---"
+          cat build/SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-artifacts
+          path: |
+            build/DualSense-Linux-${{ steps.version.outputs.version }}-x86_64.AppImage
+            build/DualSense-Linux-${{ steps.version.outputs.version }}-x86_64.tar.gz
+            build/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-artifacts
+          path: build
+
+      - name: Verify downloaded artifacts and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${VERSION:?VERSION is not set}"
+          tag="${TAG:?TAG is not set}"
+          [ "$tag" = "v${version}" ] || {
+            echo "::error::Tag '$tag' does not match VERSION '$version'"
+            exit 1
+          }
+          [ "$tag" = "${GITHUB_REF_NAME:-}" ] || {
+            echo "::error::Release tag '$tag' does not match triggered ref '${GITHUB_REF_NAME:-}'"
+            exit 1
+          }
+          appimage="build/DualSense-Linux-${version}-x86_64.AppImage"
+          tarball="build/DualSense-Linux-${version}-x86_64.tar.gz"
+          checksums="build/SHA256SUMS"
+          for f in "$appimage" "$tarball" "$checksums"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing release asset: $f"
+              exit 1
+            fi
+          done
+          (cd build && sha256sum -c SHA256SUMS)
+          # Upload only these three assets. Re-running the workflow for an
+          # existing release overwrites the same assets with --clobber.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$appimage" "$tarball" "$checksums" --clobber
+          else
+            gh release create "$tag" "$appimage" "$tarball" "$checksums" \
+              --title "DualSense Linux ${version}" \
+              --generate-notes \
+              --verify-tag
+          fi

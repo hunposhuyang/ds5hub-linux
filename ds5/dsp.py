@@ -12,6 +12,11 @@ Per side (left/right game audio):
   The right coil plays with an inverted carrier so both hands do not feel one centred buzz.
   Auto level: 8 s history, 97.5th percentile, steered to -14 dBFS.
 """
+# Derived from PS5Haptics haptic_dsp.py:
+# https://github.com/QINYAN123/PS5Haptics
+# Copyright (c) 2026 轻言black (GitHub: QINYAN123)
+# Licensed under the MIT License; see LICENSES/PS5Haptics-MIT.txt.
+# Modifications for DualSense Linux copyright (c) 2026 hunposhuyang (MIT).
 import collections
 import math
 import numpy as np

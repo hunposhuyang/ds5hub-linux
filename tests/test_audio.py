@@ -42,8 +42,17 @@ def _pactl_available():
     return rc == 0
 
 
+def _pipewire_pulse_available():
+    """True when pactl talks to PipeWire's pulse-compatible server."""
+    if not shutil.which('pactl'):
+        return False
+    rc, out, _ = audio._run_cmd(['pactl', 'info'], timeout=2.0)
+    return rc == 0 and 'pipewire' in (out or '').lower()
+
+
 LIVE_CARD = _live_card()
 PACTL_AVAILABLE = _pactl_available()
+PIPEWIRE_PULSE_AVAILABLE = _pipewire_pulse_available()
 
 
 def _estimate_snr(sig, freq, sr=48000):
@@ -886,8 +895,8 @@ class LiveAlsaTests(unittest.TestCase):
             out.close()
 
 
-@unittest.skipUnless(PACTL_AVAILABLE and shutil.which('pw-cli'),
-                     'PipeWire runtime tools not available')
+@unittest.skipUnless(PIPEWIRE_PULSE_AVAILABLE and shutil.which('pw-cli'),
+                     'PipeWire pulse-compatible session not available')
 class VirtualSinkTests(unittest.TestCase):
     def test_create_null_sink_and_cleanup(self):
         name = f'ds5-mic-dn-test-{os.getpid()}-{uuid.uuid4().hex[:8]}'

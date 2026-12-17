@@ -1,5 +1,7 @@
 """GTK4 / libadwaita control panel for the DualSense toolkit."""
+import logging
 import math
+import threading
 
 import gi
 
@@ -7,12 +9,14 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
+from ds5 import __version__, appimage  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
 from ui.tray import TrayIcon  # noqa: E402
 
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
 MAX_DESC_CHARS = 40
+log = logging.getLogger(__name__)
 
 
 def _desc(text):
@@ -307,6 +311,14 @@ class MainWindow(Adw.ApplicationWindow):
             '关闭窗口时隐藏到托盘后台运行。',
             self.config, 'minimize_to_tray'))
 
+        g_about = self._group(page, '版本与致谢')
+        g_about.add(Adw.ActionRow(
+            title='关于',
+            subtitle=f'DualSense Linux {__version__}'))
+        g_about.add(Adw.ActionRow(
+            title='致谢',
+            subtitle='借鉴并感谢 PS5Haptics、DS5-USBIP 项目'))
+
         GLib.timeout_add(300, self._update_status)
         return page
 
@@ -430,14 +442,128 @@ class App(Adw.Application):
         self.win = None
         self.tray = None
         self._quitting = False
+        self._desktop_integrated = False
+        self._setup_prompt_checked = False
+        self._setup_dialog = None
+        self._setup_result_dialog = None
+        self._setup_in_progress = False
 
     def do_activate(self):
+        if not self._desktop_integrated:
+            self._desktop_integrated = True
+            if appimage.is_appimage():
+                try:
+                    appimage.integrate_desktop()
+                except Exception:
+                    log.debug('桌面集成失败', exc_info=True)
         if self.win is None:
             self.tray = TrayIcon(
                 on_show=self._show_window, on_quit=self._quit_from_tray)
             self.win = MainWindow(self, self.config, self.engine, self.tray)
         self._show_window()
         self.engine.start()
+        if not self._setup_prompt_checked:
+            self._setup_prompt_checked = True
+            GLib.idle_add(self._maybe_prompt_system_setup)
+
+    # ---------- AppImage first-run permission guidance ----------
+    def _manual_setup_hint(self):
+        return appimage.manual_setup_hint()
+
+    def _maybe_prompt_system_setup(self):
+        if self._setup_dialog is not None or self._setup_in_progress:
+            return False
+        # Headless/SSH sessions and non-AppImage launches must not prompt.
+        if not appimage.should_offer_setup_prompt():
+            return False
+        if self.win is None:
+            return False
+        dialog = Adw.MessageDialog(
+            transient_for=self.win,
+            heading='需要配置系统权限',
+            body='蓝牙桥接与 DualSense 设备权限需要一次管理员配置。')
+        dialog.add_response('later', '稍后')
+        dialog.add_response('configure', '立即配置')
+        dialog.set_response_appearance(
+            'configure', Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response('configure')
+        dialog.set_close_response('later')
+        dialog.connect('response', self._on_setup_dialog_response)
+        self._setup_dialog = dialog
+        dialog.present()
+        return False
+
+    def _on_setup_dialog_response(self, dialog, response):
+        if dialog is self._setup_dialog:
+            self._setup_dialog = None
+        try:
+            dialog.close()
+        except Exception:
+            pass
+        if response == 'configure':
+            self._start_setup_root()
+        else:
+            try:
+                appimage.mark_prompted()
+            except Exception:
+                log.debug('无法写入权限提示标记', exc_info=True)
+
+    def _start_setup_root(self):
+        if self._setup_in_progress:
+            return
+        self._setup_in_progress = True
+
+        def worker():
+            try:
+                ok, message = appimage.run_setup_root()
+            except Exception as exc:
+                ok, message = False, str(exc)
+            GLib.idle_add(self._on_setup_finished, bool(ok), str(message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_setup_finished(self, ok, message):
+        self._setup_in_progress = False
+        try:
+            # Either the setup succeeded (permission check is now false) or
+            # it failed/was cancelled: do not nag again on every launch.
+            appimage.mark_prompted()
+        except Exception:
+            log.debug('无法写入权限提示标记', exc_info=True)
+        try:
+            self._show_setup_result(bool(ok), str(message))
+        except Exception:
+            log.debug('无法显示权限配置结果', exc_info=True)
+        return False
+
+    def _show_setup_result(self, ok, message):
+        if self.win is None:
+            return
+        if ok:
+            heading = '系统权限配置完成'
+            body = message or '系统权限配置完成。'
+        else:
+            heading = '系统权限配置失败'
+            body = message or '系统权限配置失败。'
+            hint = self._manual_setup_hint()
+            if hint and hint not in body:
+                body = f'{body}\n\n可在终端运行: {hint}'
+        dialog = Adw.MessageDialog(
+            transient_for=self.win, heading=heading, body=body)
+        dialog.add_response('ok', '好的')
+        dialog.set_default_response('ok')
+        dialog.set_close_response('ok')
+        dialog.connect('response', self._on_result_dialog_response)
+        self._setup_result_dialog = dialog
+        dialog.present()
+
+    def _on_result_dialog_response(self, dialog, _response):
+        if dialog is self._setup_result_dialog:
+            self._setup_result_dialog = None
+        try:
+            dialog.close()
+        except Exception:
+            pass
 
     def _show_window(self):
         if self.win is None:

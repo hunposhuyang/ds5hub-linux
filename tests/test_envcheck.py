@@ -1,0 +1,789 @@
+"""Tests for ds5.envcheck (pure stdlib; no display, hardware or root)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ds5 import envcheck  # noqa: E402
+
+
+def _all_ok_probe():
+    return {
+        key: {'ok': True, 'version': '1.0', 'error': None}
+        for key in ('gi', 'gtk4', 'adw1', 'gdkpixbuf', 'numpy', 'scipy')
+    }
+
+
+class EnvcheckTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.rule = self.tmp_path / '60-dualsense-linux-perms.rules'
+        self.helper = self.tmp_path / 'dualsense-linux-perms.sh'
+        self.rule.write_text('# rule\n')
+        self.helper.write_text('#!/bin/sh\n')
+
+    def _env(self, **extra):
+        env = {
+            'HOME': str(self.tmp_path / 'home'),
+            'PATH': '/usr/bin:/bin',
+            'DISPLAY': ':0',
+            'WAYLAND_DISPLAY': '',
+            'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/test-bus',
+            'XDG_RUNTIME_DIR': str(self.tmp_path / 'run'),
+        }
+        env.update(extra)
+        return env
+
+    def _run_source(self, *, which=None, find_library=None, probe=None,
+                    kernel=None, env=None):
+        def default_which(name):
+            return f'/usr/bin/{name}'
+
+        def default_find(soname):
+            return soname
+
+        def default_kernel(module):
+            return {
+                'available': True, 'loaded': True, 'source': 'loaded',
+                'detail': '已加载',
+            }
+
+        patches = [
+            mock.patch.object(envcheck, 'which',
+                              side_effect=which or default_which),
+            mock.patch.object(envcheck, 'find_library',
+                              side_effect=find_library or default_find),
+            mock.patch.object(envcheck, 'probe_imports',
+                              return_value=probe or _all_ok_probe()),
+            mock.patch.object(envcheck, 'kernel_module_info',
+                              side_effect=kernel or default_kernel),
+            mock.patch.object(envcheck, 'UDEV_RULE_PATH', str(self.rule)),
+            mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(self.helper)),
+        ]
+        if which is not None:
+            patches[0] = mock.patch.object(
+                envcheck, 'which', side_effect=which)
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return envcheck.run_checks(
+            mode='source', env=env or self._env(),
+            os_release_path=str(self._ubuntu_release()))
+
+    def _ubuntu_release(self):
+        path = self.tmp_path / 'os-release-ubuntu'
+        path.write_text(
+            'NAME="Ubuntu"\n'
+            'VERSION_ID="22.04"\n'
+            'PRETTY_NAME="Ubuntu 22.04.4 LTS"\n'
+            'ID=ubuntu\n'
+            'ID_LIKE=debian\n')
+        return path
+
+
+class ReportStructureTests(EnvcheckTestBase):
+    def test_all_ok_report_structure_and_exit_code(self):
+        report = self._run_source()
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['mode'], 'source')
+        self.assertEqual(report['distro']['family'], 'debian')
+        self.assertEqual(report['distro']['id'], 'ubuntu')
+        self.assertEqual(report['summary']['required_missing'], 0)
+        self.assertEqual(report['summary']['missing'], 0)
+        self.assertIn('items', report)
+        self.assertIn('suggested_commands', report)
+        self.assertIn('notes', report)
+        ids = [item['id'] for item in report['items']]
+        for expected in (
+                'os', 'arch', 'python', 'gi', 'gtk4', 'adw1', 'gdkpixbuf',
+                'numpy', 'scipy', 'libgtk4', 'libadwaita', 'libgdkpixbuf',
+                'libasound', 'libopus', 'librnnoise', 'pactl', 'parec',
+                'pacat', 'pw_cli', 'pw_dump', 'pw_cat', 'modprobe',
+                'vhci_hcd', 'hid_playstation', 'snd_usb_audio',
+                'udev_permissions', 'display', 'bluez', 'dbus_session',
+                'tray'):
+            self.assertIn(expected, ids)
+        for item in report['items']:
+            self.assertIn(item['status'], ('ok', 'missing', 'warning'))
+            self.assertIn(item['status_label'], ('OK', '缺少', '警告'))
+            self.assertIsInstance(item['required'], bool)
+            self.assertIsInstance(item['bundled'], bool)
+            self.assertTrue(item['name'])
+            self.assertTrue(item['detail'])
+        # Optional items are marked optional, required items required.
+        by_id = {item['id']: item for item in report['items']}
+        self.assertTrue(by_id['pactl']['required'])
+        self.assertFalse(by_id['librnnoise']['required'])
+        self.assertFalse(by_id['pw_cat']['required'])
+        self.assertFalse(by_id['display']['required'])
+        self.assertFalse(by_id['bluez']['required'])
+        self.assertFalse(by_id['tray']['required'])
+        self.assertFalse(by_id['udev_permissions']['required'])
+
+    def test_text_report_has_chinese_status_and_labels(self):
+        report = self._run_source()
+        text = envcheck.format_report(report)
+        self.assertIn('源码运行', text)
+        self.assertIn('[OK]', text)
+        self.assertIn('必需', text)
+        self.assertIn('可选', text)
+        self.assertIn('PipeWire', text)
+        self.assertIn('0.3.48', text)
+        self.assertIn('结果: 通过', text)
+
+    def test_json_output_is_parseable_and_matches_report(self):
+        report = self._run_source()
+        with mock.patch.object(envcheck, 'run_checks', return_value=report):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = envcheck.main(['--mode', 'source', '--json'])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data['ok'], True)
+        self.assertEqual(data['mode'], 'source')
+        self.assertEqual(data['summary']['required_missing'], 0)
+        self.assertEqual(len(data['items']), len(report['items']))
+
+    def test_main_returns_1_when_required_missing(self):
+        report = self._run_source(
+            which=lambda name: None if name in ('pactl', 'pw-cli') else f'/usr/bin/{name}')
+        self.assertFalse(report['ok'])
+        self.assertIn('pactl', report['missing_required'])
+        self.assertIn('pw_cli', report['missing_required'])
+        with mock.patch.object(envcheck, 'run_checks', return_value=report):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = envcheck.main(['--json'])
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(buf.getvalue())['ok'])
+
+
+class MissingDetectionTests(EnvcheckTestBase):
+    def test_missing_commands_and_libraries_are_reported_with_commands(self):
+        def which(name):
+            return None if name in ('pactl', 'pw-cli') else f'/usr/bin/{name}'
+
+        def find_lib(soname):
+            return None if soname in ('libopus.so.0', 'librnnoise.so.0') else soname
+
+        report = self._run_source(which=which, find_library=find_lib)
+        self.assertFalse(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['pactl']['status'], 'missing')
+        self.assertEqual(by_id['pw_cli']['status'], 'missing')
+        self.assertTrue(by_id['pactl']['required'])
+        self.assertEqual(by_id['libopus']['status'], 'missing')
+        self.assertEqual(by_id['libopus']['status_label'], '缺少')
+        # Optional librnnoise missing is only a warning.
+        self.assertEqual(by_id['librnnoise']['status'], 'warning')
+        self.assertFalse(by_id['librnnoise']['required'])
+        self.assertNotIn('librnnoise', report['missing_required'])
+        # Ubuntu 22.04 official repositories have no librnnoise0 package.
+        self.assertIsNone(by_id['librnnoise']['fix'])
+        self.assertNotIn('librnnoise0',
+                         '\n'.join(report['suggested_commands']))
+        # Ubuntu 22.04 package names in fix and consolidated command.
+        self.assertIn('sudo apt install -y', by_id['libopus']['fix'])
+        self.assertIn('libopus0', by_id['libopus']['fix'])
+        self.assertIn('pulseaudio-utils', by_id['pactl']['fix'])
+        self.assertIn('pipewire-bin', by_id['pw_cli']['fix'])
+        joined = '\n'.join(report['suggested_commands'])
+        self.assertIn('sudo apt install -y', joined)
+        self.assertIn('libopus0', joined)
+        self.assertIn('pulseaudio-utils', joined)
+        self.assertIn('pipewire-bin', joined)
+
+    def test_optional_missing_items_do_not_fail(self):
+        def which(name):
+            if name == 'pw-cat':
+                return None
+            if name in ('bluetoothctl', 'bluetoothd'):
+                return None
+            return f'/usr/bin/{name}'
+
+        def find_lib(soname):
+            return None if soname == 'librnnoise.so.0' else soname
+
+        env = self._env()
+        env.pop('DISPLAY', None)
+        env.pop('WAYLAND_DISPLAY', None)
+        env.pop('DBUS_SESSION_BUS_ADDRESS', None)
+        env['XDG_RUNTIME_DIR'] = str(self.tmp_path / 'no-run')
+        report = self._run_source(
+            which=which, find_library=find_lib, env=env)
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['missing_required'], [])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['pw_cat']['status'], 'warning')
+        self.assertEqual(by_id['librnnoise']['status'], 'warning')
+        self.assertEqual(by_id['display']['status'], 'warning')
+        self.assertFalse(by_id['display']['required'])
+        self.assertEqual(report['summary']['required_missing'], 0)
+
+    def test_import_probe_failure_marks_runtime_missing(self):
+        probe = {
+            'gi': {'ok': True},
+            'gtk4': {'ok': False, 'error': 'ValueError: Namespace Gtk not available'},
+            'adw1': {'ok': True},
+            'gdkpixbuf': {'ok': True},
+            'numpy': {'ok': True},
+            'scipy': {'ok': False, 'error': "ModuleNotFoundError: No module named 'scipy'"},
+        }
+        report = self._run_source(probe=probe)
+        self.assertFalse(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['gtk4']['status'], 'missing')
+        self.assertIn('Gtk', by_id['gtk4']['detail'])
+        self.assertEqual(by_id['scipy']['status'], 'missing')
+        self.assertIn('scipy', report['missing_required'])
+        self.assertIn('gir1.2-gtk-4.0', by_id['gtk4']['fix'])
+        self.assertIn('python3-scipy', by_id['scipy']['fix'])
+
+    def test_missing_kernel_module_is_required(self):
+        def kernel(module):
+            if module == 'vhci-hcd':
+                return {
+                    'available': False, 'loaded': False, 'source': None,
+                    'detail': '未找到内核模块 vhci-hcd',
+                }
+            return {
+                'available': True, 'loaded': True, 'source': 'loaded',
+                'detail': '已加载',
+            }
+
+        report = self._run_source(kernel=kernel)
+        self.assertFalse(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['vhci_hcd']['status'], 'missing')
+        self.assertIn('linux-modules-extra-$(uname -r)',
+                      by_id['vhci_hcd']['fix'])
+        self.assertIn('vhci_hcd', report['missing_required'])
+
+    def test_missing_udev_setup_is_warning_with_setup_hint(self):
+        self.rule.unlink()
+        report = self._run_source()
+        self.assertTrue(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], 'warning')
+        expected = 'sudo sh ' + shlex.quote(
+            str(ROOT / 'tools' / 'setup_root.sh'))
+        self.assertEqual(by_id['udev_permissions']['fix'], expected)
+        self.assertIn(expected, report['suggested_commands'])
+
+    def test_simulated_ssh_session_does_not_fail(self):
+        env = {
+            'HOME': str(self.tmp_path / 'home'),
+            'PATH': '/usr/bin:/bin',
+        }
+        report = self._run_source(env=env)
+        self.assertTrue(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['display']['status'], 'warning')
+
+    def test_appimage_setup_root_hint_is_shell_quoted(self):
+        path = "/tmp/My App/$HOME/`id`/o'brien\"q\\x.AppImage"
+        hint = envcheck._setup_root_hint('appimage', {'APPIMAGE': path})
+        self.assertEqual(hint, shlex.quote(path) + ' --setup-root')
+        self.assertEqual(shlex.split(hint), [path, '--setup-root'])
+        appdir = "/tmp/My App/AppDir"
+        hint = envcheck._setup_root_hint(
+            'appimage', {'APPDIR': appdir})
+        apprun = os.path.join(appdir, 'AppRun')
+        self.assertEqual(hint, shlex.quote(apprun) + ' --setup-root')
+        self.assertEqual(shlex.split(hint), [apprun, '--setup-root'])
+        self.assertEqual(
+            envcheck._setup_root_hint('appimage', {}),
+            './DualSense-Linux-<arch>.AppImage --setup-root')
+        expected_source = 'sudo sh ' + shlex.quote(
+            str(ROOT / 'tools' / 'setup_root.sh'))
+        self.assertEqual(
+            envcheck._setup_root_hint('source', {'APPIMAGE': path}),
+            expected_source)
+        self.assertEqual(
+            envcheck._setup_root_hint('source', {}), expected_source)
+        rel_hint = envcheck._setup_root_hint(
+            'appimage', {'APPIMAGE': 'relative.AppImage'})
+        rel_path = os.path.abspath('relative.AppImage')
+        self.assertEqual(rel_hint, shlex.quote(rel_path) + ' --setup-root')
+
+
+class DistroMappingTests(unittest.TestCase):
+    def test_ubuntu_2204_identification(self):
+        data = envcheck.parse_os_release_text(
+            'NAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\nID_LIKE=debian\n'
+            'PRETTY_NAME="Ubuntu 22.04.4 LTS"\n')
+        distro = envcheck.identify_distro(data)
+        self.assertEqual(distro['id'], 'ubuntu')
+        self.assertEqual(distro['family'], 'debian')
+        self.assertEqual(distro['version_id'], '22.04')
+        self.assertIn('22.04', distro['pretty_name'])
+
+    def test_known_distro_families_via_id_like(self):
+        cases = {
+            'Fedora': ('NAME="Fedora Linux"\nID=fedora\n', 'fedora'),
+            'Arch': ('NAME="Arch Linux"\nID=arch\n', 'arch'),
+            'CachyOS': ('NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\n', 'arch'),
+            'openSUSE': ('NAME="openSUSE Tumbleweed"\nID=opensuse-tumbleweed\nID_LIKE="suse"\n', 'suse'),
+            'Mint': ('NAME="Linux Mint"\nID=linuxmint\nID_LIKE=ubuntu debian\n', 'debian'),
+            'Debian': ('NAME="Debian GNU/Linux"\nID=debian\n', 'debian'),
+        }
+        for label, (text, family) in cases.items():
+            with self.subTest(label=label):
+                distro = envcheck.identify_distro(
+                    envcheck.parse_os_release_text(text))
+                self.assertEqual(distro['family'], family)
+
+    def test_detect_distro_from_file_and_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'os-release'
+            path.write_text('ID=opensuse-leap\nVERSION_ID="15.5"\n'
+                            'PRETTY_NAME="openSUSE Leap 15.5"\n')
+            distro = envcheck.detect_distro(os_release_path=str(path))
+            self.assertEqual(distro['family'], 'suse')
+            self.assertEqual(distro['id'], 'opensuse-leap')
+            missing = envcheck.detect_distro(
+                os_release_path=os.path.join(tmp, 'does-not-exist'))
+            self.assertEqual(missing['family'], 'unknown')
+
+    def test_install_commands_per_family(self):
+        self.assertEqual(
+            envcheck.install_command('debian', ['python3-gi', 'gtk4']),
+            'sudo apt install -y python3-gi gtk4')
+        self.assertEqual(
+            envcheck.install_command('fedora', ['python3-gobject', 'gtk4']),
+            'sudo dnf install -y python3-gobject gtk4')
+        self.assertEqual(
+            envcheck.install_command('arch', ['python-gobject', 'gtk4']),
+            'sudo pacman -S --needed python-gobject gtk4')
+        self.assertEqual(
+            envcheck.install_command('suse', ['python3-gobject', 'gtk4']),
+            'sudo zypper install -y python3-gobject gtk4')
+        self.assertEqual(
+            envcheck.install_command('unknown', ['foo']),
+            '请手动安装以下软件包: foo')
+        self.assertEqual(
+            envcheck.install_command('debian', ['foo', 'foo', 'bar']),
+            'sudo apt install -y foo bar')
+
+    def test_ubuntu_2204_baseline_package_names(self):
+        expected = {
+            'python': 'python3',
+            'gi': 'python3-gi',
+            'gtk4': 'gir1.2-gtk-4.0',
+            'adw1': 'gir1.2-adw-1',
+            'gdkpixbuf': 'gir1.2-gdkpixbuf-2.0',
+            'numpy': 'python3-numpy',
+            'scipy': 'python3-scipy',
+            'libgtk4': 'libgtk-4-1',
+            'libadwaita': 'libadwaita-1-0',
+            'libgdkpixbuf': 'libgdk-pixbuf-2.0-0',
+            'libasound': 'libasound2',
+            'libopus': 'libopus0',
+            'pactl': 'pulseaudio-utils',
+            'parec': 'pulseaudio-utils',
+            'pacat': 'pulseaudio-utils',
+            'pw_cli': 'pipewire-bin',
+            'pw_dump': 'pipewire-bin',
+            'pw_cat': 'pipewire-bin',
+            'modprobe': 'kmod',
+            'vhci_hcd': 'linux-modules-extra-$(uname -r)',
+            'bluez': 'bluez',
+        }
+        for item_id, package in expected.items():
+            with self.subTest(item=item_id):
+                self.assertIn(package,
+                              envcheck.packages_for(item_id, 'debian'))
+        self.assertEqual(envcheck.packages_for('librnnoise', 'debian'), [])
+
+
+class ProbeAndHelperTests(unittest.TestCase):
+    def test_probe_imports_parses_subprocess_json(self):
+        payload = _all_ok_probe()
+        proc = SimpleNamespace(returncode=0, stdout=json.dumps(payload),
+                               stderr='')
+        with mock.patch.object(envcheck, 'run_command',
+                               return_value=proc) as run:
+            result = envcheck.probe_imports(python='/usr/bin/python3')
+        self.assertEqual(result['gi']['ok'], True)
+        self.assertEqual(result['scipy']['ok'], True)
+        args = run.call_args[0][0]
+        self.assertEqual(args[0], '/usr/bin/python3')
+        self.assertEqual(args[1], '-c')
+        self.assertIn("require_version", args[2])
+        self.assertIn("'Gtk', '4.0'", args[2])
+        self.assertIn("'Adw', '1'", args[2])
+
+    def test_probe_imports_handles_failure(self):
+        with mock.patch.object(envcheck, 'run_command',
+                               side_effect=OSError('boom')):
+            result = envcheck.probe_imports()
+        self.assertFalse(result['gi']['ok'])
+        self.assertIn('boom', result['gi']['error'])
+        self.assertFalse(result['numpy']['ok'])
+
+    def test_probe_imports_uses_subprocess_run(self):
+        payload = _all_ok_probe()
+        proc = SimpleNamespace(returncode=0, stdout=json.dumps(payload),
+                               stderr='')
+        with mock.patch.object(envcheck.subprocess, 'run',
+                               return_value=proc) as run:
+            result = envcheck.probe_imports(python='/usr/bin/python3')
+        self.assertTrue(result['gtk4']['ok'])
+        self.assertTrue(run.called)
+        args = run.call_args.args[0]
+        self.assertEqual(args[:2], ['/usr/bin/python3', '-c'])
+        self.assertEqual(run.call_args.kwargs['timeout'], 30)
+
+    def test_probe_imports_handles_bad_output(self):
+        proc = SimpleNamespace(returncode=1, stdout='Traceback...',
+                               stderr='ValueError: bad')
+        with mock.patch.object(envcheck, 'run_command', return_value=proc):
+            result = envcheck.probe_imports()
+        self.assertFalse(result['gtk4']['ok'])
+        self.assertIn('import probe failed', result['gtk4']['error'])
+
+    def test_mode_auto_detection_env_and_path(self):
+        self.assertEqual(
+            envcheck.detect_mode('auto', env={'APPDIR': '/tmp/AppDir'}),
+            'appimage')
+        self.assertEqual(
+            envcheck.detect_mode('source', env={'APPDIR': '/tmp/AppDir'}),
+            'source')
+        self.assertEqual(
+            envcheck.detect_mode('appimage', env={}), 'appimage')
+        # Repository package path is source mode.
+        self.assertEqual(
+            envcheck.detect_mode('auto', env={}, package_path=ROOT / 'ds5'),
+            'source')
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp) / 'AppDir'
+            pkg = appdir / 'usr/share/dualsense-linux/ds5'
+            pkg.mkdir(parents=True)
+            (appdir / 'AppRun').write_text('#!/bin/sh\n')
+            self.assertEqual(
+                envcheck.detect_mode('auto', env={}, package_path=pkg),
+                'appimage')
+            self.assertEqual(envcheck.detect_appdir(env={}, package_path=pkg),
+                             appdir)
+
+    def test_check_userland_source_uses_passed_env_and_venv(self):
+        items = []
+        env = {
+            'PATH': '/custom/bin',
+            'HOME': '/custom/home',
+            'CUSTOM_MARK': '1',
+            'PYTHONPATH': '/existing/pythonpath',
+        }
+        captured = {}
+
+        def fake_probe(python=None, env=None, timeout=30):
+            captured['python'] = python
+            captured['env'] = env
+            return _all_ok_probe()
+
+        with mock.patch.object(
+                envcheck, '_repo_venv_site_dirs',
+                return_value=['/fake/venv/site-packages']), \
+                mock.patch.object(envcheck, 'probe_imports',
+                                  side_effect=fake_probe), \
+                mock.patch.dict(os.environ, {'ENVCHECK_LEAK': '1',
+                                             'PATH': '/host/bin'}):
+            envcheck._check_userland('source', env, None, items)
+        probe_env = captured['env']
+        self.assertEqual(captured['python'], None)
+        self.assertEqual(probe_env['PATH'], '/custom/bin')
+        self.assertEqual(probe_env['CUSTOM_MARK'], '1')
+        self.assertNotIn('ENVCHECK_LEAK', probe_env)
+        self.assertEqual(
+            probe_env['PYTHONPATH'],
+            '/fake/venv/site-packages:/existing/pythonpath')
+
+        # Missing PATH falls back instead of failing subprocess setup.
+        captured.clear()
+        with mock.patch.object(
+                envcheck, '_repo_venv_site_dirs', return_value=[]), \
+                mock.patch.object(envcheck, 'probe_imports',
+                                  side_effect=fake_probe), \
+                mock.patch.dict(os.environ, {'PATH': '/host/bin'}):
+            envcheck._check_userland('source', {'CUSTOM_MARK': '2'}, None, [])
+        self.assertEqual(captured['env']['PATH'], '/host/bin')
+        self.assertNotIn('ENVCHECK_LEAK', captured['env'])
+
+    def test_check_userland_appimage_uses_passed_env_not_os_environ(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            appdir = tmp_path / 'AppDir'
+            bindir = appdir / 'usr/bin'
+            bindir.mkdir(parents=True)
+            bundled_py = bindir / 'python3'
+            bundled_py.write_text('')
+            bundled_py.chmod(0o755)
+            site = appdir / 'usr/lib/python3.10/site-packages'
+            site.mkdir(parents=True)
+            env = {
+                'PATH': '/custom/bin',
+                'HOME': '/custom/home',
+                'CUSTOM_MARK': '1',
+            }
+            captured = {}
+
+            def fake_probe(python=None, env=None, timeout=30):
+                captured['python'] = python
+                captured['env'] = env
+                return _all_ok_probe()
+
+            with mock.patch.object(envcheck, 'probe_imports',
+                                   side_effect=fake_probe), \
+                    mock.patch.dict(os.environ, {'ENVCHECK_LEAK': '1'}):
+                envcheck._check_userland('appimage', env, appdir, [])
+            probe_env = captured['env']
+            self.assertEqual(captured['python'], str(bundled_py))
+            self.assertEqual(probe_env['PYTHONHOME'], str(appdir / 'usr'))
+            self.assertEqual(probe_env['LD_LIBRARY_PATH'],
+                             str(appdir / 'usr/lib'))
+            self.assertIn(str(appdir / 'usr/share/dualsense-linux'),
+                          probe_env['PYTHONPATH'])
+            self.assertIn(str(site), probe_env['PYTHONPATH'])
+            self.assertNotIn('ENVCHECK_LEAK', probe_env)
+            self.assertEqual(probe_env['CUSTOM_MARK'], '1')
+
+    def test_check_python_resolves_bundled_symlink_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp) / 'AppDir'
+            bindir = appdir / 'usr/bin'
+            bindir.mkdir(parents=True)
+            target = bindir / 'python3.11'
+            target.write_text('')
+            (bindir / 'python3').symlink_to('python3.11')
+            items = []
+            with mock.patch.object(
+                    envcheck, 'platform',
+                    SimpleNamespace(python_version=lambda: '3.9.0')), \
+                    mock.patch.object(
+                        envcheck, 'sys',
+                        SimpleNamespace(version_info=(3, 9))):
+                envcheck._check_python('appimage', appdir, items)
+            self.assertEqual(items[0]['id'], 'python')
+            self.assertEqual(items[0]['status'], envcheck.OK)
+            self.assertTrue(items[0]['bundled'])
+
+            target.unlink()
+            target_old = bindir / 'python3.9'
+            target_old.write_text('')
+            (bindir / 'python3').unlink()
+            (bindir / 'python3').symlink_to('python3.9')
+            items = []
+            with mock.patch.object(
+                    envcheck, 'platform',
+                    SimpleNamespace(python_version=lambda: '3.9.0')), \
+                    mock.patch.object(
+                        envcheck, 'sys',
+                        SimpleNamespace(version_info=(3, 9))):
+                envcheck._check_python('appimage', appdir, items)
+            self.assertEqual(items[0]['status'], envcheck.MISSING)
+
+    def test_kernel_module_info_sysfs_modules_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sys_root = tmp_path / 'sys_module'
+            modules_root = tmp_path / 'modules'
+            sys_root.mkdir()
+            modules_root.mkdir()
+            with mock.patch.object(envcheck, 'SYS_MODULE_DIR', str(sys_root)), \
+                    mock.patch.object(envcheck, 'MODULES_DIR', str(modules_root)), \
+                    mock.patch.object(envcheck.platform, 'release',
+                                      return_value='6.1.0-test'), \
+                    mock.patch.object(envcheck, 'which', return_value=None):
+                # No sysfs, no tree -> missing.
+                info = envcheck.kernel_module_info('vhci-hcd')
+                self.assertFalse(info['available'])
+                # Loaded module in sysfs.
+                (sys_root / 'vhci_hcd').mkdir()
+                info = envcheck.kernel_module_info('vhci-hcd')
+                self.assertTrue(info['available'])
+                self.assertTrue(info['loaded'])
+                self.assertEqual(info['source'], 'loaded')
+                # Available in modules.dep.
+                (sys_root / 'vhci_hcd').rmdir()
+                rel = modules_root / '6.1.0-test'
+                rel.mkdir()
+                (rel / 'modules.dep').write_text(
+                    'kernel/drivers/usb/usbip/vhci-hcd.ko.zst:\n')
+                info = envcheck.kernel_module_info('vhci-hcd')
+                self.assertTrue(info['available'])
+                self.assertFalse(info['loaded'])
+                self.assertEqual(info['source'], 'file')
+                # Built-in module.
+                (rel / 'modules.dep').unlink()
+                (rel / 'modules.builtin').write_text(
+                    'kernel/sound/usb/snd-usb-audio.ko\n')
+                info = envcheck.kernel_module_info('snd-usb-audio')
+                self.assertTrue(info['available'])
+                self.assertEqual(info['source'], 'builtin')
+
+
+class AppImageBundledTests(unittest.TestCase):
+    """AppImage mode accepts bundled userland even when the host lacks it."""
+
+    def test_appimage_bundle_satisfies_required_items_without_host_libs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            appdir = tmp_path / 'AppDir'
+            typelibs = appdir / 'usr/lib/girepository-1.0'
+            typelibs.mkdir(parents=True)
+            for name in ('Gtk-4.0.typelib', 'Adw-1.typelib',
+                         'GdkPixbuf-2.0.typelib'):
+                (typelibs / name).write_bytes(b'typelib')
+            site = appdir / 'usr/lib/python3.14/site-packages'
+            for module in ('gi', 'numpy', 'scipy'):
+                moddir = site / module
+                moddir.mkdir(parents=True)
+                (moddir / '__init__.py').write_text('')
+            libdir = appdir / 'usr/lib'
+            for soname in ('libgtk-4.so.1', 'libadwaita-1.so.0',
+                           'libgdk_pixbuf-2.0.so.0', 'libasound.so.2',
+                           'libopus.so.0', 'librnnoise.so.0'):
+                (libdir / soname).write_bytes(b'ELF')
+            bindir = appdir / 'usr/bin'
+            bindir.mkdir(parents=True)
+            (bindir / 'python3').write_text('')
+            for command in ('pactl', 'parec', 'pacat', 'pw-cli', 'pw-dump',
+                            'pw-cat', 'modprobe'):
+                path = bindir / command
+                path.write_text('#!/bin/sh\n')
+                path.chmod(0o755)
+            rule = tmp_path / 'rule'
+            helper = tmp_path / 'helper'
+            rule.write_text('')
+            helper.write_text('')
+            env = {
+                'APPDIR': str(appdir),
+                'HOME': str(tmp_path / 'home'),
+                'XDG_RUNTIME_DIR': str(tmp_path / 'run'),
+                'DISPLAY': ':0',
+                'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/bus',
+            }
+            ok_kernel = {
+                'available': True, 'loaded': True, 'source': 'loaded',
+                'detail': '已加载',
+            }
+            with mock.patch.object(envcheck, 'which', return_value=None), \
+                    mock.patch.object(envcheck, 'find_library',
+                                      return_value=None), \
+                    mock.patch.object(envcheck, 'probe_imports',
+                                      return_value=_all_ok_probe()), \
+                    mock.patch.object(envcheck, 'kernel_module_info',
+                                      return_value=ok_kernel), \
+                    mock.patch.object(envcheck, 'UDEV_RULE_PATH', str(rule)), \
+                    mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(helper)):
+                report = envcheck.run_checks(
+                    mode='appimage', env=env,
+                    os_release_path=str(tmp_path / 'os-release'))
+            self.assertTrue(report['ok'], report['missing_required'])
+            self.assertEqual(report['mode'], 'appimage')
+            by_id = {item['id']: item for item in report['items']}
+            for item_id in ('python', 'gi', 'gtk4', 'adw1', 'gdkpixbuf',
+                            'numpy', 'scipy', 'libgtk4', 'libadwaita',
+                            'libgdkpixbuf', 'libasound', 'libopus',
+                            'librnnoise', 'pactl', 'parec', 'pacat',
+                            'pw_cli', 'pw_dump', 'pw_cat', 'modprobe'):
+                self.assertEqual(by_id[item_id]['status'], 'ok', item_id)
+                self.assertTrue(by_id[item_id]['bundled'], item_id)
+                self.assertIn('已捆绑', by_id[item_id]['detail'])
+            text = envcheck.format_report(report)
+            self.assertIn('已捆绑', text)
+
+    def test_appimage_missing_bundle_required_when_host_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            appdir = tmp_path / 'AppDir'
+            appdir.mkdir()
+            env = {'APPDIR': str(appdir), 'HOME': str(tmp_path / 'home')}
+            with mock.patch.object(envcheck, 'which', return_value=None), \
+                    mock.patch.object(envcheck, 'find_library',
+                                      return_value=None), \
+                    mock.patch.object(envcheck, 'probe_imports',
+                                      return_value={
+                                          k: {'ok': False, 'error': 'missing'}
+                                          for k in ('gi', 'gtk4', 'adw1',
+                                                    'gdkpixbuf', 'numpy',
+                                                    'scipy')}), \
+                    mock.patch.object(envcheck, 'kernel_module_info',
+                                      return_value={
+                                          'available': False, 'loaded': False,
+                                          'source': None, 'detail': 'missing'}):
+                report = envcheck.run_checks(
+                    mode='appimage', env=env,
+                    os_release_path=str(tmp_path / 'os-release'))
+            self.assertFalse(report['ok'])
+            self.assertIn('gtk4', report['missing_required'])
+            self.assertIn('libgtk4', report['missing_required'])
+            self.assertIn('pactl', report['missing_required'])
+
+
+
+class Ds5ctlLightweightTests(unittest.TestCase):
+    def test_light_commands_work_without_numpy_scipy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shutil.copy2(ROOT / 'ds5ctl', tmp_path / 'ds5ctl')
+            shutil.copy2(ROOT / 'VERSION', tmp_path / 'VERSION')
+            shutil.copytree(
+                ROOT / 'ds5', tmp_path / 'ds5',
+                ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
+            fake_mods = tmp_path / 'fake_mods'
+            fake_mods.mkdir()
+            (fake_mods / 'numpy.py').write_text(
+                'raise ImportError("simulated missing numpy")\n')
+            (fake_mods / 'scipy.py').write_text(
+                'raise ImportError("simulated missing scipy")\n')
+            ds5ctl = tmp_path / 'ds5ctl'
+            ds5ctl.chmod(0o755)
+            env = dict(os.environ)
+            env.pop('DS5_PYTHON', None)
+            env['HOME'] = str(tmp_path / 'home')
+            env['PYTHONPATH'] = str(fake_mods)
+
+            subprocess.run(['/bin/sh', '-n', str(ds5ctl)], check=True)
+            proc = subprocess.run(
+                [str(ds5ctl), '--version'], env=env,
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('ds5ctl 0.1.0', proc.stdout)
+            proc = subprocess.run(
+                [str(ds5ctl), '-h'], env=env,
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('usage:', proc.stdout.lower())
+            proc = subprocess.run(
+                [str(ds5ctl), 'devices'], env=env,
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = subprocess.run(
+                [str(ds5ctl), 'status'], env=env,
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0)
+            combined = proc.stdout + proc.stderr
+            self.assertIn('numpy', combined)
+            self.assertIn('环境检查报告', proc.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

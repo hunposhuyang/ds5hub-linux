@@ -2,6 +2,7 @@
 import argparse
 import time
 
+from . import __version__
 from .config import Config
 from .device import enumerate_devices
 
@@ -34,6 +35,8 @@ def cmd_status(_args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='ds5ctl')
+    p.add_argument(
+        '--version', action='version', version=f'%(prog)s {__version__}')
     sub = p.add_subparsers(dest='cmd', required=True)
 
     sub.add_parser('devices').set_defaults(fn=cmd_devices)

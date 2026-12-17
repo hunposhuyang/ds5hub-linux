@@ -116,9 +116,11 @@ if ! command -v modprobe >/dev/null 2>&1; then
     exit 1
 fi
 if ! modprobe vhci-hcd 2>/dev/null; then
+    kernel="$(uname -r 2>/dev/null || echo '<内核版本>')"
     echo "setup_root.sh: cannot load vhci-hcd." >&2
-    echo "  On Debian/Ubuntu install linux-modules-extra-\$(uname -r);" >&2
-    echo "  then rerun this script." >&2
+    echo "  Debian/Ubuntu: sudo apt install linux-modules-extra-$kernel" >&2
+    echo "  Fedora:        sudo dnf install kernel-modules-extra" >&2
+    echo "  Then rerun this script (or the AppImage's --setup-root)." >&2
     exit 1
 fi
 if ! modprobe hid_playstation 2>/dev/null; then

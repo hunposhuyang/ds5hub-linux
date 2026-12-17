@@ -54,13 +54,17 @@ dquote_escape() {
 }
 
 # Escape a value for a quoted Exec= argument in a Desktop Entry file.
+# First apply the Exec quoting layer (backslash, quote, backtick, dollar and
+# percent field codes), then the desktop-entry string-escaping layer which
+# doubles every backslash.  This matches ds5.appimage.desktop_exec_quote().
 desktop_escape() {
     printf '%s' "$1" | sed \
         -e 's/\\/\\\\/g' \
         -e 's/"/\\"/g' \
         -e 's/`/\\`/g' \
         -e 's/\$/\\$/g' \
-        -e 's/%/%%/g'
+        -e 's/%/%%/g' \
+        -e 's/\\/\\\\/g'
 }
 
 # ---------------------------------------------------------------------------
@@ -183,6 +187,7 @@ INSTALL_SCRIPT_PATH="$SCRIPT_DIR/install.sh"
 
 TMP_LAUNCHER=""
 TMP_DESKTOP=""
+PKG_VERSION=""
 cleanup() {
     [ -z "${TMP_LAUNCHER:-}" ] || rm -f -- "$TMP_LAUNCHER" 2>/dev/null || true
     [ -z "${TMP_DESKTOP:-}" ] || rm -f -- "$TMP_DESKTOP" 2>/dev/null || true
@@ -206,6 +211,59 @@ refresh_caches() {
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
     fi
+}
+
+normalize_arch() {
+    case "$1" in
+        x86_64|amd64) printf '%s' x86_64 ;;
+        aarch64|arm64) printf '%s' aarch64 ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+check_package_arch() {
+    build_info="$SCRIPT_DIR/usr/share/dualsense-linux/build-info"
+    [ -f "$build_info" ] || return 0
+    [ -r "$build_info" ] || die "无法读取安装包信息: $build_info"
+
+    pkg_arch=""
+    pkg_version=""
+    while IFS='=' read -r key value || [ -n "${key:-}" ]; do
+        [ -n "${key:-}" ] || continue
+        value="${value:-}"
+        value="${value%"$_CR"}"
+        case "$key" in
+            ARCH) pkg_arch="$value" ;;
+            VERSION) pkg_version="$value" ;;
+        esac
+    done < "$build_info"
+    PKG_VERSION="$pkg_version"
+
+    [ -n "$pkg_arch" ] || return 0
+
+    host_raw="$(uname -m)"
+    host_arch="$(normalize_arch "$host_raw")"
+    case "$host_arch" in
+        x86_64|aarch64) ;;
+        *) die "无法识别当前系统架构: $host_raw（仅支持 x86_64 与 aarch64）" ;;
+    esac
+    pkg_arch_norm="$(normalize_arch "$pkg_arch")"
+    if [ "$pkg_arch_norm" != "$host_arch" ]; then
+        die "安装包架构 ($pkg_arch) 与当前系统架构 ($host_raw, 对应 $host_arch) 不匹配；请下载适配 $host_arch 的安装包（DualSense-Linux-<版本>-$host_arch.tar.gz）后重试"
+    fi
+    return 0
+}
+
+read_package_version() {
+    v="${PKG_VERSION:-}"
+    if [ -z "$v" ] && [ -f "$SCRIPT_DIR/usr/share/doc/dualsense-linux/VERSION" ]; then
+        IFS= read -r v < "$SCRIPT_DIR/usr/share/doc/dualsense-linux/VERSION" || true
+    fi
+    if [ -z "$v" ] && [ -f "$SCRIPT_DIR/VERSION" ]; then
+        IFS= read -r v < "$SCRIPT_DIR/VERSION" || true
+    fi
+    v="${v%"$_CR"}"
+    printf '%s' "$v"
 }
 
 install_app_files() {
@@ -342,7 +400,12 @@ install_for_user() {
     install_icons
     refresh_caches
 
-    info "用户级安装完成。"
+    installed_version="$(read_package_version)"
+    if [ -n "$installed_version" ]; then
+        info "用户级安装完成（版本 $installed_version）。"
+    else
+        info "用户级安装完成。"
+    fi
     info "  应用目录: $APP_DIR"
     info "  启动器:   $LAUNCHER"
     info "  桌面文件: $DESKTOP_DEST"
@@ -443,38 +506,56 @@ invoke_root_sh() {
     if [ "$CUR_UID" -eq 0 ]; then
         (
             umask 022
+            # Keep identity variables supplied by a real sudo/pkexec caller,
+            # but never trust DS5_USER and reject malformed numeric IDs.
             unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
-                  PYTHONHOME PYTHONPATH PYTHONSTARTUP
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP \
+                  DS5_USER BASH_ENV ENV SUDO_ASKPASS CDPATH 2>/dev/null || true
+            case "${SUDO_UID:-}" in ''|*[!0-9]*) unset SUDO_UID ;; esac
+            case "${SUDO_GID:-}" in ''|*[!0-9]*) unset SUDO_GID ;; esac
+            case "${PKEXEC_UID:-}" in ''|*[!0-9]*) unset PKEXEC_UID ;; esac
+            unset SHELLOPTS BASHOPTS 2>/dev/null || true
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
             export PATH
-            printf '%s\n' "$RV_CONTENT" | /bin/sh -s -- "$@"
+            printf '%s\n' "$RV_CONTENT" | env -u SHELLOPTS -u BASHOPTS \
+                /bin/sh -s -- "$@"
         )
         return $?
     fi
     SUDO_BIN="$(command -v sudo 2>/dev/null || true)"
     PKEXEC_BIN="$(command -v pkexec 2>/dev/null || true)"
     if [ -n "$SUDO_BIN" ]; then
-        # Do not pass -E, and scrub loader/Python search paths before the
-        # privilege boundary; sudo's env_reset also keeps LD_LIBRARY_PATH out.
-        # sudo sets SUDO_USER and pkexec sets PKEXEC_UID for setup_root.sh.
+        # Do not pass -E, and scrub loader/Python search paths plus any
+        # caller-supplied identity/startup variables before the privilege
+        # boundary; sudo's env_reset also keeps LD_LIBRARY_PATH out.
+        # sudo sets SUDO_USER/SUDO_UID/SUDO_GID for setup_root.sh.
         (
             umask 022
             unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
-                  PYTHONHOME PYTHONPATH PYTHONSTARTUP
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP \
+                  SUDO_USER SUDO_UID SUDO_GID PKEXEC_UID DS5_USER \
+                  BASH_ENV ENV SUDO_ASKPASS CDPATH 2>/dev/null || true
+            unset SHELLOPTS BASHOPTS 2>/dev/null || true
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
             export PATH
-            printf '%s\n' "$RV_CONTENT" | "$SUDO_BIN" /bin/sh -s -- "$@"
+            printf '%s\n' "$RV_CONTENT" | env -u SHELLOPTS -u BASHOPTS \
+                "$SUDO_BIN" /bin/sh -s -- "$@"
         )
         return $?
     fi
     if [ -n "$PKEXEC_BIN" ]; then
+        # pkexec sets PKEXEC_UID itself; never inherit caller identity vars.
         (
             umask 022
             unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
-                  PYTHONHOME PYTHONPATH PYTHONSTARTUP
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP \
+                  SUDO_USER SUDO_UID SUDO_GID PKEXEC_UID DS5_USER \
+                  BASH_ENV ENV SUDO_ASKPASS CDPATH 2>/dev/null || true
+            unset SHELLOPTS BASHOPTS 2>/dev/null || true
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
             export PATH
-            printf '%s\n' "$RV_CONTENT" | "$PKEXEC_BIN" /bin/sh -s -- "$@"
+            printf '%s\n' "$RV_CONTENT" | env -u SHELLOPTS -u BASHOPTS \
+                "$PKEXEC_BIN" /bin/sh -s -- "$@"
         )
         return $?
     fi
@@ -484,15 +565,25 @@ invoke_root_sh() {
 
 resolve_root_script() {
     ROOT_SCRIPT=""
-    if [ -f "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
-        ROOT_SCRIPT="$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
-        return 0
-    fi
+    # Prefer the helper shipped with the distribution directory we are running
+    # from so an upgrade never executes an older installed helper.
     if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
         ROOT_SCRIPT="$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
         return 0
     fi
+    if [ -f "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
+        ROOT_SCRIPT="$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+        return 0
+    fi
     return 1
+}
+
+current_root_script() {
+    if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
+        printf '%s' "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+    elif [ -f "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
+        printf '%s' "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+    fi
 }
 
 run_root_setup() {
@@ -521,21 +612,18 @@ run_root_setup() {
 }
 
 uninstall_root_setup() {
+    if [ "$DO_ROOT" -eq 0 ]; then
+        info "已跳过 root 级卸载（--no-root）。"
+        return 0
+    fi
     if ! resolve_root_script; then
         warn "未找到 root 初始化脚本，无法自动移除 root 级系统配置"
         return 0
     fi
     uninstall_script="$ROOT_SCRIPT"
-    if [ "$DO_ROOT" -eq 0 ]; then
-        info "已跳过 root 级卸载（--no-root）。"
-        return 0
-    fi
     # Keep a manual-command hint that survives removal of APP_DIR.
-    if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
-        manual_root_script="$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
-    else
-        manual_root_script="$uninstall_script"
-    fi
+    manual_root_script="$(current_root_script)"
+    [ -n "$manual_root_script" ] || manual_root_script="$uninstall_script"
     uninstall_script_esc="$(dquote_escape "$manual_root_script")"
 
     info "尝试移除 root 级系统配置（需要管理员权限）..."
@@ -575,6 +663,7 @@ uninstall_for_user() {
 # ---------------------------------------------------------------------------
 case "$ACTION" in
     install)
+        check_package_arch
         install_for_user
         if [ "$DO_ROOT" -eq 1 ]; then
             rc=0
@@ -587,10 +676,13 @@ case "$ACTION" in
             fi
         else
             info "已跳过 root 初始化（--no-root）。"
-            root_script_esc="$(dquote_escape "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh")"
+            manual_root_script="$(current_root_script)"
             printf '稍后可运行: "%s" --setup-root\n' \
                 "$(dquote_escape "$INSTALL_SCRIPT_PATH")"
-            printf '或手动执行: sudo sh "%s"\n' "$root_script_esc"
+            if [ -n "$manual_root_script" ]; then
+                root_script_esc="$(dquote_escape "$manual_root_script")"
+                printf '或手动执行: sudo sh "%s"\n' "$root_script_esc"
+            fi
         fi
         ;;
     setup-root)

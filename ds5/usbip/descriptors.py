@@ -29,7 +29,6 @@ FALLBACK_PRODUCT = "DualSense Wireless Controller"
 FALLBACK_SERIAL = ""
 
 DEFAULT_JSON_PATH = Path(__file__).with_name("ds5_descriptors.json")
-PROFILE_PATH = Path("/tmp/ds5usbip/profiles/descriptors/ds5_composite.profile")
 
 # Descriptor types.
 DT_DEVICE = 0x01
@@ -410,43 +409,6 @@ def _extract_configuration_descriptor(data: bytes) -> bytes:
     return bytes(data[offset : offset + total_length])
 
 
-def _parse_profile(path: Path) -> dict[str, Any]:
-    """Parse the Windows reference project's descriptor profile (fallback)."""
-    sections: dict[str, list[str]] = {}
-    section = ""
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-            continue
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        if key.strip() == "bytes":
-            tokens = value.split()
-            raw = bytes(
-                int(token[2:] if token.lower().startswith("0x") else token, 16)
-                for token in tokens
-            )
-            sections.setdefault(section, []).append(raw.hex())
-
-    device = bytes.fromhex(sections["device_descriptor"][0])
-    config = bytes.fromhex(sections["configuration_descriptor"][0])
-    hid = bytes.fromhex(sections["hid_report_descriptor"][0]) if "hid_report_descriptor" in sections else b""
-    return {
-        "device_descriptor": device,
-        "configuration_descriptor": config,
-        "hid_report_descriptor": hid,
-        "strings": {
-            "manufacturer": FALLBACK_MANUFACTURER,
-            "product": FALLBACK_PRODUCT,
-            "serial": FALLBACK_SERIAL,
-        },
-    }
-
-
 def capture_real(
     sysfs_root: str | Path = "/sys/bus/usb/devices",
     hid_root: str | Path = "/sys/bus/hid/devices",
@@ -458,8 +420,7 @@ def capture_real(
     Returns a dict with ``device_descriptor`` (18 bytes),
     ``configuration_descriptor`` (wTotalLength bytes), ``hid_report_descriptor``
     and ``strings`` (manufacturer/product/serial text).  If sysfs is not
-    available, the committed JSON capture (or the reference profile) is used
-    when ``fallback`` is true.
+    available, the committed JSON capture is used when ``fallback`` is true.
     """
     try:
         device_dir = find_real_device(sysfs_root)
@@ -493,14 +454,6 @@ def capture_real(
         json_file = Path(json_path)
         if json_file.is_file():
             return load_descriptors(json_file)
-        if PROFILE_PATH.is_file():
-            data = _parse_profile(PROFILE_PATH)
-            validate_layout(
-                data["device_descriptor"],
-                data["configuration_descriptor"],
-                data["hid_report_descriptor"],
-            )
-            return data
         raise FileNotFoundError(
             f"sysfs descriptors unavailable ({exc}) and no fallback capture found"
         ) from exc
