@@ -184,17 +184,17 @@ class BridgeTest(unittest.TestCase):
             with self.bt.lock:
                 found = [w for w in self.bt.writes
                          if len(w) == 398 and w[0] == 0x36]
-            if len(found) >= 2 and bytes(found[-1][4:51]) == bytes(common):
+            if len(found) >= 2 and bytes(found[-1][13:60]) == bytes(common):
                 break
             time.sleep(0.01)
         with self.bt.lock:
             streams = [w for w in self.bt.writes if len(w) == 398 and w[0] == 0x36]
         self.assertGreaterEqual(len(streams), 2, 'no mic-only 0x36 stream packets')
         rep = streams[-1]
-        self.assertEqual(rep[2:4], b'\x90\x3f')
-        self.assertEqual(bytes(rep[4:51]), bytes(common))
-        self.assertEqual(rep[67], 0x91)
-        self.assertTrue(rep[67 + 2] & 0x01, 'mic bit not set in 0x36 packet')
+        self.assertEqual(rep[2:4], b'\x91\x07')
+        self.assertTrue(rep[4] & 0x01, 'mic bit not set in 0x36 config block')
+        self.assertEqual(rep[11:13], b'\x90\x3f')
+        self.assertEqual(bytes(rep[13:60]), bytes(common))
 
     def test_feature_09_live_gets_mac_xor_and_local_fallback(self):
         live = self.backend.get_feature_report(0x09, 20)
@@ -1003,12 +1003,10 @@ class BridgeMicTest(unittest.TestCase):
 
     def test_stream_report_mic_flag(self):
         rep = bytearray(self.backend.stream.build(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=True))
-        self.assertEqual(rep[2], 0x90)
-        # 0x91 block starts at byte 67; its payload byte 2 carries the mic bit.
-        self.assertEqual(rep[67], 0x91)
-        self.assertEqual(rep[67 + 2], 0xFF)
+        self.assertEqual(rep[2], 0x91)
+        self.assertEqual(rep[4], 0xFF)
         rep_off = bytearray(self.backend.stream.build(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=False))
-        self.assertEqual(rep_off[67 + 2], 0xFE)
+        self.assertEqual(rep_off[4], 0xFE)
 
 
 if __name__ == '__main__':

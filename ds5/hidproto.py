@@ -152,11 +152,19 @@ _UNSET = object()
 class StreamReport:
     """Builder for 398-byte Bluetooth 0x36 audio/haptics stream packets.
 
+    Layout verified against SAxense / DS5_Bridge / DS5Dongle captures:
+      [2:11]    config block 0x91 len 7: mask (0xFE, or 0xFF with mic),
+                5x buffer depth, audio packet counter
+      [11:76]   state block 0x90 len 63: 47-byte common state + 16 zero bytes
+      [76:142]  haptics block 0x92 len 64: 64-byte S8 stereo 3 kHz PCM
+      [142:344] speaker block 0x93 len 200: 200-byte Opus frame
+      [394:398] CRC32 (seed 0xA2)
+
     The instance keeps packet and audio sequence counters; each build advances
     them unless an explicit value is supplied.
     """
 
-    def __init__(self, common47=None, latency=0x60, audio_seq=0,
+    def __init__(self, common47=None, latency=0x40, audio_seq=0,
                  haptics64=None, opus200=None, seq=0):
         self.common47 = common47
         self.latency = latency
@@ -192,42 +200,50 @@ class StreamReport:
         haptics = self.haptics64 if haptics64 is _UNSET else haptics64
         opus = self.opus200 if opus200 is _UNSET else opus200
 
-        out = bytearray(BT_STREAM_SIZE)
-        out[0] = BT_STREAM_ID
-        out[1] = packet_seq << 4
-        pos = 2
-
-        # State block 0x90: 65 bytes = id, len 0x3f, 47-byte common, 16 zeros.
-        out[pos] = 0x90
-        out[pos + 1] = 0x3F
-        out[pos + 2:pos + 2 + COMMON_SIZE] = common
-        pos += 2 + 63
-
-        # Timing block 0x91: 9 bytes = id, len 0x07, 0xfe, 5x latency, audio seq.
-        out[pos] = 0x91
-        out[pos + 1] = 0x07
-        out[pos + 2] = 0xFE | (1 if mic else 0)
-        out[pos + 3:pos + 8] = bytes((lat,)) * 5
-        out[pos + 8] = audio
-        pos += 9
-
-        if opus is not None:
-            raw_opus = bytes(opus)
-            if len(raw_opus) != 200:
-                raise ValueError('opus200 must be 200 bytes')
-            out[pos] = 0x95
-            out[pos + 1] = 0xC8
-            out[pos + 2:pos + 2 + 200] = raw_opus
-            pos += 202
-
+        # Validate optional audio blocks before building.
+        raw_haptics = None
         if haptics is not None:
             raw_haptics = bytes(haptics)
             if len(raw_haptics) != 64:
                 raise ValueError('haptics64 must be 64 bytes')
-            out[pos] = 0x92
-            out[pos + 1] = 0x40
-            out[pos + 2:pos + 2 + 64] = raw_haptics
-            pos += 66
+        raw_opus = None
+        if opus is not None:
+            raw_opus = bytes(opus)
+            if len(raw_opus) != 200:
+                raise ValueError('opus200 must be 200 bytes')
+
+        out = bytearray(BT_STREAM_SIZE)
+        out[0] = BT_STREAM_ID
+        out[1] = packet_seq << 4
+
+        # Config block 0x91 at bytes 2..10 (9 bytes: id, len, 7 payload).
+        out[2] = 0x91
+        out[3] = 0x07
+        out[4] = 0xFE | (1 if mic else 0)
+        out[5:10] = bytes((lat,)) * 5
+        out[10] = audio
+
+        # State block 0x90 at bytes 11..75 (65 bytes: id, len, 63 payload).
+        out[11] = 0x90
+        out[12] = 0x3F
+        out[13:13 + COMMON_SIZE] = common
+        # bytes 60..75 stay zero (16 bytes of padding)
+
+        # Audio blocks keep fixed offsets: haptics at 76, speaker at 142.
+        if raw_haptics is not None:
+            out[76] = 0x92
+            out[77] = 0x40
+            out[78:142] = raw_haptics
+        elif raw_opus is not None:
+            # Keep the haptics block present (silence) so the speaker block
+            # remains at its fixed offset 142.
+            out[76] = 0x92
+            out[77] = 0x40
+
+        if raw_opus is not None:
+            out[142] = 0x93  # internal speaker; 0x96 is the headphone jack
+            out[143] = 0xC8
+            out[144:344] = raw_opus
 
         out[394:398] = crc32_for(CRC_SEED_OUTPUT, out)
         return out

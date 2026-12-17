@@ -173,25 +173,24 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(report[0], 0x36)
         self.assertEqual(report[1], 0x00)
 
-        # Block 0x90: bytes 2..67 (65 bytes: 2 header + 63 payload).
-        self.assertEqual(report[2:4], b'\x90\x3f')
-        self.assertEqual(bytes(report[4:51]), self.common)
-        self.assertEqual(bytes(report[51:67]), bytes(16))
+        # Block 0x91 (config): bytes 2..11 (9 bytes: 2 header + 7 payload).
+        self.assertEqual(report[2:5], b'\x91\x07\xfe')
+        self.assertEqual(bytes(report[5:10]), bytes([0x60]) * 5)
+        self.assertEqual(report[10], 0)
 
-        # Block 0x91: bytes 67..76 (9 bytes).
-        self.assertEqual(report[67:70], b'\x91\x07\xfe')
-        self.assertEqual(bytes(report[70:75]), bytes([0x60]) * 5)
-        self.assertEqual(report[75], 0)
+        # Block 0x90 (state): bytes 11..76 (65 bytes: 2 header + 63 payload).
+        self.assertEqual(report[11:14], b'\x90\x3f' + self.common[:1])
+        self.assertEqual(bytes(report[13:60]), self.common)
+        self.assertEqual(bytes(report[60:76]), bytes(16))
 
-        # Block 0x95: bytes 76..278 (202 bytes).
-        self.assertEqual(report[76:78], b'\x95\xc8')
-        self.assertEqual(bytes(report[78:278]), self.opus)
+        # Block 0x92 (haptics): bytes 76..142 (66 bytes).
+        self.assertEqual(report[76:79], b'\x92\x40' + self.haptics[:1])
+        self.assertEqual(bytes(report[78:142]), self.haptics)
 
-        # Block 0x92: bytes 278..344 (66 bytes).
-        self.assertEqual(report[278:280], b'\x92\x40')
-        self.assertEqual(bytes(report[280:344]), self.haptics)
+        # Block 0x93 (speaker): bytes 142..344 (202 bytes).
+        self.assertEqual(report[142:145], b'\x93\xc8' + self.opus[:1])
+        self.assertEqual(bytes(report[144:344]), self.opus)
 
-        self.assertEqual(2 + 65 + 9 + 202 + 66, 344)
         self.assertEqual(bytes(report[344:394]), bytes(50))
         self.assertEqual(bytes(report[394:398]), hp.crc32_for(0xA2, report))
         self.assertEqual(bytes(report[394:398]), ref_crc32(0xA2, report))
@@ -211,9 +210,12 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(bytes(p2[394:398]), ref_crc32(0xA2, p2))
 
         p3 = builder.build(common47=self.common, opus200=self.opus, haptics64=None)
-        self.assertEqual(p3[76:78], b'\x95\xc8')
-        self.assertEqual(bytes(p3[78:278]), self.opus)
-        self.assertEqual(bytes(p3[278:394]), bytes(116))
+        # The haptics block stays present (silence) so speaker stays at 142.
+        self.assertEqual(p3[76:78], b'\x92\x40')
+        self.assertEqual(bytes(p3[78:142]), bytes(64))
+        self.assertEqual(p3[142:144], b'\x93\xc8')
+        self.assertEqual(bytes(p3[144:344]), self.opus)
+        self.assertEqual(bytes(p3[344:394]), bytes(50))
         self.assertEqual(bytes(p3[394:398]), ref_crc32(0xA2, p3))
 
     def test_counters_and_defaults(self):
@@ -225,17 +227,17 @@ class TestStreamReport(unittest.TestCase):
         p2 = builder.build()
         p3 = builder.build()
         self.assertEqual([p[1] for p in (p1, p2, p3)], [0x00, 0x10, 0x20])
-        self.assertEqual([p[75] for p in (p1, p2, p3)], [5, 6, 7])
+        self.assertEqual([p[10] for p in (p1, p2, p3)], [5, 6, 7])
         for p in (p1, p2, p3):
-            self.assertEqual(bytes(p[70:75]), bytes([0x70]) * 5)
+            self.assertEqual(bytes(p[5:10]), bytes([0x70]) * 5)
             self.assertEqual(bytes(p[394:398]), ref_crc32(0xA2, p))
 
         explicit = builder.build(audio_seq=200, seq=15)
         self.assertEqual(explicit[1], 0xF0)
-        self.assertEqual(explicit[75], 200)
+        self.assertEqual(explicit[10], 200)
         wrapped = builder.build()
         self.assertEqual(wrapped[1], 0x00)
-        self.assertEqual(wrapped[75], 201)
+        self.assertEqual(wrapped[10], 201)
 
     def test_invalid_lengths(self):
         builder = hp.StreamReport()
