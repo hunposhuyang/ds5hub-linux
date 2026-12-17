@@ -200,7 +200,16 @@ SUBSYSTEM=="hidraw", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="hidraw", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="input", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="input", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"
+# Bluetooth DualSense/Edge nodes are owned by the desktop user so the bridge
+# can chmod 0000 while active and restore access on stop (hides the physical
+# controller from Steam/SDL/browser duplicate input). USB/virtual nodes stay
+# on the uaccess rule above.
+SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0CE6.*", OWNER="@TARGET_USER@", MODE="0600"
+SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0DF2.*", OWNER="@TARGET_USER@", MODE="0600"
+SUBSYSTEM=="input", KERNELS=="0005:054C:0CE6.*", OWNER="@TARGET_USER@", MODE="0600"
+SUBSYSTEM=="input", KERNELS=="0005:054C:0DF2.*", OWNER="@TARGET_USER@", MODE="0600"
 EOS
+sed -i "s/@TARGET_USER@/$TARGET_USER/g" "$UDEV_RULE"
 chmod 644 "$UDEV_RULE"
 run_udevadm udevadm control --reload-rules
 run_udevadm udevadm trigger --action=change --subsystem-match=hidraw

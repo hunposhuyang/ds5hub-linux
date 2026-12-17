@@ -87,18 +87,41 @@ def wait_hidraw(uniq, timeout=3.0, *, hid_id=None, sysfs_root=None, dev_root=Non
         time.sleep(0.05)
 
 
-def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None):
-    """Grab evdev nodes belonging to the BT hid device so games see only the virtual pad."""
+def _ensure_node_owner_access(path):
+    """Restore owner rw if a previous crash left a node hidden; ignore nodes we do not own."""
+    try:
+        st = os.stat(path)
+        if (st.st_mode & 0o600) != 0o600 and st.st_uid == os.getuid():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None,
+                          paths=None):
+    """Grab evdev nodes belonging to the BT hid device so games see only the virtual pad.
+
+    All /dev/input nodes of the physical BT device are also recorded in
+    ``paths`` (legacy js/mouse nodes included; Chromium's Gamepad API opens
+    /dev/input/js* directly), so the bridge can hide them while active.
+    """
     if not hid_id:
         return []
     grabbed = []
     input_root = _input_class_root(sysfs_root)
     dev_root_path = pathlib.Path(dev_root) if dev_root is not None else pathlib.Path(DEV_ROOT)
-    for node in glob.glob(str(input_root / 'event*')):
+    for node in sorted(glob.glob(str(input_root / '*'))):
         rp = os.path.realpath(node)
         if hid_id not in rp:
             continue
-        devnode = dev_root_path / 'input' / os.path.basename(node)
+        name = os.path.basename(node)
+        devnode = dev_root_path / 'input' / name
+        if not name.startswith('event'):
+            if paths is not None and devnode.exists():
+                _ensure_node_owner_access(devnode)
+                paths.append(str(devnode))
+            continue
+        _ensure_node_owner_access(devnode)
         try:
             fd = os.open(str(devnode), os.O_RDONLY | os.O_NONBLOCK)
         except PermissionError as exc:
@@ -113,6 +136,8 @@ def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None
         try:
             fcntl.ioctl(fd, EVIOCGRAB, 1)
             grabbed.append(fd)
+            if paths is not None:
+                paths.append(str(devnode))
         except PermissionError as exc:
             try:
                 os.close(fd)
@@ -657,6 +682,7 @@ class Bridge:
         self._attached = False
         self.hid_id = None
         self.grabbed = []
+        self.hidden_modes = {}
         self._error = None
         self._running = False
         self._mic_controls = None
@@ -733,6 +759,32 @@ class Bridge:
             return enumerate_devices(sysfs_root=self.sysfs_root, dev_root=self.dev_root)
         return enumerate_devices()
 
+    def _hide_node(self, path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        if st.st_uid != os.getuid():
+            log.warning('无法隐藏原始蓝牙输入节点 %s: 节点不归当前用户所有（请重新运行 sudo tools/setup_root.sh）', path)
+            return
+        mode = st.st_mode & 0o777
+        if mode == 0:
+            mode = 0o600
+        try:
+            os.chmod(path, 0)
+        except OSError as exc:
+            log.warning('无法隐藏原始蓝牙输入节点 %s: %s', path, exc)
+            return
+        self.hidden_modes[path] = mode
+
+    def _restore_hidden_nodes(self):
+        for path, mode in list(self.hidden_modes.items()):
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+        self.hidden_modes.clear()
+
     def start(self):
         with self.lock:
             if self.running:
@@ -768,13 +820,22 @@ class Bridge:
                     if newdev is not None and newdev.path != dev.path:
                         dev.path = newdev.path
                 grab_errors = []
+                grabbed_paths = []
                 grabbed = grab_duplicate_evdevs(
                     hid_id or '', sysfs_root=self.sysfs_root,
-                    dev_root=self.dev_root, errors=grab_errors)
+                    dev_root=self.dev_root, errors=grab_errors,
+                    paths=grabbed_paths)
                 if grab_errors:
                     raise RuntimeError('无法独占重复输入设备: ' + '; '.join(grab_errors))
+                _ensure_node_owner_access(dev.path)
                 dev.open(nonblocking=False)
                 opened = True
+                # Hide the physical BT nodes from other userspace (Steam/SDL/
+                # browser) while we keep the already-open fds.  The udev rule
+                # makes them owned by the desktop user so chmod is permitted.
+                self.hidden_modes = {}
+                for path in [dev.path] + grabbed_paths:
+                    self._hide_node(path)
                 backend = BridgeBackend(dev)
                 if self._mic_controls is not None:
                     backend.set_mic_controls(*self._mic_controls)
@@ -808,6 +869,7 @@ class Bridge:
                         os.close(fd)
                     except OSError:
                         pass
+                self._restore_hidden_nodes()
                 self._running = False
                 return False
             self.dev = dev
@@ -866,4 +928,5 @@ class Bridge:
                 except OSError:
                     pass
             self.grabbed = []
+            self._restore_hidden_nodes()
             self._running = False

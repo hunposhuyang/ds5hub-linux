@@ -17,7 +17,7 @@ from ds5.bridge import Bridge, BridgeBackend  # noqa: E402
 
 
 class FakeBtDev:
-    def __init__(self, path='/dev/hidraw0', uniq='d4:2f:4b:5c:48:3f'):
+    def __init__(self, path='/dev/hidraw-test0', uniq='d4:2f:4b:5c:48:3f'):
         self.path = path
         self.vendor = 0x054C
         self.product = 0x0CE6
@@ -75,12 +75,12 @@ def make_sysfs(tmp, bound='playstation'):
 class DriverBindingTests(unittest.TestCase):
     def test_start_keeps_existing_driver_binding_and_stop_leaves_it_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, _devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=None), \
                     mock.patch('ds5.bridge.vhci.detach') as detach:
-                b = Bridge(port=0, sysfs_root=str(root))
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 try:
                     self.assertTrue(b.start(), b.error)
                     self.assertTrue(dev.opened)
@@ -101,11 +101,11 @@ class DriverBindingTests(unittest.TestCase):
 
     def test_start_failure_leaves_driver_binding_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, _devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', side_effect=RuntimeError('vhci missing')):
-                b = Bridge(port=0, sysfs_root=str(root))
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 self.assertFalse(b.start())
                 self.assertIn('vhci missing', b.error)
                 drivers = root / 'bus/hid/drivers'
@@ -166,14 +166,79 @@ class DriverBindingTests(unittest.TestCase):
                 finally:
                     b.stop()
 
+    def test_start_hides_physical_nodes_and_stop_restores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            evdir = root / 'devices' / hid_id / 'input/input0'
+            evdir.mkdir(parents=True)
+            (evdir / 'event0').write_text('')
+            (root / 'class/input/event0').symlink_to(evdir / 'event0')
+            (root / 'class/input/js0').symlink_to(evdir / 'event0')
+            (devroot / 'input').mkdir()
+            evfile = devroot / 'input/event0'
+            evfile.write_text('')
+            os.chmod(evfile, 0o644)
+            jsfile = devroot / 'input/js0'
+            jsfile.write_text('')
+            os.chmod(jsfile, 0o644)
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0o600)
+            dev = FakeBtDev(path=str(hidraw_file))
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge.fcntl.ioctl', return_value=0):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    self.assertEqual(os.stat(hidraw_file).st_mode & 0o777, 0)
+                    self.assertEqual(os.stat(evfile).st_mode & 0o777, 0)
+                    self.assertEqual(os.stat(jsfile).st_mode & 0o777, 0)
+                    self.assertEqual(len(b.grabbed), 1)
+                finally:
+                    b.stop()
+                self.assertEqual(os.stat(hidraw_file).st_mode & 0o777, 0o600)
+                self.assertEqual(os.stat(evfile).st_mode & 0o777, 0o644)
+                self.assertEqual(os.stat(jsfile).st_mode & 0o777, 0o644)
+                self.assertEqual(b.grabbed, [])
+
+    def test_stale_hidden_node_is_restored_before_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            evdir = root / 'devices' / hid_id / 'input/input0'
+            evdir.mkdir(parents=True)
+            (evdir / 'event0').write_text('')
+            (root / 'class/input/event0').symlink_to(evdir / 'event0')
+            (devroot / 'input').mkdir()
+            evfile = devroot / 'input/event0'
+            evfile.write_text('')
+            os.chmod(evfile, 0)
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0)
+            dev = FakeBtDev(path=str(hidraw_file))
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge.fcntl.ioctl', return_value=0):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    self.assertEqual(len(b.grabbed), 1)
+                finally:
+                    b.stop()
+                self.assertEqual(os.stat(hidraw_file).st_mode & 0o777, 0o600)
+                self.assertEqual(os.stat(evfile).st_mode & 0o777, 0o600)
+
     def test_original_hid_generic_binding_is_kept_on_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, _devroot, hid_id = make_sysfs(tmp, bound='hid-generic')
+            root, devroot, hid_id = make_sysfs(tmp, bound='hid-generic')
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=None), \
                     mock.patch('ds5.bridge.vhci.detach'):
-                b = Bridge(port=0, sysfs_root=str(root))
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 try:
                     self.assertTrue(b.start(), b.error)
                     drivers = root / 'bus/hid/drivers'
@@ -187,12 +252,12 @@ class DriverBindingTests(unittest.TestCase):
 
     def test_stop_detaches_when_three_field_attach_returns_none(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, _devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=None), \
                     mock.patch('ds5.bridge.vhci.detach') as detach:
-                b = Bridge(port=0, busid='1-1', sysfs_root=str(root))
+                b = Bridge(port=0, busid='1-1', sysfs_root=str(root), dev_root=str(devroot))
                 try:
                     self.assertTrue(b.start(), b.error)
                     b.stop()
@@ -202,13 +267,13 @@ class DriverBindingTests(unittest.TestCase):
 
     def test_stop_detaches_attached_port_and_records_detach_error(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, _devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=4), \
                     mock.patch('ds5.bridge.vhci.detach',
                                side_effect=RuntimeError('detach failed')) as detach:
-                b = Bridge(port=0, sysfs_root=str(root))
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 try:
                     self.assertTrue(b.start(), b.error)
                     self.assertEqual(b.attached_port, 4)
@@ -222,7 +287,7 @@ class DriverBindingTests(unittest.TestCase):
 class BridgePortTests(unittest.TestCase):
     def test_port_conflict_falls_back_to_ephemeral_port(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, _devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
             dev = FakeBtDev()
             holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             holder.bind(('127.0.0.1', 0))
@@ -232,7 +297,7 @@ class BridgePortTests(unittest.TestCase):
                 with mock.patch('ds5.bridge.find_device', return_value=dev), \
                         mock.patch('ds5.bridge.vhci.attach', return_value=None) as attach, \
                         mock.patch('ds5.bridge.vhci.detach'):
-                    b = Bridge(port=busy_port, sysfs_root=str(root))
+                    b = Bridge(port=busy_port, sysfs_root=str(root), dev_root=str(devroot))
                     try:
                         self.assertTrue(b.start(), b.error)
                         self.assertNotEqual(b.port, busy_port)
