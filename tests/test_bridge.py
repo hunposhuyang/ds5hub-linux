@@ -708,6 +708,22 @@ class BridgeMicTest(unittest.TestCase):
         self.backend.start()
         self.addCleanup(self.backend.stop_all)
 
+    def test_start_unmutes_hardware_microphone(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        backend.start()
+        try:
+            with bt.lock:
+                writes = [bytes(w) for w in bt.writes]
+            unmute = [w for w in writes
+                      if len(w) == 78 and w[0] == 0x31
+                      and (w[3 + 1] & 0x03) == 0x03
+                      and w[3 + 8] == 0
+                      and (w[3 + 9] & 0x10) == 0]
+            self.assertTrue(unmute, 'BridgeBackend.start did not send mic unmute report')
+        finally:
+            backend.stop_all()
+
     def test_mic_control_report(self):
         from ds5 import btmic, hidproto
         rep = btmic.mic_control_report(3, True)

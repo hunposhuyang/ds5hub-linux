@@ -625,7 +625,23 @@ class BridgeBackend(DeviceBackend):
                 self._record_loop_error('stream', exc, 'stream_errors')
                 return
 
+    def _send_unmute_mic_report(self):
+        rep = hidproto.bt_output(
+            self.next_seq(),
+            valid_flag1=(hidproto.VALID_FLAG1_MIC_MUTE_LED
+                         | hidproto.VALID_FLAG1_POWER_SAVE_CONTROL),
+            mute_button_led=0,
+            power_save_control=0)
+        return self._bt_write(rep)
+
     def start(self):
+        # The controller may boot or reconnect in a persisted muted state;
+        # sync the hardware mic mute with the host-side default (unmuted) so
+        # Opus microphone packets carry audio instead of silence.
+        try:
+            self._send_unmute_mic_report()
+        except Exception as exc:
+            log.warning('初始化麦克风解除静音失败: %s', exc)
         for target in (self._rx_loop, self._iso_out_loop, self._stream_loop):
             t = threading.Thread(target=target, daemon=True)
             t.start()
