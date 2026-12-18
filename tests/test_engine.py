@@ -444,6 +444,35 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertEqual(eng.status['bridge_driver_state'], 'restored')
         self.assertEqual(eng.status['bridge_cleanup_errors'], [])
 
+    def test_bridge_cleanup_retry_blocks_new_bridge_start(self):
+        eng = Engine(self._config({'mic_denoise': False}), manage_bridge=True)
+        eng.running.set()
+
+        class StuckCleanupBridge:
+            error = 'cleanup failed'
+            driver_state = 'restore_failed'
+            driver_error = 'restore failed'
+            cleanup_errors = ['restore failed']
+            hidden_modes = {'/dev/input/event9': 0o600}
+            running = True
+
+            def stop(self):
+                self.running = False
+
+        bridge = StuckCleanupBridge()
+        eng._bridge = bridge
+        eng._stop_bridge_locked()
+        self.assertIs(eng._bridge_cleanup_retry, bridge)
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device', return_value=raw), \
+                mock.patch('ds5.bridge.Bridge',
+                           side_effect=AssertionError('must not start')):
+            eng._bridge_step()
+        self.assertIs(eng._bridge_cleanup_retry, bridge)
+        self.assertIsNone(eng._bridge)
+
     def test_bridge_start_failure_merges_original_and_cleanup_errors(self):
         eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
                      manage_bridge=True)

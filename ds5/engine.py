@@ -279,16 +279,24 @@ class Engine:
         except Exception:
             self.status['bridge_cleanup_errors'] = []
 
-    def _bridge_has_cleanup_issues(self, bridge):
+    def _bridge_cleanup_needs_retry(self, bridge):
         if bridge is None:
             return False
         if getattr(bridge, 'driver_state', None) == 'restore_failed':
             return True
-        if getattr(bridge, 'cleanup_errors', None):
-            return True
         if getattr(bridge, 'hidden_modes', None):
             return True
         return False
+
+    def _retain_bridge_for_cleanup_locked(self, bridge):
+        if bridge is None:
+            return
+        self._capture_bridge_diagnostics(bridge)
+        self._merge_bridge_error(getattr(bridge, 'error', None))
+        if self._bridge_cleanup_needs_retry(bridge):
+            self._bridge_cleanup_retry = bridge
+        elif self._bridge_cleanup_retry is bridge:
+            self._bridge_cleanup_retry = None
 
     def _retry_bridge_cleanup_locked(self):
         b = self._bridge_cleanup_retry
@@ -298,11 +306,7 @@ class Engine:
             b.stop()
         except Exception as exc:
             self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
-        else:
-            self._merge_bridge_error(getattr(b, 'error', None))
-        self._capture_bridge_diagnostics(b)
-        if not self._bridge_has_cleanup_issues(b):
-            self._bridge_cleanup_retry = None
+        self._retain_bridge_for_cleanup_locked(b)
 
     def _stop_bridge_locked(self):
         b = self._bridge
@@ -312,14 +316,7 @@ class Engine:
                 b.stop()
             except Exception as exc:
                 self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
-                self._merge_bridge_error(getattr(b, 'error', None))
-            else:
-                self._merge_bridge_error(getattr(b, 'error', None))
-            self._capture_bridge_diagnostics(b)
-            if self._bridge_has_cleanup_issues(b):
-                self._bridge_cleanup_retry = b
-            elif self._bridge_cleanup_retry is b:
-                self._bridge_cleanup_retry = None
+            self._retain_bridge_for_cleanup_locked(b)
         self.status['bridge'] = 'off'
 
     def stop(self):
@@ -400,7 +397,7 @@ class Engine:
                     self._merge_bridge_error(
                         f'{type(exc).__name__}: {exc}')
                 after_err = getattr(b, 'error', None)
-                self._capture_bridge_diagnostics(b)
+                self._retain_bridge_for_cleanup_locked(b)
                 self._bridge = None
                 b = None
                 if want and not usb_phys:
@@ -408,6 +405,7 @@ class Engine:
                     self._merge_bridge_error(after_err or err)
                     self._bridge_retry_at = 0.0
             if want and not usb_phys and self._bridge is None \
+                    and self._bridge_cleanup_retry is None \
                     and time.monotonic() >= self._bridge_retry_at:
                 bt = find_device('bt')
                 if bt is not None and not self.running.is_set():
@@ -434,7 +432,7 @@ class Engine:
                             self._bridge = None
                         err = getattr(b, 'error', None)
                         self._merge_bridge_error(err)
-                        self._capture_bridge_diagnostics(b)
+                        self._retain_bridge_for_cleanup_locked(b)
                         self.status['bridge'] = 'off'
                         return
                     else:
@@ -446,7 +444,7 @@ class Engine:
                             stop_err = f'{type(exc).__name__}: {exc}'
                         after_err = getattr(b, 'error', None)
                         self._bridge = None
-                        self._capture_bridge_diagnostics(b)
+                        self._retain_bridge_for_cleanup_locked(b)
                         self.status['bridge'] = 'error'
                         self.status['bridge_error'] = None
                         self._merge_bridge_error(after_err or err)
