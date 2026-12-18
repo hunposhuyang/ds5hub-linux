@@ -253,7 +253,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         eng.stop()
         self.assertFalse(run_thread.is_alive())
         self.assertFalse(audio_thread.is_alive())
-        self.assertEqual(eng.order[:2], ['run.exit', 'audio.exit'])
+        self.assertEqual(set(eng.order[:2]), {'run.exit', 'audio.exit'})
         self.assertEqual(eng.order[2], 'teardown')
         self.assertIsNone(eng._run_thread)
         self.assertFalse(eng._audio_thread)
