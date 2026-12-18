@@ -387,6 +387,30 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             self.assertTrue(eng._should_switch_to_virtual(raw))
             self.assertFalse(eng._should_switch_to_virtual(virt))
 
+    def test_teardown_signals_audio_stop_and_joins_quickly(self):
+        eng = Engine(self._config({'mic_denoise': False}), manage_bridge=False)
+        eng.running.set()
+        eng._engine = _FakeDsp()
+        link = FakeLink()
+        eng.link = link
+        eng._out = _FakeOut()
+        stop_event = threading.Event()
+        eng._audio_stop = stop_event
+        thread = threading.Thread(
+            target=eng._audio_loop, kwargs={'stop_event': stop_event},
+            daemon=True)
+        eng._audio_thread = thread
+        thread.start()
+        time.sleep(0.03)
+        self.assertTrue(thread.is_alive())
+        started = time.monotonic()
+        eng._teardown_pipeline()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(stop_event.is_set())
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(eng._audio_thread)
+
     def test_tick_records_ensure_target_error_and_drops_output(self):
         eng = Engine(self._config({'mic_denoise': False}), manage_bridge=False)
         eng.running.set()
@@ -421,6 +445,58 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertFalse(eng.status['mic'])
 
 
+class _FakeAudioBackend:
+    name = 'pulse'
+
+    def __init__(self, sink='ds-sink', out=None, monitor=None,
+                 monitor_cap=True, monitor_reason='', open_error=None,
+                 monitor_error=None):
+        self.sink = sink
+        self.out = out
+        self.monitor = monitor or mock.Mock(channels=2, active=True)
+        self.monitor_cap = monitor_cap
+        self.monitor_reason = monitor_reason
+        self.open_error = open_error
+        self.monitor_error = monitor_error
+        self.calls = []
+        self.probe = types.SimpleNamespace(capabilities={})
+
+    def capability(self, name):
+        if name == 'monitor':
+            return types.SimpleNamespace(
+                ok=bool(self.monitor_cap), reason=self.monitor_reason)
+        return types.SimpleNamespace(ok=False, reason='')
+
+    def find_sink(self, card):
+        self.calls.append(('find_sink', card))
+        return self.sink
+
+    def open_output(self, card, sink=None):
+        self.calls.append(('open_output', card, sink))
+        if self.open_error is not None:
+            raise self.open_error
+        return self.out
+
+    def open_monitor(self, sink=None):
+        self.calls.append(('open_monitor', sink))
+        if self.monitor_error is not None:
+            raise self.monitor_error
+        return self.monitor
+
+    def default_sink(self):
+        return self.sink
+
+    def sink_channels(self, sink):
+        return 4
+
+    def set_sink_volume(self, sink, percent=100):
+        self.calls.append(('set_sink_volume', sink, percent))
+        return True
+
+    def sink_volume(self, sink):
+        return 1.0, False
+
+
 class EngineAudioOpenCleanupTests(unittest.TestCase):
     def _config(self, values=None):
         tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
@@ -436,76 +512,112 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         eng.running.set()
         return eng
 
-    def test_tap_failure_closes_pwout_and_passes_card_dict(self):
+    def _dev(self, virtual=True):
+        return types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                    virtual=virtual)
+
+    def _card(self, virtual=True):
+        path = '/sys/devices/vhci/card4' if virtual else '/sys/devices/usb/card4'
+        return {'id': 'Controller', 'index': 4, 'device_path': path}
+
+    def test_tap_failure_keeps_output_and_event_clock(self):
         eng = self._engine()
-        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
-                                    virtual=True)
-        card = {'id': 'Controller', 'index': 4,
-                'device_path': '/sys/devices/vhci/card4'}
         out = mock.Mock()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(
+            out=out, monitor_error=RuntimeError('tap boom'))
         with mock.patch('ds5.audio.list_dualsense_cards',
-                        return_value=[card]), \
-                mock.patch('ds5.audio.find_sink_for_card',
-                           return_value='ds-sink') as find_sink, \
-                mock.patch('ds5.audio.PwOut', return_value=out) as pwout, \
-                mock.patch('ds5.audio._run_cmd', return_value=(0, '', '')), \
-                mock.patch.object(eng, '_build_tap',
-                                  side_effect=RuntimeError('tap boom')):
-            self.assertFalse(eng._open_audio(dev))
-        find_sink.assert_called_once_with(card)
-        pwout.assert_called_once_with('ds-sink')
-        out.open.assert_called_once_with()
-        out.close.assert_called_once_with()
+                        return_value=[self._card()]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertTrue(eng._open_audio(self._dev()))
+        self.assertIs(eng._out, out)
+        self.assertIsNone(eng._tap)
+        self.assertTrue(eng.status['audio'])
+        self.assertTrue(eng.status['haptics'])
+        self.assertFalse(eng.status['monitor'])
+        self.assertIn('tap boom', eng.status['monitor_error'])
+        self.assertIsNone(eng.status['error'])
+        out.close.assert_not_called()
+        self.assertIn(('open_output', self._card(), 'ds-sink'), backend.calls)
+        self.assertIn(('open_monitor', 'ds-sink'), backend.calls)
+
+    def test_monitor_capability_unavailable_is_nonfatal(self):
+        eng = self._engine()
+        out = mock.Mock()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(
+            out=out, monitor_cap=False,
+            monitor_reason='未连接到 PulseAudio/PipeWire-Pulse')
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[self._card()]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertTrue(eng._open_audio(self._dev()))
+        self.assertIs(eng._out, out)
+        self.assertTrue(eng.status['audio'])
+        self.assertTrue(eng.status['haptics'])
+        self.assertFalse(eng.status['monitor'])
+        self.assertIn('未连接', eng.status['monitor_error'])
+        self.assertNotIn(('open_monitor', 'ds-sink'), backend.calls)
+
+    def test_output_failure_reports_audio_error_and_leaves_no_output(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(open_error=audio.AudioError('alsa busy'))
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[self._card(virtual=False)]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertFalse(eng._open_audio(self._dev(virtual=False)))
         self.assertIsNone(eng._out)
+        self.assertIsNone(eng._backend)
         self.assertFalse(eng.status['audio'])
         self.assertFalse(eng.status['haptics'])
-        self.assertIn('tap boom', eng.status['error'] or '')
-        self.assertGreater(eng._audio_retry_at, 0.0)
-
-    def test_tap_failure_closes_alsaout_fallback(self):
-        eng = self._engine()
-        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
-                                    virtual=False)
-        card = {'id': 'Controller', 'index': 4,
-                'device_path': '/sys/devices/usb/card4'}
-        out = mock.Mock()
-        with mock.patch('ds5.audio.list_dualsense_cards',
-                        return_value=[card]), \
-                mock.patch('ds5.audio.find_sink_for_card',
-                           return_value=None), \
-                mock.patch('ds5.audio.AlsaOut', return_value=out) as alsa, \
-                mock.patch.object(eng, '_build_tap',
-                                  side_effect=RuntimeError('tap boom')):
-            self.assertFalse(eng._open_audio(dev))
-        alsa.assert_called_once_with(card=4)
-        out.open.assert_called_once_with()
-        out.close.assert_called_once_with()
-        self.assertIsNone(eng._out)
-
-    def test_failure_after_tap_swap_closes_out_and_tap(self):
-        eng = self._engine()
-        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
-                                    virtual=True)
-        card = {'id': 'Controller', 'index': 4,
-                'device_path': '/sys/devices/vhci/card4'}
-        out = mock.Mock()
-        tap = mock.Mock()
-        with mock.patch('ds5.audio.list_dualsense_cards',
-                        return_value=[card]), \
-                mock.patch('ds5.audio.find_sink_for_card',
-                           return_value='ds-sink'), \
-                mock.patch('ds5.audio.PwOut', return_value=out), \
-                mock.patch('ds5.audio._run_cmd', return_value=(0, '', '')), \
-                mock.patch.object(eng, '_build_tap', return_value=tap), \
-                mock.patch.object(eng, '_discard_pending_events',
-                                  side_effect=RuntimeError('post tap boom')):
-            self.assertFalse(eng._open_audio(dev))
-        tap.close.assert_called_once_with()
-        out.close.assert_called_once_with()
-        self.assertIsNone(eng._out)
+        self.assertFalse(eng.status['monitor'])
+        self.assertIn('alsa busy', eng.status['error'])
+        calls_before = len(backend.calls)
+        eng._refresh_tap_if_needed()
+        self.assertEqual(len(backend.calls), calls_before)
         self.assertIsNone(eng._tap)
-        self.assertFalse(eng.status['audio'])
-        self.assertIn('post tap boom', eng.status['error'] or '')
+
+    def test_audio_loop_runs_fixed_clock_without_monitor_tap(self):
+        eng = self._engine()
+        eng._engine = _FakeDsp()
+
+        class FakeMixer:
+            def __init__(self):
+                self.calls = 0
+
+            def process(self, left, right, enabled=True):
+                self.calls += 1
+                out = np.full_like(left, 0.1)
+                return out, out
+
+        mixer = FakeMixer()
+        eng._haptic_mixer = mixer
+        link = FakeLink()
+        link.dev = types.SimpleNamespace(bus='usb', virtual=False)
+        out = _FakeOut()
+        eng.link = link
+        eng._out = out
+        eng._using_pw = False
+        stop_event = threading.Event()
+        eng._audio_stop = stop_event
+        thread = threading.Thread(target=eng._audio_loop,
+                                  kwargs={'stop_event': stop_event},
+                                  daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and out.buf is None:
+            time.sleep(0.005)
+        stop_event.set()
+        thread.join(timeout=1.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNotNone(out.buf)
+        self.assertEqual(out.buf.shape, (HOP, 4))
+        self.assertGreaterEqual(mixer.calls, 1)
+        self.assertGreater(float(np.max(np.abs(out.buf[:, 2]))), 0.0)
+        self.assertGreater(float(np.max(np.abs(out.buf[:, 3]))), 0.0)
 
 
 class MonitorTapCommandTests(unittest.TestCase):

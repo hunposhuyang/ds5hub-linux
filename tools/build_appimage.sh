@@ -435,8 +435,8 @@ if [ -n "$RNNOISE_LIB" ]; then
 fi
 
 # External audio CLI tools to bundle (with shell wrappers in usr/bin).
-AUDIO_TOOLS_REQUIRED=(pactl parec pacat pw-cli pw-dump)
-AUDIO_TOOLS_OPTIONAL=(pw-cat)
+AUDIO_TOOLS_REQUIRED=(pactl parec pacat)
+AUDIO_TOOLS_OPTIONAL=(pw-cli pw-dump pw-cat)
 AUDIO_TOOLS_ALL=("${AUDIO_TOOLS_REQUIRED[@]}" "${AUDIO_TOOLS_OPTIONAL[@]}")
 declare -A AUDIO_TOOL_SRC=()
 declare -a AUDIO_TOOLS_PACKAGED=()
@@ -664,17 +664,19 @@ if [ -n "$LOADERS_SRC" ] && [ -z "$GDK_QUERY_LOADERS" ]; then
 fi
 
 if [ "${#AUDIO_TOOLS_MISSING_REQUIRED[@]}" -gt 0 ]; then
-    add_fatal "缺少必需音频命令行工具: ${AUDIO_TOOLS_MISSING_REQUIRED[*]}（这些工具会强制打包进 AppImage）。安装示例: Debian/Ubuntu: sudo apt install pulseaudio-utils pipewire-bin; Arch: sudo pacman -S libpulse pipewire; Fedora: sudo dnf install pulseaudio-utils pipewire-utils"
+    add_fatal "缺少必需音频命令行工具: ${AUDIO_TOOLS_MISSING_REQUIRED[*]}（Pulse 协议主路径会强制打包这些工具）。安装示例: Debian/Ubuntu: sudo apt install pulseaudio-utils; Arch: sudo pacman -S libpulse; Fedora: sudo dnf install pulseaudio-utils"
 fi
 if [ -z "$PIPEWIRE_MODULES_SRC" ]; then
-    add_fatal "未找到 PipeWire 模块目录 pipewire-0.3（候选: /usr/lib/${MULTIARCH:-<multiarch>}/pipewire-0.3、/usr/lib64/pipewire-0.3、/usr/lib/pipewire-0.3）。安装示例: Debian/Ubuntu: sudo apt install libpipewire-0.3-modules libspa-0.2-modules pipewire-bin; Arch: sudo pacman -S pipewire; Fedora: sudo dnf install pipewire pipewire-utils"
+    warn "未找到 PipeWire 模块目录 pipewire-0.3；AppDir 将不包含原生 PipeWire 客户端模块（仍可使用 Pulse 协议/ALSA 路径）。"
 elif [ ! -f "$PIPEWIRE_MODULES_SRC/libpipewire-module-protocol-native.so" ]; then
-    add_fatal "PipeWire 模块目录 $PIPEWIRE_MODULES_SRC 缺少 libpipewire-module-protocol-native.so。请安装 libpipewire-0.3-modules（Debian/Ubuntu）或 pipewire（Arch/Fedora）后重试。"
+    warn "PipeWire 模块目录 $PIPEWIRE_MODULES_SRC 缺少 libpipewire-module-protocol-native.so；跳过原生 PipeWire 模块打包。"
+    PIPEWIRE_MODULES_SRC=""
 fi
 if [ -z "$SPA_PLUGINS_SRC" ]; then
-    add_fatal "未找到 PipeWire SPA 插件目录 spa-0.2（候选: /usr/lib/${MULTIARCH:-<multiarch>}/spa-0.2、/usr/lib64/spa-0.2、/usr/lib/spa-0.2）。安装示例: Debian/Ubuntu: sudo apt install libspa-0.2-modules; Arch: sudo pacman -S pipewire; Fedora: sudo dnf install pipewire"
+    warn "未找到 PipeWire SPA 插件目录 spa-0.2；AppDir 将不包含原生 PipeWire 客户端插件。"
 elif [ -z "$SPA_SUPPORT_PLUGIN" ]; then
-    add_fatal "PipeWire SPA 插件目录 $SPA_PLUGINS_SRC 缺少关键插件 libspa-support.so。请安装 libspa-0.2-modules（Debian/Ubuntu）或 pipewire（Arch/Fedora）后重试。"
+    warn "PipeWire SPA 插件目录 $SPA_PLUGINS_SRC 缺少关键插件 libspa-support.so；跳过原生 PipeWire 插件打包。"
+    SPA_PLUGINS_SRC=""
 fi
 
 if [ "${#FATAL_ERRORS[@]}" -gt 0 ]; then
@@ -705,7 +707,7 @@ fi
 
 if [ "${#AUDIO_TOOLS_MISSING_OPTIONAL[@]}" -gt 0 ]; then
     for tool in "${AUDIO_TOOLS_MISSING_OPTIONAL[@]}"; do
-        warn "未找到可选音频命令行工具: $tool；AppDir 将不会捆绑该工具（pw-cat 为可选回退路径）。"
+        warn "未找到可选音频命令行工具: $tool；AppDir 将不会捆绑该工具（仅影响纯 PipeWire 原生路径）。"
     done
     cat >&2 <<'EOF'
 可选音频工具安装示例（安装后重新构建；本脚本不会自动安装）：
@@ -1257,12 +1259,14 @@ for tool in "${AUDIO_TOOLS_PACKAGED[@]}"; do
     grep -Fq 'PIPEWIRE_CONFIG_DIR=' "$wrapper" || die "音频工具包装器缺少 PIPEWIRE_CONFIG_DIR 导出: $wrapper"
     grep -Fq 'LD_LIBRARY_PATH=' "$wrapper" || die "音频工具包装器缺少 LD_LIBRARY_PATH 导出: $wrapper"
 done
-[ -d "$APP_DIR/usr/lib/pipewire-0.3" ] || die "缺少 PipeWire 模块目录: usr/lib/pipewire-0.3"
-[ -f "$APP_DIR/usr/lib/pipewire-0.3/libpipewire-module-protocol-native.so" ] || \
-    die "缺少关键 PipeWire 模块: usr/lib/pipewire-0.3/libpipewire-module-protocol-native.so"
-[ -d "$APP_DIR/usr/lib/spa-0.2" ] || die "缺少 PipeWire SPA 插件目录: usr/lib/spa-0.2"
-find "$APP_DIR/usr/lib/spa-0.2" -maxdepth 2 -type f -name 'libspa-support.so' -print -quit \
-    | grep -q . || die "缺少关键 SPA 插件: usr/lib/spa-0.2/.../libspa-support.so"
+if [ -d "$APP_DIR/usr/lib/pipewire-0.3" ]; then
+    [ -f "$APP_DIR/usr/lib/pipewire-0.3/libpipewire-module-protocol-native.so" ] || \
+        die "缺少关键 PipeWire 模块: usr/lib/pipewire-0.3/libpipewire-module-protocol-native.so"
+fi
+if [ -d "$APP_DIR/usr/lib/spa-0.2" ]; then
+    find "$APP_DIR/usr/lib/spa-0.2" -maxdepth 2 -type f -name 'libspa-support.so' -print -quit \
+        | grep -q . || die "缺少关键 SPA 插件: usr/lib/spa-0.2/.../libspa-support.so"
+fi
 if [ -n "$PIPEWIRE_CONFIG_SRC" ]; then
     [ -d "$APP_DIR/usr/share/pipewire" ] || die "缺少 PipeWire 配置目录: usr/share/pipewire"
     if [ -f "$PIPEWIRE_CONFIG_SRC/client.conf" ]; then
@@ -1481,7 +1485,7 @@ done
 
 for tool in pw-dump pw-cli; do
     wrapper="$APP_DIR/usr/bin/$tool"
-    [ -x "$wrapper" ] || die "缺少必需音频工具包装器: $wrapper"
+    [ -x "$wrapper" ] || continue
     if ! tool_out="$(env -i PATH=/usr/bin:/bin "$wrapper" --version 2>&1)"; then
         printf '%s\n' "$tool_out" >&2
         die "运行时自检失败: 清空宿主环境后打包的 $tool --version 执行失败"

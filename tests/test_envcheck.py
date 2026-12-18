@@ -20,6 +20,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ds5 import envcheck  # noqa: E402
+from ds5.audio_probe import AudioProbe, Capability  # noqa: E402
+
+
+def _audio_probe(server='pipewire-pulse',
+                 caps=('output', 'monitor', 'virtual_mic', 'volume'),
+                 reason='不可用'):
+    capabilities = {}
+    for name in ('output', 'monitor', 'virtual_mic', 'volume'):
+        ok = name in caps
+        capabilities[name] = Capability(ok, '可用' if ok else reason)
+    return AudioProbe(server=server, capabilities=capabilities)
 
 
 def _all_ok_probe():
@@ -52,7 +63,7 @@ class EnvcheckTestBase(unittest.TestCase):
         return env
 
     def _run_source(self, *, which=None, find_library=None, probe=None,
-                    kernel=None, env=None):
+                    kernel=None, env=None, audio_probe=None):
         def default_which(name):
             return f'/usr/bin/{name}'
 
@@ -76,6 +87,8 @@ class EnvcheckTestBase(unittest.TestCase):
                               side_effect=kernel or default_kernel),
             mock.patch.object(envcheck, 'UDEV_RULE_PATH', str(self.rule)),
             mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(self.helper)),
+            mock.patch.object(envcheck, 'probe_audio',
+                              return_value=audio_probe or _audio_probe()),
         ]
         if which is not None:
             patches[0] = mock.patch.object(
@@ -115,7 +128,9 @@ class ReportStructureTests(EnvcheckTestBase):
                 'os', 'arch', 'python', 'gi', 'gtk4', 'adw1', 'gdkpixbuf',
                 'numpy', 'scipy', 'libgtk4', 'libadwaita', 'libgdkpixbuf',
                 'libasound', 'libopus', 'librnnoise', 'pactl', 'parec',
-                'pacat', 'pw_cli', 'pw_dump', 'pw_cat', 'modprobe',
+                'pacat', 'pw_cli', 'pw_dump', 'pw_cat', 'audio_server',
+                'audio_output', 'audio_monitor', 'audio_virtual_mic',
+                'audio_volume', 'modprobe',
                 'vhci_hcd', 'hid_playstation', 'snd_usb_audio',
                 'udev_permissions', 'display', 'bluez', 'dbus_session',
                 'tray'):
@@ -129,9 +144,11 @@ class ReportStructureTests(EnvcheckTestBase):
             self.assertTrue(item['detail'])
         # Optional items are marked optional, required items required.
         by_id = {item['id']: item for item in report['items']}
-        self.assertTrue(by_id['pactl']['required'])
-        self.assertFalse(by_id['librnnoise']['required'])
+        self.assertFalse(by_id['pactl']['required'])
         self.assertFalse(by_id['pw_cat']['required'])
+        self.assertFalse(by_id['audio_server']['required'])
+        self.assertTrue(by_id['libopus']['required'])
+        self.assertFalse(by_id['librnnoise']['required'])
         self.assertFalse(by_id['display']['required'])
         self.assertFalse(by_id['bluez']['required'])
         self.assertFalse(by_id['tray']['required'])
@@ -144,8 +161,7 @@ class ReportStructureTests(EnvcheckTestBase):
         self.assertIn('[OK]', text)
         self.assertIn('必需', text)
         self.assertIn('可选', text)
-        self.assertIn('PipeWire', text)
-        self.assertIn('0.3.48', text)
+        self.assertIn('pipewire-pulse', text)
         self.assertIn('结果: 通过', text)
 
     def test_json_output_is_parseable_and_matches_report(self):
@@ -163,10 +179,9 @@ class ReportStructureTests(EnvcheckTestBase):
 
     def test_main_returns_1_when_required_missing(self):
         report = self._run_source(
-            which=lambda name: None if name in ('pactl', 'pw-cli') else f'/usr/bin/{name}')
+            which=lambda name: None if name == 'modprobe' else f'/usr/bin/{name}')
         self.assertFalse(report['ok'])
-        self.assertIn('pactl', report['missing_required'])
-        self.assertIn('pw_cli', report['missing_required'])
+        self.assertIn('modprobe', report['missing_required'])
         with mock.patch.object(envcheck, 'run_checks', return_value=report):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -186,11 +201,13 @@ class MissingDetectionTests(EnvcheckTestBase):
         report = self._run_source(which=which, find_library=find_lib)
         self.assertFalse(report['ok'])
         by_id = {item['id']: item for item in report['items']}
-        self.assertEqual(by_id['pactl']['status'], 'missing')
-        self.assertEqual(by_id['pw_cli']['status'], 'missing')
-        self.assertTrue(by_id['pactl']['required'])
+        self.assertEqual(by_id['pactl']['status'], 'warning')
+        self.assertEqual(by_id['pw_cli']['status'], 'warning')
+        self.assertFalse(by_id['pactl']['required'])
         self.assertEqual(by_id['libopus']['status'], 'missing')
         self.assertEqual(by_id['libopus']['status_label'], '缺少')
+        self.assertNotIn('pactl', report['missing_required'])
+        self.assertNotIn('pw_cli', report['missing_required'])
         # Optional librnnoise missing is only a warning.
         self.assertEqual(by_id['librnnoise']['status'], 'warning')
         self.assertFalse(by_id['librnnoise']['required'])
@@ -639,6 +656,52 @@ class ProbeAndHelperTests(unittest.TestCase):
                 self.assertEqual(info['source'], 'builtin')
 
 
+class AudioCapabilityReportTests(EnvcheckTestBase):
+    def test_full_pulse_capabilities_are_reported(self):
+        report = self._run_source(
+            audio_probe=_audio_probe(server='pipewire-pulse'))
+        self.assertTrue(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        for item_id in ('audio_server', 'audio_output', 'audio_monitor',
+                        'audio_virtual_mic', 'audio_volume'):
+            self.assertEqual(by_id[item_id]['status'], 'ok', item_id)
+            self.assertFalse(by_id[item_id]['required'], item_id)
+        self.assertIn('pipewire-pulse', by_id['audio_server']['detail'])
+
+    def test_pure_alsa_degrades_with_reasons_but_reports_ok(self):
+        report = self._run_source(audio_probe=_audio_probe(
+            server='alsa', caps=('output',), reason='纯 ALSA 无系统监听'))
+        self.assertTrue(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['audio_server']['status'], 'ok')
+        self.assertIn('ALSA', by_id['audio_server']['detail'])
+        self.assertEqual(by_id['audio_output']['status'], 'ok')
+        self.assertEqual(by_id['audio_monitor']['status'], 'warning')
+        self.assertIn('纯 ALSA', by_id['audio_monitor']['detail'])
+        self.assertEqual(by_id['audio_virtual_mic']['status'], 'warning')
+        self.assertEqual(by_id['audio_volume']['status'], 'warning')
+
+    def test_no_audio_server_only_warns(self):
+        report = self._run_source(audio_probe=_audio_probe(
+            server='none', caps=(), reason='未检测到音频服务'))
+        self.assertTrue(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['audio_server']['status'], 'warning')
+        for item_id in ('audio_output', 'audio_monitor',
+                        'audio_virtual_mic', 'audio_volume'):
+            self.assertEqual(by_id[item_id]['status'], 'warning', item_id)
+
+    def test_probe_failure_is_reported_as_warning(self):
+        with mock.patch.object(envcheck, 'probe_audio',
+                               side_effect=RuntimeError('probe boom')):
+            items = []
+            envcheck._check_audio('source', self._env(), None, items)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['id'], 'audio_server')
+        self.assertEqual(items[0]['status'], 'warning')
+        self.assertIn('probe boom', items[0]['detail'])
+
+
 class AppImageBundledTests(unittest.TestCase):
     """AppImage mode accepts bundled userland even when the host lacks it."""
 
@@ -692,7 +755,9 @@ class AppImageBundledTests(unittest.TestCase):
                     mock.patch.object(envcheck, 'kernel_module_info',
                                       return_value=ok_kernel), \
                     mock.patch.object(envcheck, 'UDEV_RULE_PATH', str(rule)), \
-                    mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(helper)):
+                    mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(helper)), \
+                    mock.patch.object(envcheck, 'probe_audio',
+                                      return_value=_audio_probe()):
                 report = envcheck.run_checks(
                     mode='appimage', env=env,
                     os_release_path=str(tmp_path / 'os-release'))
@@ -728,14 +793,18 @@ class AppImageBundledTests(unittest.TestCase):
                     mock.patch.object(envcheck, 'kernel_module_info',
                                       return_value={
                                           'available': False, 'loaded': False,
-                                          'source': None, 'detail': 'missing'}):
+                                          'source': None, 'detail': 'missing'}), \
+                    mock.patch.object(envcheck, 'probe_audio',
+                                      return_value=_audio_probe()):
                 report = envcheck.run_checks(
                     mode='appimage', env=env,
                     os_release_path=str(tmp_path / 'os-release'))
             self.assertFalse(report['ok'])
             self.assertIn('gtk4', report['missing_required'])
             self.assertIn('libgtk4', report['missing_required'])
-            self.assertIn('pactl', report['missing_required'])
+            self.assertNotIn('pactl', report['missing_required'])
+            by_id = {item['id']: item for item in report['items']}
+            self.assertEqual(by_id['pactl']['status'], 'warning')
 
 
 

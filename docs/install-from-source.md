@@ -70,14 +70,12 @@ sudo apt install python3 python3-venv python3-pip python3-gi python3-gi-cairo \
     gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 \
     libgtk-4-1 libadwaita-1-0 librsvg2-2 librsvg2-common \
     libgdk-pixbuf-2.0-0 libglib2.0-bin gsettings-desktop-schemas bluez \
-    pipewire pipewire-pulse pipewire-bin pulseaudio-utils \
-    libasound2 libopus0
+    pulseaudio-utils libasound2 libopus0
 ```
 
 说明：
 
-- 需确保有会话管理器，例如 Ubuntu 22.04 常见的 `pipewire-media-session`，或安装 `wireplumber`。
-- `pactl`/`parec`/`pacat` 由 `pulseaudio-utils` 提供；`pw-cli`/`pw-dump`/`pw-cat` 通常由 `pipewire-bin` 提供。
+- 以上命令安装 Pulse 协议工具（`pulseaudio-utils` 提供 `pactl`/`parec`/`pacat`），在 Ubuntu 22.04 上无论音频服务是 PulseAudio 还是已启用的 `pipewire-pulse` 都可直接覆盖完整音频功能。若桌面尚未启用 PipeWire 音频，可额外安装 `pipewire pipewire-pulse pipewire-bin` 并启用 `pipewire-pulse` 与会话管理器（`pipewire-media-session` 或 `wireplumber`）；若已运行 `pipewire-pulse`，走同一 Pulse 协议主路径，纯 PipeWire 无 `pipewire-pulse` 时才走原生降级。
 - `libopus0` 提供 `libopus.so.0`；如软件源提供 `librnnoise0` 可额外安装以启用 RNNoise，否则 RNNoise 自动不可用。
 - numpy/scipy 可安装 `python3-numpy python3-scipy`（22.04 为 numpy 1.21.5 / scipy 1.8.0），或按下方虚拟环境通过 pip 安装。
 - `libasound2` 提供直接 ALSA 路径使用的 `libasound.so.2`。

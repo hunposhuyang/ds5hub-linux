@@ -446,6 +446,8 @@ def host_env():
     env = os.environ.copy()
     for key in _STRIPPED_ENV_KEYS:
         env.pop(key, None)
+    # Tool output parsing (pactl JSON/text, pw-*) expects C numeric separators.
+    env['LC_ALL'] = 'C'
     return env
 
 
@@ -783,6 +785,9 @@ _STRONG_CARD_PROP_KEYS = (
     'api.alsa.pcm.card',
     'api.alsa.card.id',
     'api.alsa.pcm.card.id',
+    # PulseAudio's ALSA card properties (PulseAudio 15 uses these keys;
+    # pipewire-pulse exposes both api.* and alsa.*).
+    'alsa.card',
 )
 
 _WEAK_CARD_PROP_KEYS = (
@@ -790,6 +795,8 @@ _WEAK_CARD_PROP_KEYS = (
     'api.alsa.pcm.card.name',
     'api.alsa.card.longname',
     'api.alsa.pcm.card.longname',
+    'alsa.card_name',
+    'alsa.long_card_name',
 )
 
 
@@ -863,6 +870,181 @@ def _find_pw_node_for_card(card, media_class):
 def find_source_for_card(card):
     """PipeWire source node name for an ALSA card (dict, id or index)."""
     return _find_pw_node_for_card(card, 'Audio/Source')
+
+
+def _pactl_text_items(kind, text):
+    """Parse ``pactl list sinks/sources`` text output into item dicts."""
+    items = []
+    current = None
+    in_props = False
+    for raw in (text or '').splitlines():
+        if not raw.strip():
+            if current is not None and not in_props:
+                continue
+            in_props = False
+            continue
+        if not raw.startswith(('\t', ' ')):
+            if current is not None:
+                items.append(current)
+            current = {
+                'name': '', 'description': '', 'properties': {},
+                'channel_map': '', 'sample_specification': '',
+                'owner_module': None, 'mute': False,
+            }
+            in_props = False
+            match = re.search(r'#(\d+)', raw)
+            if match:
+                current['index'] = int(match.group(1))
+            continue
+        if current is None:
+            continue
+        if in_props:
+            if raw.startswith('\t\t') or raw.startswith('    '):
+                match = re.match(
+                    r'^\s+([A-Za-z0-9_.:-]+)\s*=\s*"(.*)"\s*$', raw)
+                if match:
+                    current['properties'][match.group(1)] = (
+                        match.group(2).replace('\\\\', '\\').replace('\\"', '"'))
+                continue
+            in_props = False
+        line = raw.strip()
+        if line == 'Properties:':
+            in_props = True
+            continue
+        if ':' not in line:
+            continue
+        key, value = line.split(':', 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if key == 'name':
+            current['name'] = value
+        elif key == 'description':
+            current['description'] = value
+        elif key == 'owner module':
+            try:
+                current['owner_module'] = int(value)
+            except ValueError:
+                current['owner_module'] = None
+        elif key == 'channel map':
+            current['channel_map'] = value
+        elif key == 'sample specification':
+            current['sample_specification'] = value
+        elif key == 'mute':
+            current['mute'] = value.lower() in ('yes', 'true', '1')
+        elif key == 'volume':
+            volume = {}
+            for chan, pct in re.findall(
+                    r'([A-Za-z0-9_-]+):\s*\d+\s*/\s*(\d+)%', value):
+                volume[chan] = {'value_percent': f'{pct}%'}
+            if volume:
+                current['volume'] = volume
+    if current is not None:
+        items.append(current)
+    return items
+
+
+def _pactl_json_items(kind, timeout=3.0, env=None):
+    if env is None:
+        env = host_env()
+    else:
+        env = dict(env)
+        env.setdefault('LC_ALL', 'C')
+    rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', kind],
+                          timeout=timeout, env=env)
+    if rc == 0:
+        try:
+            data = json.loads(out)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    # Older PulseAudio / non-C locales may reject -f json or emit invalid
+    # JSON; fall back to the stable text format (LC_ALL=C in host_env).
+    rc, out, _ = _run_cmd(['pactl', 'list', kind],
+                          timeout=timeout + 1.0, env=env)
+    if rc != 0:
+        raise AudioError(f'pactl list {kind} failed (rc={rc})')
+    return _pactl_text_items(kind, out)
+
+
+def _is_our_virtual_sink_name(name):
+    return str(name).startswith('ds5-mic-dn')
+
+
+def _pulse_endpoint_is_source_monitor(name, props):
+    return (str(name).endswith('.monitor')
+            or str(props.get('device.class', '')) == 'monitor')
+
+
+def _find_pulse_endpoint_for_card(card, kind, source=False):
+    try:
+        items = _pactl_json_items(kind)
+    except AudioError:
+        return None
+    names, indexes = _card_identifiers(card) if card is not None else (set(), set())
+    matched = []
+    text_matches = []
+    for item in items:
+        name = str(item.get('name', ''))
+        if not name or _is_our_virtual_sink_name(name):
+            continue
+        props = item.get('properties') or {}
+        if source and _pulse_endpoint_is_source_monitor(name, props):
+            continue
+        if (names or indexes) and _pw_node_props_match_card(props, names, indexes):
+            matched.append(name)
+            continue
+        if _looks_like_dualsense(_endpoint_text(item)):
+            text_matches.append(name)
+    matched = list(dict.fromkeys(matched))
+    if len(matched) == 1:
+        return matched[0]
+    if len(matched) > 1:
+        return None
+    text_matches = list(dict.fromkeys(text_matches))
+    if len(text_matches) == 1:
+        return text_matches[0]
+    return None
+
+
+def find_pulse_sink_for_card(card):
+    """Pulse protocol sink name for an ALSA card (PulseAudio/pipewire-pulse)."""
+    return _find_pulse_endpoint_for_card(card, 'sinks', source=False)
+
+
+def find_pulse_source_for_card(card):
+    """Pulse protocol source name for an ALSA card (PulseAudio/pipewire-pulse)."""
+    return _find_pulse_endpoint_for_card(card, 'sources', source=True)
+
+
+def pulse_sink_channels(sink_name, default=2):
+    """Channel count advertised by a Pulse sink (falls back to *default*)."""
+    try:
+        items = _pactl_json_items('sinks')
+    except AudioError:
+        return default
+    for item in items:
+        if str(item.get('name', '')) != sink_name:
+            continue
+        channel_map = item.get('channel_map')
+        if isinstance(channel_map, str) and channel_map.strip():
+            parts = [p.strip() for p in channel_map.split(',') if p.strip()]
+            if parts:
+                return len(parts)
+        props = item.get('properties') or {}
+        try:
+            count = int(str(props.get('audio.channels', '')).strip())
+            if count > 0:
+                return count
+        except ValueError:
+            pass
+        spec = str(item.get('sample_specification')
+                   or item.get('sample_spec') or '')
+        match = re.search(r'(\d+)ch', spec)
+        if match:
+            return int(match.group(1))
+        return default
+    return default
 
 
 # ---------------------------------------------------------------------------
@@ -1071,6 +1253,13 @@ class MonitorTap:
                     continue
                 break
             self._buf.extend(chunk)
+            # Bound backlog so a stalled consumer cannot accumulate stale
+            # system-audio blocks; drop whole oldest frames.
+            max_backlog = max(need * 4, frame_bytes)
+            if len(self._buf) > max_backlog:
+                excess = len(self._buf) - max_backlog
+                drop = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
+                del self._buf[:drop]
             if deadline is not None and time.monotonic() >= deadline and len(self._buf) >= need:
                 break
         if got_eof and self._maybe_fallback():
@@ -1160,8 +1349,173 @@ def pw_node_id_by_name(name, timeout=3.0, env=None):
     return None
 
 
+def _pulse_module_id_for_sink(sink_name, env=None):
+    try:
+        items = _pactl_json_items('sinks', env=env)
+    except AudioError:
+        return None
+    for item in items:
+        if str(item.get('name', '')) != sink_name:
+            continue
+        candidates = [item.get('owner_module')]
+        props = item.get('properties') or {}
+        candidates.append(props.get('pulse.module.id'))
+        for value in candidates:
+            if value is None:
+                continue
+            try:
+                module_id = int(str(value).strip())
+            except (TypeError, ValueError):
+                continue
+            if 0 < module_id < 0xFFFFFFFF:
+                return module_id
+    return None
+
+
+def _pulse_module_is_null_sink(module_id, sink_name, env=None):
+    if module_id is None:
+        return False
+    rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'modules'],
+                          timeout=2.0, env=env)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 2:
+            continue
+        try:
+            index = int(parts[0].strip())
+        except ValueError:
+            continue
+        if index != int(module_id):
+            continue
+        name = parts[1].strip()
+        args = parts[2].strip() if len(parts) >= 3 else ''
+        return name == 'module-null-sink' and f'sink_name={sink_name}' in args
+    return False
+
+
+def _pulse_short_list_has(kind, name, env=None):
+    rc, out, _ = _run_cmd(['pactl', 'list', 'short', kind],
+                          timeout=1.0, env=env)
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 2 and parts[1] == name:
+            return True
+    return False
+
+
+class PulseVirtualSink:
+    """Handle for a PulseAudio/pipewire-pulse null sink module."""
+
+    def __init__(self, name, module_id, env=None):
+        self.name = name
+        self.module_id = module_id
+        self._env = env
+        self._closed = False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if _pulse_module_is_null_sink(self.module_id, self.name,
+                                           env=self._env):
+                _run_cmd(['pactl', 'unload-module', str(int(self.module_id))],
+                         timeout=2.0, env=self._env)
+        except Exception:
+            pass
+
+
+class PipeWireVirtualSink:
+    """Handle for a native PipeWire runtime null sink node."""
+
+    def __init__(self, name, node_id):
+        self.name = name
+        self.node_id = node_id
+        self._closed = False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            destroy_pw_node(self.node_id)
+        except Exception:
+            pass
+
+
+def create_pulse_null_sink(name, description=None, channels=2, timeout=3.0,
+                           env=None):
+    """Create a Pulse null sink via module-null-sink.
+
+    Works with both PulseAudio and pipewire-pulse (no pw-cli/pw-dump needed).
+    Returns a handle whose close() unloads the module.
+    """
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
+        raise AudioError(f'invalid virtual sink name: {name!r}')
+    try:
+        channels = int(channels)
+    except (TypeError, ValueError) as exc:
+        raise AudioError(f'invalid virtual sink channels: {channels!r}') from exc
+    if channels < 1 or channels > 8:
+        raise AudioError(f'invalid virtual sink channels: {channels}')
+    # Remove a stale sink/module with the same name left by an unclean exit.
+    stale_module = _pulse_module_id_for_sink(name, env=env)
+    if stale_module is not None:
+        if not _pulse_module_is_null_sink(stale_module, name, env=env):
+            raise AudioError(
+                f'virtual sink name {name} is already used by another module')
+        _run_cmd(['pactl', 'unload-module', str(stale_module)],
+                 timeout=min(timeout, 2.0), env=env)
+        stale_deadline = time.monotonic() + min(1.0, timeout)
+        while time.monotonic() < stale_deadline:
+            if not _pulse_short_list_has('sinks', name, env=env):
+                break
+            time.sleep(0.05)
+
+    args = f'sink_name={name} rate=48000 channels={channels}'
+    if channels == 2:
+        args += ' channel_map=front-left,front-right'
+    if description:
+        safe_desc = re.sub(r'[^A-Za-z0-9_.-]+', '_',
+                           str(description).strip()).strip('_')
+        if safe_desc:
+            args += f' sink_properties=device.description={safe_desc}'
+    rc, out, err = _run_cmd(
+        ['pactl', 'load-module', 'module-null-sink', args],
+        timeout=timeout + 2.0, env=env)
+    if rc != 0:
+        raise AudioError(
+            f'pactl load-module module-null-sink failed (rc={rc}): '
+            f'{(err or out).strip()}')
+    match = re.search(r'\b(\d+)\b', out or '')
+    if not match:
+        raise AudioError(
+            f'pactl load-module did not return a module id: {out!r}')
+    module_id = int(match.group(1))
+
+    monitor = name + '.monitor'
+    deadline = time.monotonic() + timeout
+    ready = False
+    while time.monotonic() < deadline:
+        if (_pulse_short_list_has('sinks', name, env=env)
+                and _pulse_short_list_has('sources', monitor, env=env)):
+            ready = True
+            break
+        time.sleep(0.05)
+    if not ready:
+        _run_cmd(['pactl', 'unload-module', str(module_id)], timeout=2.0,
+                 env=env)
+        raise AudioError(
+            f'virtual sink {name} did not appear in PulseAudio/PipeWire')
+    return PulseVirtualSink(name, module_id, env=env)
+
+
 def create_null_sink(name, description=None, channels=2, timeout=3.0,
-                     env=None):
+                     env=None, confirm_sink=True):
     """Create a runtime PipeWire null Audio/Sink and return its node id.
 
     Uses pw-cli create-node adapter with a null-audio-sink factory and
@@ -1176,8 +1530,10 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0,
 
     desc_part = ''
     if description:
-        safe = str(description).replace('"', '\\"')
-        desc_part = f' node.description="{safe}"'
+        safe_desc = re.sub(r'[^A-Za-z0-9_.-]+', '_',
+                           str(description).strip()).strip('_')
+        if safe_desc:
+            desc_part = f' node.description="{safe_desc}"'
     position = 'FL FR' if int(channels) == 2 else ' '.join(
         ['FL', 'FR'] + [f'AUX{i}' for i in range(int(channels) - 2)])
     props = (
@@ -1208,6 +1564,9 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0,
     while time.monotonic() < deadline:
         node_id = pw_node_id_by_name(name, timeout=1.0, env=env)
         if node_id is not None:
+            if not confirm_sink:
+                sink_listed = True
+                break
             rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'],
                                   timeout=1.0, env=env)
             if rc == 0 and any(
@@ -1254,12 +1613,10 @@ def find_sink_for_card(card):
 
 
 def sink_volume(sink_name):
-    """(volume 0..1, muted) of a PipeWire sink, or (1.0, False) on failure."""
-    rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', 'sinks'], timeout=3.0)
-    if rc != 0:
-        return 1.0, False
+    """(volume 0..1, muted) of a Pulse/PipeWire sink, or (1.0, False)."""
     try:
-        for item in json.loads(out):
+        items = _pactl_json_items('sinks', timeout=3.0)
+        for item in items:
             if item.get('name') != sink_name:
                 continue
             vol = 1.0
@@ -1290,11 +1647,12 @@ class PwOut:
     """
 
     def __init__(self, sink, rate=RATE, channels=CHANNELS, latency_ms=20,
-                 env=None):
+                 env=None, transport='auto'):
         self.sink = sink
         self.rate = int(rate)
         self.channels = int(channels)
         self.latency_ms = int(latency_ms)
+        self.transport = transport
         self.node_name = f'ds5-haptics-{os.getpid()}'
         self._env = env
         self._proc = None
@@ -1348,9 +1706,12 @@ class PwOut:
         if self._proc is not None:
             return self
         candidates = []
-        if pw_cat_supports_raw():
+        allow_pw = self.transport in ('auto', 'pipewire')
+        allow_pulse = self.transport in ('auto', 'pulse')
+        if allow_pw and pw_cat_supports_raw():
             candidates.append(('pwcat', self._pwcat_cmd(), 's16'))
-        candidates.append(('pacat', self._pacat_cmd(), 'float32le'))
+        if allow_pulse:
+            candidates.append(('pacat', self._pacat_cmd(), 'float32le'))
         errors = []
         env = host_env() if self._env is None else self._env
         for backend, cmd, sample_format in candidates:

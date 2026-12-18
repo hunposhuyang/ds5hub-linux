@@ -283,6 +283,52 @@ class MonitorTapTests(unittest.TestCase):
         with self.assertRaises(AudioError):
             tap.read(10, 0.01)
 
+    def test_zero_timeout_returns_silence_and_caps_backlog(self):
+        rfd, wfd = os.pipe()
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+        frames = np.arange(1, 201, dtype='<f4').reshape(100, 2)
+        os.write(wfd, frames.tobytes())
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = read_file
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.returncode = 0
+
+            def kill(self):
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                return 0
+
+        tap = MonitorTap(source='fake.monitor')
+        with mock.patch.object(audio.subprocess, 'Popen', return_value=FakeProc()):
+            tap.start()
+            try:
+                # Backlog is bounded to 4 * requested blocks, dropping the
+                # oldest whole frames (100 frames -> keep newest 8 frames).
+                got = tap.read(2, timeout=0.1)
+                np.testing.assert_allclose(got, frames[92:94])
+                for start in (94, 96, 98):
+                    got = tap.read(2, timeout=0.1)
+                    np.testing.assert_allclose(got, frames[start:start + 2])
+                # Empty pipe with zero timeout pads with silence immediately.
+                got = tap.read(2, timeout=0.0)
+                np.testing.assert_array_equal(
+                    got, np.zeros((2, 2), dtype=np.float32))
+            finally:
+                tap.close()
+                os.close(wfd)
+                try:
+                    read_file.close()
+                except Exception:
+                    pass
+
 
 class DiscoveryTests(unittest.TestCase):
     def test_card_absent_raises_clear_error(self):

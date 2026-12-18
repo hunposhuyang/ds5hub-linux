@@ -335,6 +335,16 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_batt.set_subtitle(f'{bat}%' if bat is not None else '-')
         parts = []
         parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
+        backend_name = st.get('audio_backend')
+        if backend_name:
+            backend_label = {'pulse': 'Pulse/PipeWire-Pulse',
+                             'pipewire': 'PipeWire 原生',
+                             'alsa': 'ALSA 直连'}.get(backend_name, backend_name)
+            parts.append('后端: ' + backend_label)
+        monitor = '系统监听: ' + ('可用' if st.get('monitor') else '不可用')
+        if not st.get('monitor') and st.get('monitor_error'):
+            monitor += '（' + str(st['monitor_error']) + '）'
+        parts.append(monitor)
         parts.append('触觉管线: ' + ('运行' if st.get('haptics') else '停止'))
         parts.append('音频/事件→触觉合成: ' + (
             '开' if self.config.get('haptics_enabled') else '关'))

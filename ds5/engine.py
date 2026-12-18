@@ -82,7 +82,8 @@ class Engine:
         self.link = None
         self.running = threading.Event()
         self.status = {'device': None, 'bus': None, 'virtual': False, 'battery': None, 'haptics': False,
-                       'mic': False, 'audio': False, 'error': None,
+                       'mic': False, 'audio': False, 'monitor': False,
+                       'monitor_error': None, 'audio_backend': None, 'error': None,
                        'bridge': 'off', 'bridge_error': None,
                        'event_port': None, 'event_error': None,
                        'mic_level': 0.0, 'mic_input_rms': 0.0, 'mic_output_rms': 0.0,
@@ -98,6 +99,7 @@ class Engine:
         self._run_thread = None
         self._bridge_thread = None
         self._engine = None
+        self._backend = None
         self._out = None
         self._tap = None
         self._mic = None
@@ -108,10 +110,12 @@ class Engine:
         self._default_sink = ''
         self._tap_channels = 2
         self._tap_lock = threading.Lock()
+        self._audio_stop = threading.Event()
         self._sink_vol = 1.0
         self._haptic_comp = 1.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
+        self._monitor_retry_at = 0.0
         self._audio_retry_at = 0.0
         self._mic_retry_at = 0.0
         self._event_inbox = None
@@ -430,7 +434,9 @@ class Engine:
                         pass
                     self.link.close()
                     self.link = None
-                self.status.update(device=None, haptics=False, mic=False, audio=False)
+                self.status.update(device=None, haptics=False, mic=False,
+                                   audio=False, monitor=False,
+                                   monitor_error=None, audio_backend=None)
             time.sleep(0.5)
 
     # ---------- pipeline ----------
@@ -456,15 +462,18 @@ class Engine:
     def _open_audio(self, dev):
         if not self.running.is_set():
             return False
-        out = None
-        tap = None
         try:
-            from .audio import AlsaOut, PwOut, list_dualsense_cards, find_sink_for_card
+            from .audio import list_dualsense_cards
+            from .audio_backend import select_backend
+            backend = select_backend()
+            self._backend = backend
+            self.status['audio_backend'] = backend.name
             card = None
             try:
                 cards = list_dualsense_cards()
                 want_virtual = bool(getattr(dev, 'virtual', False))
-                cands = [c for c in cards if ('vhci' in str(c.get('device_path', ''))) == want_virtual]
+                cands = [c for c in cards
+                         if ('vhci' in str(c.get('device_path', ''))) == want_virtual]
                 if not cands:
                     cands = cards
                 card = sorted(cands, key=lambda c: c['index'])[0] if cands else None
@@ -474,125 +483,107 @@ class Engine:
             sink = None
             if card is not None:
                 try:
-                    sink = find_sink_for_card(card)
+                    sink = backend.find_sink(card)
                 except Exception:
                     sink = None
-            self._sink = sink
-            self._using_pw = False
-            candidate = None
-            if sink:
-                try:
-                    candidate = PwOut(sink)
-                    candidate.open()
-                except Exception:
-                    if candidate is not None:
-                        try:
-                            candidate.close()
-                        except Exception:
-                            pass
-                    candidate = None
-            if candidate is not None:
-                out = candidate
-                self._using_pw = True
-            else:
-                out = AlsaOut(card=card['index'] if card else None)
-                out.open()
-                self._sink = None
-
-            def abort_audio(tap=None):
-                for closer in (tap, out):
-                    if closer is not None:
-                        try:
-                            closer.close()
-                        except Exception:
-                            pass
-                self._out = None
-                self._sink = None
-                self._using_pw = False
-                self._tap_channels = 2
-                self._audio_retry_at = time.monotonic() + 1.0
-                return False
-            if not self.running.is_set():
-                return abort_audio()
-            if sink:
-                from .audio import _run_cmd
-                _run_cmd(['pactl', 'set-sink-volume', sink, '100%'], timeout=2.0)
-            if not self.running.is_set():
-                return abort_audio()
+            out = backend.open_output(card, sink)
             self._out = out
+            if not self.running.is_set():
+                raise RuntimeError('engine stopped while opening audio')
+            self._sink = getattr(out, 'sink', None)
+            self._using_pw = bool(self._sink)
+            if self._sink and backend.name in ('pulse', 'pipewire'):
+                try:
+                    backend.set_sink_volume(self._sink, 100)
+                except Exception:
+                    pass
             self.status['audio'] = True
+            self._audio_retry_at = 0.0
             self._vol_check_at = 0.0
             self._tap_check_at = 0.0
-            if str(self.status.get('error', '')).startswith('audio:'):
+            self._monitor_retry_at = 0.0
+            if str(self.status.get('error', '')).startswith(('audio:', 'alsa:')):
                 self.status['error'] = None
-            tap = self._build_tap()
-            if not self.running.is_set():
-                return abort_audio(tap)
-            self._swap_tap(tap)
-            if not self.running.is_set():
-                with self._tap_lock:
-                    current, self._tap = self._tap, None
-                return abort_audio(current)
-            self._discard_pending_events()
-            if not getattr(self, '_audio_thread', None) or not self._audio_thread.is_alive():
-                self._audio_thread = threading.Thread(target=self._audio_loop, daemon=True,
-                                                     name='ds5-audio')
+            if (not getattr(self, '_audio_thread', None)
+                    or not self._audio_thread.is_alive()):
+                audio_stop = threading.Event()
+                self._audio_stop = audio_stop
+                self._audio_thread = threading.Thread(
+                    target=self._audio_loop, daemon=True, name='ds5-audio',
+                    kwargs={'stop_event': audio_stop})
                 self._audio_thread.start()
-            if not self.running.is_set():
-                with self._tap_lock:
-                    current, self._tap = self._tap, None
-                return abort_audio(current)
             self.status['haptics'] = True
-            self._audio_retry_at = 0.0
+            self._discard_pending_events()
+            self._try_open_monitor(force=True)
+            if not self.running.is_set():
+                self._drop_audio_output()
+                return False
             return True
         except Exception as exc:
             self.status['error'] = f'audio: {exc}'
             self.status['audio'] = False
             self.status['haptics'] = False
-            if tap is not None:
-                with self._tap_lock:
-                    if self._tap is tap:
-                        self._tap = None
-            closers = []
-            seen = set()
-            for obj in (tap, out, self._out):
-                if obj is not None and id(obj) not in seen:
-                    seen.add(id(obj))
-                    closers.append(obj)
-            for obj in closers:
-                try:
-                    closer = getattr(obj, 'close', None)
-                    if closer is not None:
-                        closer()
-                except Exception:
-                    pass
-            self._out = None
-            self._sink = None
-            self._using_pw = False
-            self._tap_channels = 2
+            self.status['monitor'] = False
+            self.status['monitor_error'] = None
+            self.status['audio_backend'] = None
+            self._swap_tap(None)
+            self._backend = None
+            self._drop_audio_output()
             self._audio_retry_at = time.monotonic() + 1.0
             return False
 
-    def _build_tap(self):
-        from .audio import MonitorTap, pactl_default_sink
-        default = pactl_default_sink() or ''
-        self._default_sink = default
-        if self._sink and default == self._sink:
-            tap = MonitorTap(source=default + '.monitor', channels=4)
-            channels = 4
-        else:
-            tap = MonitorTap()
-            channels = 2
+    def _try_open_monitor(self, force=False):
+        backend = getattr(self, '_backend', None)
+        if backend is None:
+            self.status['monitor'] = False
+            self.status['monitor_error'] = '音频后端未就绪'
+            return False
+        now = time.monotonic()
+        if not force and now < getattr(self, '_monitor_retry_at', 0.0):
+            return False
+        cap = backend.capability('monitor')
+        if not cap.ok:
+            self._swap_tap(None)
+            self._default_sink = ''
+            self._tap_channels = 2
+            self.status['monitor'] = False
+            self.status['monitor_error'] = cap.reason or '系统音频监听不可用'
+            self._monitor_retry_at = now + 5.0
+            return False
         try:
-            tap.start()
+            tap = backend.open_monitor(self._sink)
+        except Exception as exc:
+            with self._tap_lock:
+                current = self._tap
+                alive = (current is not None
+                         and bool(getattr(current, 'active', True)))
+                if not alive:
+                    self._tap = None
+            if not alive and current is not None:
+                try:
+                    current.close()
+                except Exception:
+                    pass
+            if not alive:
+                self._default_sink = ''
+                self._tap_channels = 2
+                self.status['monitor'] = False
+            self.status['monitor_error'] = str(exc)
+            self._monitor_retry_at = now + 3.0
+            return False
+        try:
+            default = backend.default_sink() or ''
         except Exception:
-            try:
-                tap.close()
-            except Exception:
-                pass
-            raise
-        self._tap_channels = channels
-        return tap
+            default = ''
+        self._swap_tap(tap)
+        self._default_sink = default
+        self._tap_channels = int(getattr(tap, 'channels', 2))
+        self.status['monitor'] = True
+        self.status['monitor_error'] = None
+        self._monitor_retry_at = 0.0
+        if str(self.status.get('error', '')).startswith('tap:'):
+            self.status['error'] = None
+        return True
 
     def _swap_tap(self, tap):
         with self._tap_lock:
@@ -605,23 +596,53 @@ class Engine:
                 pass
 
     def _refresh_tap_if_needed(self):
-        from .audio import pactl_default_sink
-        default = pactl_default_sink() or ''
-        want_4 = bool(self._sink and default == self._sink)
-        have_4 = (self._tap_channels == 4)
-        if default != self._default_sink or want_4 != have_4:
+        backend = getattr(self, '_backend', None)
+        if backend is None or self._out is None:
+            return
+        audio_thread = getattr(self, '_audio_thread', None)
+        if audio_thread is not None and not audio_thread.is_alive():
+            return
+        cap = backend.capability('monitor')
+        if not cap.ok:
+            if self.status.get('monitor') or self._tap is not None:
+                self._try_open_monitor(force=True)
+            return
+        try:
+            default = backend.default_sink() or ''
+        except Exception:
+            default = ''
+        with self._tap_lock:
+            tap = self._tap
+        tap_alive = (tap is not None
+                     and bool(getattr(tap, 'active', True)))
+        want_channels = 2
+        sink = self._sink
+        if sink and default == sink:
             try:
-                self._swap_tap(self._build_tap())
-            except Exception as exc:
-                self.status['error'] = f'tap: {exc}'
+                want_channels = 4 if backend.sink_channels(sink) >= 4 else 2
+            except Exception:
+                want_channels = 2
+        if (tap_alive and default == self._default_sink
+                and want_channels == self._tap_channels):
+            return
+        if tap is not None and not tap_alive:
+            with self._tap_lock:
+                if self._tap is tap:
+                    self._tap = None
+            try:
+                tap.close()
+            except Exception:
+                pass
+            self.status['monitor'] = False
+        self._try_open_monitor()
 
     def _refresh_sink_volume(self):
-        if not (self._using_pw and self._sink):
+        backend = getattr(self, '_backend', None)
+        if not (self._using_pw and self._sink and backend is not None):
             self._haptic_comp = 1.0
             return
         try:
-            from .audio import sink_volume
-            self._sink_vol, _ = sink_volume(self._sink)
+            self._sink_vol, _ = backend.sink_volume(self._sink)
             gain = max(0.05, float(self._sink_vol)) ** 3  # PulseAudio cubic volume law
             self._haptic_comp = max(1.0, min(8.0, 1.0 / gain))
         except Exception:
@@ -629,6 +650,9 @@ class Engine:
 
     def _teardown_pipeline(self):
         audio_thread = getattr(self, '_audio_thread', None)
+        stop_event = getattr(self, '_audio_stop', None)
+        if stop_event is not None:
+            stop_event.set()
         with self._tap_lock:
             tap, self._tap = self._tap, None
         for closer in (tap, self._out):
@@ -640,7 +664,11 @@ class Engine:
         self._out = None
         self._sink = None
         self._using_pw = False
+        self._backend = None
         self._tap_channels = 2
+        self.status['monitor'] = False
+        self.status['monitor_error'] = None
+        self.status['audio_backend'] = None
         if audio_thread is not None and audio_thread is not threading.current_thread():
             try:
                 audio_thread.join(timeout=1.0)
@@ -889,6 +917,16 @@ class Engine:
             self.status['mic'] = False
             return
 
+        backend = getattr(self, '_backend', None)
+        if backend is None:
+            self._set_mic_inactive('音频后端未就绪')
+            self._mic_retry_at = now + 1.5
+            return
+        cap = backend.capability('virtual_mic')
+        if not cap.ok:
+            self._set_mic_inactive(cap.reason or '虚拟麦克风不可用')
+            self._mic_retry_at = now + 5.0
+            return
         card = getattr(self, '_card', None)
         if card is None:
             self._set_mic_inactive('手柄麦克风源未就绪（等待音频卡）')
@@ -901,8 +939,7 @@ class Engine:
             self._mic_retry_at = now + 1.5
             return
         try:
-            from .audio import find_source_for_card
-            source = find_source_for_card(card)
+            source = backend.find_source(card)
             lookup_err = None
         except Exception as exc:
             source = None
@@ -918,7 +955,8 @@ class Engine:
         try:
             from .mic import MicBridge
             mic = MicBridge(source=source, strength=strength,
-                            threshold_db=threshold, rnnoise=rnnoise_on)
+                            threshold_db=threshold, rnnoise=rnnoise_on,
+                            backend=backend)
             self._mic = mic
             self._apply_mic_controls(mic, denoise_on, strength, threshold,
                                      rnnoise_on)
@@ -949,25 +987,60 @@ class Engine:
             self.status['error'] = f'mic: {exc}'
             self._mic_retry_at = time.monotonic() + 1.5
 
-    def _audio_loop(self):
-        while self.running.is_set():
-            if self.link is None or self.link.stop.is_set():
+    def _audio_loop(self, stop_event=None):
+        if stop_event is None:
+            stop_event = getattr(self, '_audio_stop', None)
+        period = HOP / 48000.0
+        next_deadline = time.monotonic()
+        while (self.running.is_set()
+               and (stop_event is None or not stop_event.is_set())):
+            link = self.link
+            if link is None or link.stop.is_set():
                 return
             with self._tap_lock:
                 tap = self._tap
-            if tap is None:
-                return
-            try:
-                block = tap.read(HOP, timeout=0.06)
-            except Exception as exc:
-                self.status['error'] = f'tap: {exc}'
-                time.sleep(0.1)
-                continue
+            block = None
+            if tap is not None:
+                try:
+                    block = tap.read(HOP, timeout=0.005)
+                except Exception as exc:
+                    with self._tap_lock:
+                        is_current = self._tap is tap
+                        if is_current:
+                            self._tap = None
+                    try:
+                        tap.close()
+                    except Exception:
+                        pass
+                    if is_current:
+                        self.status['monitor_error'] = str(exc)
+                        self.status['monitor'] = False
+                    block = None
+            if (not isinstance(block, np.ndarray) or block.ndim != 2
+                    or block.shape[1] < 2):
+                block = np.zeros((HOP, 2), dtype=np.float32)
+            elif block.shape[0] < HOP:
+                pad = np.zeros((HOP - block.shape[0], block.shape[1]),
+                               dtype=np.float32)
+                block = np.concatenate((block, pad), axis=0)
+            elif block.shape[0] > HOP:
+                block = block[:HOP]
             try:
                 self._process_block(block)
             except Exception as exc:
                 self.status['error'] = f'dsp: {exc}'
-                time.sleep(0.01)
+                time.sleep(0.005)
+            next_deadline += period
+            now = time.monotonic()
+            if now < next_deadline:
+                wait = min(next_deadline - now, 0.02)
+                if stop_event is not None:
+                    if stop_event.wait(wait):
+                        return
+                else:
+                    time.sleep(wait)
+            elif now - next_deadline > period * 5:
+                next_deadline = now
 
     def _process_block(self, block):
         left = block[:, 0].astype(np.float64)
@@ -1047,7 +1120,13 @@ class Engine:
         self._sink = None
         self._using_pw = False
         self._tap_channels = 2
+        self._default_sink = ''
         self._audio_retry_at = time.monotonic() + 1.0
+        self.status['audio'] = False
+        self.status['haptics'] = False
+        self.status['monitor'] = False
+        self.status['monitor_error'] = None
+        self._swap_tap(None)
         if out is not None:
             try:
                 closer = getattr(out, 'close', None)

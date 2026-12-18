@@ -437,7 +437,7 @@ class MicBridge:
 
     def __init__(self, source=None, sink_name=DEFAULT_SINK_NAME, strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
-                 enabled=True, rnnoise=False):
+                 enabled=True, rnnoise=False, backend=None):
         self.source = source
         self.sink_name = sink_name
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
@@ -445,6 +445,7 @@ class MicBridge:
                                   threshold_db=threshold_db, rnnoise=rnnoise)
         self._denoise = self.denoise
         self.capture_backend = capture_backend
+        self._backend = backend
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._generation = 0
@@ -452,6 +453,7 @@ class MicBridge:
         self._cap = None
         self._play = None
         self._sink_node_id = None
+        self._sink_handle = None
         self._active = False
         self._level = 0.0
         self._in_sumsq = 0.0
@@ -512,7 +514,10 @@ class MicBridge:
 
     # -- process setup -----------------------------------------------------
     def _spawn_capture(self, source, env=None):
-        backend = self.capture_backend
+        mode = self.capture_backend
+        backend_obj = self._backend
+        if backend_obj is not None and mode == 'auto':
+            mode = 'parec' if backend_obj.name == 'pulse' else 'pwcat'
         cmds = []
         pw_cmd = [
             'pw-cat', '--record', '--raw', '--format=f32',
@@ -521,13 +526,17 @@ class MicBridge:
             'parec', '--raw', '--format=float32le',
             f'--rate={RATE}', '--channels=1', f'--device={source}',
             '--latency-msec=20', '--process-time-msec=10']
-        if backend == 'pwcat':
+        if mode == 'pwcat':
+            if backend_obj is not None and backend_obj.name == 'pulse':
+                raise AudioError(
+                    'MicBridge: pw-cat capture is unavailable on the Pulse '
+                    'audio backend')
             if not pw_cat_supports_raw():
                 raise AudioError(
                     'MicBridge: pw-cat raw mode is unsupported on this '
                     'PipeWire version; use capture_backend=parec or auto')
             cmds = [('pwcat', pw_cmd), ('parec', pa_cmd)]
-        elif backend == 'parec':
+        elif mode == 'parec':
             # Try parec first; only probe pw-cat if parec actually fails.
             cmds = [('parec', pa_cmd), ('pwcat', pw_cmd)]
         elif pw_cat_supports_raw():
@@ -537,7 +546,11 @@ class MicBridge:
         proc_env = host_env() if env is None else env
         errors = []
         for name, cmd in cmds:
-            if name == 'pwcat' and backend == 'parec' \
+            if (backend_obj is not None and backend_obj.name == 'pulse'
+                    and name == 'pwcat'):
+                errors.append('pwcat: unavailable on Pulse backend')
+                continue
+            if name == 'pwcat' and mode == 'parec' \
                     and not pw_cat_supports_raw():
                 errors.append('pwcat: raw mode unsupported by PipeWire')
                 continue
@@ -567,7 +580,11 @@ class MicBridge:
             ['pacat', '--playback', '--raw', '--format=float32le',
              f'--rate={RATE}', '--channels=2', f'--device={sink_name}'],
         ]
-        if not pw_cat_supports_raw():
+        backend_obj = self._backend
+        if backend_obj is not None:
+            if backend_obj.name == 'pulse':
+                cmds = cmds[1:]
+        elif not pw_cat_supports_raw():
             cmds = cmds[1:]
         proc_env = host_env() if env is None else env
         errors = []
@@ -612,14 +629,23 @@ class MicBridge:
             stop_event = threading.Event()
             self._stop = stop_event
             node_id = None
+            sink_handle = None
             play = None
             cap = None
             try:
-                node_id = create_null_sink(
-                    self.sink_name,
-                    description='DualSense denoised microphone',
-                    channels=2)
-                self._sink_node_id = node_id
+                if self._backend is not None:
+                    sink_handle = self._backend.create_virtual_sink(
+                        self.sink_name,
+                        description='DualSense denoised microphone',
+                        channels=2)
+                    self._sink_handle = sink_handle
+                    node_id = getattr(sink_handle, 'node_id', None)
+                else:
+                    node_id = create_null_sink(
+                        self.sink_name,
+                        description='DualSense denoised microphone',
+                        channels=2)
+                    self._sink_node_id = node_id
                 play = self._spawn_playback(self.sink_name)
                 self._play = play
                 cap, backend = self._spawn_capture(source)
@@ -634,6 +660,7 @@ class MicBridge:
                         'cap': cap,
                         'play': play,
                         'sink_node_id': node_id,
+                        'sink_handle': sink_handle,
                     },
                     name='ds5-mic-bridge', daemon=True)
                 self._thread = thread
@@ -642,7 +669,8 @@ class MicBridge:
             except Exception:
                 self._teardown_processes(cap=cap, play=play,
                                          generation=generation)
-                self._destroy_sink(node_id=node_id, generation=generation)
+                self._destroy_sink(node_id=node_id, handle=sink_handle,
+                                   generation=generation)
                 if getattr(self, '_thread', None) is not None:
                     self._thread = None
                 self._active = False
@@ -674,7 +702,7 @@ class MicBridge:
         return True
 
     def _pump(self, generation=None, stop_event=None, cap=None, play=None,
-              sink_node_id=_UNSET):
+              sink_node_id=_UNSET, sink_handle=_UNSET):
         if generation is None:
             generation = self._generation
         if stop_event is None:
@@ -685,6 +713,8 @@ class MicBridge:
             play = self._play
         if sink_node_id is _UNSET:
             sink_node_id = self._sink_node_id
+        if sink_handle is _UNSET:
+            sink_handle = self._sink_handle
         denoise = self._denoise
         try:
             cap_fd = cap.stdout.fileno()
@@ -769,6 +799,7 @@ class MicBridge:
                     pass
                 try:
                     self._destroy_sink(node_id=sink_node_id,
+                                       handle=sink_handle,
                                        generation=generation)
                 except Exception:
                     pass
@@ -835,19 +866,29 @@ class MicBridge:
                 if self._play is play:
                     self._play = None
 
-    def _destroy_sink(self, node_id=_UNSET, generation=None):
+    def _destroy_sink(self, node_id=_UNSET, generation=None, handle=_UNSET):
         with self._lock:
             if generation is None:
                 generation = self._generation
             if generation != self._generation:
                 return
-            if node_id is _UNSET:
-                node_id = self._sink_node_id
-            if node_id is None or self._sink_node_id != node_id:
-                return
-            self._sink_node_id = None
+            if handle is _UNSET:
+                handle = self._sink_handle
+            if handle is None:
+                if node_id is _UNSET:
+                    node_id = self._sink_node_id
+                if node_id is None or self._sink_node_id != node_id:
+                    return
+                self._sink_node_id = None
+            else:
+                if self._sink_handle is not handle:
+                    return
+                self._sink_handle = None
         try:
-            destroy_pw_node(node_id)
+            if handle is not None:
+                handle.close()
+            else:
+                destroy_pw_node(node_id)
         except Exception:
             pass
 
@@ -861,6 +902,7 @@ class MicBridge:
                 cap = self._cap
                 play = self._play
                 sink_node_id = self._sink_node_id
+                sink_handle = self._sink_handle
         except Exception:
             return
         try:
@@ -878,7 +920,8 @@ class MicBridge:
         except Exception:
             pass
         try:
-            self._destroy_sink(node_id=sink_node_id, generation=generation)
+            self._destroy_sink(node_id=sink_node_id, handle=sink_handle,
+                               generation=generation)
         except Exception:
             pass
         with self._lock:

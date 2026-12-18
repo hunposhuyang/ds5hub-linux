@@ -191,9 +191,10 @@ class _FakeMicBridge:
 
     def __init__(self, source=None, sink_name='ds5-mic-dn', strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
-                 enabled=True, rnnoise=False):
+                 enabled=True, rnnoise=False, backend=None):
         self.source = source
         self.sink_name = sink_name
+        self.backend = backend
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
                                   highpass=highpass,
                                   threshold_db=threshold_db, rnnoise=rnnoise)
@@ -249,14 +250,29 @@ class _FakeMicBridge:
         }
 
 
+class _FakeEngineBackend:
+    name = 'pulse'
+
+    def __init__(self, source='alsa_input.usb-DualSense.source'):
+        self.source = source
+        self.cap = types.SimpleNamespace(ok=True, reason='')
+        self.probe = types.SimpleNamespace(capabilities={'virtual_mic': self.cap})
+
+    def capability(self, name):
+        if name == 'virtual_mic':
+            return self.cap
+        return types.SimpleNamespace(ok=False, reason='n/a')
+
+    def find_source(self, card):
+        return self.source
+
+
 class EngineMicWiringTests(unittest.TestCase):
     def setUp(self):
         _FakeMicBridge.instances = []
         _FakeMicBridge.start_raises = None
         self.patches = [
             mock.patch.object(mic_mod, 'MicBridge', _FakeMicBridge),
-            mock.patch('ds5.audio.find_source_for_card',
-                       return_value='alsa_input.usb-DualSense.source'),
         ]
         for p in self.patches:
             p.start()
@@ -270,6 +286,7 @@ class EngineMicWiringTests(unittest.TestCase):
             stop=threading.Event(),
             dev=types.SimpleNamespace(bus='usb', virtual=False))
         eng._card = {'id': 'Controller_1'}
+        eng._backend = _FakeEngineBackend()
         return eng
 
     def test_mic_bridge_runs_with_denoise_disabled_and_gate_independent(self):
@@ -442,7 +459,8 @@ class EngineMicWiringTests(unittest.TestCase):
 
         eng._card = {'id': 'Controller_1'}
         eng._mic_retry_at = 0.0
-        with mock.patch('ds5.audio.find_source_for_card', return_value=None) as find, \
+        with mock.patch.object(eng._backend, 'find_source',
+                               return_value=None) as find, \
                 mock.patch.object(mic_mod, 'MicBridge') as ctor:
             eng._sync_mic()
             ctor.assert_not_called()

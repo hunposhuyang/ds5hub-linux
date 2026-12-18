@@ -21,6 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .audio_probe import probe_audio
+
 MIN_PYTHON = (3, 10)
 SUPPORTED_ARCHES = ('x86_64', 'aarch64')
 
@@ -33,6 +35,7 @@ GROUP_LABELS = {
     'system': '系统与运行时',
     'libraries': '运行库',
     'commands': '外部命令',
+    'audio': '音频后端（自动探测）',
     'kernel': '内核与系统权限',
     'session': '桌面会话（可选）',
 }
@@ -948,18 +951,18 @@ def _find_command(name, appdir, mode):
 
 def _check_commands(mode, appdir, items):
     specs = (
-        ('pactl', 'pactl', True,
-         '查询默认 sink/source、调整流'),
-        ('parec', 'parec', True,
-         '捕获监听源与麦克风（PipeWire 0.3.48 回退路径）'),
-        ('pacat', 'pacat', True,
-         '播放到 sink（pw-cat 回退路径）'),
-        ('pw_cli', 'pw-cli', True,
-         '创建/销毁虚拟降噪麦克风 sink'),
-        ('pw_dump', 'pw-dump', True,
-         '节点发现与 ALSA 卡匹配'),
+        ('pactl', 'pactl', False,
+         '查询/设置 Pulse/PipeWire-Pulse 默认 sink、音量与模块'),
+        ('parec', 'parec', False,
+         '捕获 Pulse/PipeWire-Pulse 监听源与手柄麦克风'),
+        ('pacat', 'pacat', False,
+         '向 Pulse/PipeWire-Pulse sink 播放音频'),
+        ('pw_cli', 'pw-cli', False,
+         '纯 PipeWire 原生路径创建/销毁虚拟降噪麦克风 sink'),
+        ('pw_dump', 'pw-dump', False,
+         '纯 PipeWire 原生路径节点发现与 ALSA 卡匹配'),
         ('pw_cat', 'pw-cat', False,
-         '可选；PipeWire 0.3.48 的 pw-cat 不支持 --raw/-P，程序会自动回退到 pacat/parec'),
+         '纯 PipeWire 原生路径采集/播放（需要 --raw/-P 支持）'),
     )
     for item_id, command, required, purpose in specs:
         path, bundled = _find_command(command, appdir, mode)
@@ -969,13 +972,43 @@ def _check_commands(mode, appdir, items):
             items.append(_item(item_id, command, OK, required, detail,
                                'commands', bundled=bundled))
         else:
-            detail = f'未找到 {command}：{purpose}'
-            if required:
-                items.append(_item(item_id, command, MISSING, required,
-                                   detail, 'commands'))
-            else:
-                items.append(_item(item_id, command, WARNING, required,
-                                   detail, 'commands'))
+            detail = f'未找到 {command}：{purpose}（可选，按音频后端能力使用）'
+            items.append(_item(item_id, command, WARNING, required,
+                               detail, 'commands'))
+
+
+def _check_audio(mode, env, appdir, items):
+    def resolve(name):
+        path, _ = _find_command(name, appdir, mode)
+        return path
+
+    try:
+        probe = probe_audio(env, resolve=resolve)
+    except Exception as exc:
+        items.append(_item(
+            'audio_server', '音频后端', WARNING, False,
+            f'探测失败: {type(exc).__name__}: {exc}', 'audio'))
+        return None
+    server_status = OK if probe.server != 'none' else WARNING
+    items.append(_item(
+        'audio_server', '音频后端', server_status, False,
+        probe.server_label(), 'audio'))
+    capabilities = (
+        ('audio_output', '音频输出'),
+        ('audio_monitor', '系统音频监听'),
+        ('audio_virtual_mic', '虚拟降噪麦克风'),
+        ('audio_volume', '音量/流路由'),
+    )
+    for cap_id, label in capabilities:
+        cap = probe.capability(cap_id.split('_', 1)[1])
+        if cap.ok:
+            status = OK
+            detail = cap.reason or '可用'
+        else:
+            status = WARNING
+            detail = cap.reason or '不可用'
+        items.append(_item(cap_id, label, status, False, detail, 'audio'))
+    return probe
 
 
 def _check_kernel(mode, appdir, items):
@@ -1129,6 +1162,7 @@ def collect_items(mode='auto', env=None, appdir=None):
     _check_userland(mode, env, appdir, items)
     _check_libraries(mode, appdir, items)
     _check_commands(mode, appdir, items)
+    _check_audio(mode, env, appdir, items)
     _check_kernel(mode, appdir, items)
     _check_session(env, items)
     return items
@@ -1210,9 +1244,11 @@ def finalize_report(mode, distro, items, env=None):
     ]
     ok = not missing_required
     notes = [
-        '完整音频功能需要 PipeWire + pipewire-pulse + 会话管理器（WirePlumber 或 pipewire-media-session）；'
-        'PipeWire 0.3.48 的 pw-cat 不支持 --raw/-P，程序会自动回退到 pacat/parec。',
-        'librnnoise、pw-cat、图形会话、BlueZ 与托盘为可选/会话项，缺失只警告，不影响必需项判定。',
+        '音频后端自动探测：Pulse 协议（pactl/parec/pacat）优先，同时覆盖 PulseAudio '
+        '与 pipewire-pulse；纯 PipeWire（无 pipewire-pulse）与纯 ALSA 会自动降级：'
+        'HID、事件触觉与蓝牙桥接仍可用，系统监听/虚拟麦克风可能不可用。',
+        '音频命令行工具、pw-cat、librnnoise、图形会话、BlueZ 与托盘均为可选/能力项，'
+        '缺失只警告，不影响必需项判定。',
         '本检查不会自动安装任何软件；请手动执行上方建议命令。',
     ]
     return {
