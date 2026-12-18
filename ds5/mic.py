@@ -580,9 +580,6 @@ class MicBridge:
             self._default_sink_error = str(message) if message else None
 
     def _restore_default_sink(self, previous=None):
-        target = self._choose_default_sink_target(previous)
-        if target:
-            self._default_sink_target = target
         try:
             current = self._default_sink()
         except Exception:
@@ -591,6 +588,9 @@ class MicBridge:
             if current and not is_virtual_mic_sink(current):
                 self._set_default_sink_error(None)
             return False
+        target = self._choose_default_sink_target(previous)
+        if target:
+            self._default_sink_target = target
         target = target or self._default_sink_target
         if not target:
             self._set_default_sink_error(

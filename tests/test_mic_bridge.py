@@ -719,6 +719,23 @@ class MicBridgeDefaultSinkTests(unittest.TestCase):
         self.assertEqual(b._choose_default_sink_target('builtin-sink'),
                          'builtin-sink')
 
+    def test_restore_does_not_list_sinks_when_default_is_not_virtual(self):
+        class CountingBackend(MicBridgeDefaultSinkTests._Backend):
+            def __init__(self):
+                super().__init__()
+                self.list_calls = 0
+
+            def list_sinks(self):
+                self.list_calls += 1
+                return super().list_sinks()
+
+        backend = CountingBackend()
+        backend.current_default = 'builtin-sink'
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      backend=backend)
+        self.assertFalse(b._restore_default_sink())
+        self.assertEqual(backend.list_calls, 0)
+
     def test_start_without_other_sink_records_error(self):
         backend = self._Backend()
         backend.current_default = 'ds5-mic-dn'
