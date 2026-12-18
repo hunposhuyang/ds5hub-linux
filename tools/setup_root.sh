@@ -195,7 +195,8 @@ mv -f "$helper_tmp" "$PERMS_SCRIPT"
 mkdir -p /etc/udev/rules.d
 rm -f "$UDEV_RULE"
 cat > "$UDEV_RULE" <<'EOS'
-# Reapply vhci sysfs ownership when the module loads or HID devices appear.
+# dualsense-linux-perms-rule-version=2
+# Reapply vhci/HID sysfs ownership when modules load or HID devices appear.
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="vhci_hcd", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_playstation", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_generic", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
@@ -204,6 +205,10 @@ ACTION=="bind", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms
 # DualSense (054c:0ce6) and DualSense Edge (054c:0df2), USB and Bluetooth.
 # KERNELS matches the HID device name (0003/0005:054C:0CE6.* or ...0DF2.*)
 # in the parent chain of both /dev/hidraw* and /dev/input/event* nodes.
+# Make libinput ignore the physical/virtual controller event nodes (both
+# Bluetooth 0005 and USB/virtual USB 0003); hidraw/js game access is untouched.
+SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="*054C:0CE6*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="*054C:0DF2*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 SUBSYSTEM=="hidraw", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="hidraw", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="input", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"

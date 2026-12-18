@@ -45,6 +45,8 @@ SYS_MODULE_DIR = '/sys/module'
 MODULES_DIR = '/lib/modules'
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
+UDEV_RULE_VERSION = 2
+UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 
 # Package names for the current (or an older) dependency.  Ubuntu 22.04 is
 # the compatibility baseline; package names for other families follow the
@@ -1011,6 +1013,16 @@ def _check_audio(mode, env, appdir, items):
     return probe
 
 
+def _udev_rule_is_current(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return False
+    return (UDEV_RULE_VERSION_MARKER in text
+            or 'LIBINPUT_IGNORE_DEVICE' in text)
+
+
 def _check_kernel(mode, appdir, items):
     # modprobe
     modprobe_path, modprobe_bundled = _find_command('modprobe', appdir, mode)
@@ -1046,10 +1058,14 @@ def _check_kernel(mode, appdir, items):
     helper = PERMS_HELPER_PATH
     have_rule = os.path.isfile(rule)
     have_helper = os.path.isfile(helper)
-    if have_rule and have_helper:
+    if have_rule and have_helper and _udev_rule_is_current(rule):
         items.append(_item(
             'udev_permissions', 'udev 规则 / 权限 helper', OK, False,
             f'已配置: {rule} 与 {helper}', 'kernel'))
+    elif have_rule and have_helper:
+        items.append(_item(
+            'udev_permissions', 'udev 规则 / 权限 helper', WARNING, False,
+            f'udev 规则版本过旧，请重新运行 setup_root 更新: {rule}', 'kernel'))
     else:
         missing = []
         if not have_rule:

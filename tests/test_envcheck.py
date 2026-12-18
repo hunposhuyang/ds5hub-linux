@@ -47,7 +47,7 @@ class EnvcheckTestBase(unittest.TestCase):
         self.tmp_path = Path(self.tmp.name)
         self.rule = self.tmp_path / '60-dualsense-linux-perms.rules'
         self.helper = self.tmp_path / 'dualsense-linux-perms.sh'
-        self.rule.write_text('# rule\n')
+        self.rule.write_text(envcheck.UDEV_RULE_VERSION_MARKER + '\n# rule\n')
         self.helper.write_text('#!/bin/sh\n')
 
     def _env(self, **extra):
@@ -303,6 +303,17 @@ class MissingDetectionTests(EnvcheckTestBase):
             str(ROOT / 'tools' / 'setup_root.sh'))
         self.assertEqual(by_id['udev_permissions']['fix'], expected)
         self.assertIn(expected, report['suggested_commands'])
+
+    def test_outdated_udev_rule_is_warning_with_setup_hint(self):
+        self.rule.write_text('# old vhci rule without libinput ignore\n')
+        report = self._run_source()
+        self.assertTrue(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], 'warning')
+        self.assertIn('版本过旧', by_id['udev_permissions']['detail'])
+        expected = 'sudo sh ' + shlex.quote(
+            str(ROOT / 'tools' / 'setup_root.sh'))
+        self.assertEqual(by_id['udev_permissions']['fix'], expected)
 
     def test_simulated_ssh_session_does_not_fail(self):
         env = {
@@ -734,7 +745,7 @@ class AppImageBundledTests(unittest.TestCase):
                 path.chmod(0o755)
             rule = tmp_path / 'rule'
             helper = tmp_path / 'helper'
-            rule.write_text('')
+            rule.write_text(envcheck.UDEV_RULE_VERSION_MARKER + '\n')
             helper.write_text('')
             env = {
                 'APPDIR': str(appdir),

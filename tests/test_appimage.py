@@ -196,6 +196,25 @@ class SetupRootPermissionTests(AppImageTestCase):
         self.assertIn('KERNEL=="hid_generic"', text)
         self.assertIn('KERNEL=="hid_playstation"', text)
 
+    def test_udev_rule_ignores_libinput_only_for_event_nodes(self):
+        text = self._script()
+        self.assertIn(appimage.UDEV_RULE_VERSION_MARKER, text)
+        rule = text[text.index("cat > \"$UDEV_RULE\" <<'EOS'"):]
+        rule = rule[:rule.index('\nEOS\n')]
+        libinput_lines = [line for line in rule.splitlines()
+                          if 'LIBINPUT_IGNORE_DEVICE' in line]
+        self.assertEqual(len(libinput_lines), 2)
+        for line in libinput_lines:
+            self.assertIn('SUBSYSTEM=="input"', line)
+            self.assertIn('KERNEL=="event*"', line)
+            self.assertIn('ENV{LIBINPUT_IGNORE_DEVICE}="1"', line)
+        self.assertTrue(any('054C:0CE6' in line for line in libinput_lines))
+        self.assertTrue(any('054C:0DF2' in line for line in libinput_lines))
+        # hidraw/js access is not affected by the ignore property.
+        for line in rule.splitlines():
+            if 'LIBINPUT_IGNORE_DEVICE' in line:
+                self.assertNotIn('hidraw', line)
+
 
 class DesktopIntegrationTests(AppImageTestCase):
     def test_exec_quoting_handles_special_characters(self):
@@ -401,6 +420,10 @@ class PermissionSetupTests(AppImageTestCase):
         self.assertTrue(appimage.permission_setup_needed(
             rule, helper, vhci_attrs=[]))
         helper.write_text('')
+        # Old/empty rule content is outdated and needs setup_root rerun.
+        self.assertTrue(appimage.permission_setup_needed(
+            rule, helper, vhci_attrs=[]))
+        rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
         self.assertFalse(appimage.permission_setup_needed(
             rule, helper, vhci_attrs=[]))
         attr = self.root / 'attach'
@@ -411,13 +434,37 @@ class PermissionSetupTests(AppImageTestCase):
             self.assertTrue(appimage.permission_setup_needed(
                 rule, helper, vhci_attrs=[attr]))
 
+    def test_old_rule_content_and_unchanged_rule_marker_detection(self):
+        old = self.root / 'old.rules'
+        new = self.root / 'new.rules'
+        prop = self.root / 'prop.rules'
+        old.write_text('# old vhci rules only\n')
+        new.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
+        prop.write_text('SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n')
+        self.assertFalse(appimage.udev_rule_is_current(old))
+        self.assertTrue(appimage.udev_rule_is_current(new))
+        self.assertTrue(appimage.udev_rule_is_current(prop))
+        self.assertFalse(appimage.udev_rule_is_current(self.root / 'missing'))
+
+    def test_stale_prompt_marker_reprompts_after_rule_update(self):
+        marker = Path(appimage.prompt_marker_path(
+            env={'XDG_CONFIG_HOME': str(self.config_home)}))
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('prompted\n')
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(appimage, 'permission_setup_needed',
+                                  return_value=True):
+            self.assertTrue(appimage.should_prompt_setup())
+            self.assertTrue(appimage.mark_prompted())
+            self.assertFalse(appimage.should_prompt_setup())
+
     def test_permission_setup_uses_module_paths_by_default(self):
         rule = self.root / 'rule2'
         helper = self.root / 'helper2'
         with mock.patch.object(appimage, 'UDEV_RULE_PATH', str(rule)), \
                 mock.patch.object(appimage, 'PERMS_HELPER_PATH', str(helper)):
             self.assertTrue(appimage.permission_setup_needed(vhci_attrs=[]))
-            rule.write_text('')
+            rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
             helper.write_text('')
             self.assertFalse(appimage.permission_setup_needed(vhci_attrs=[]))
 

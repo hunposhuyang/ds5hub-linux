@@ -19,8 +19,12 @@ from pathlib import Path
 
 DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
 PROMPT_MARKER_NAME = '.appimage-system-setup-prompted'
+PROMPT_MARKER_VERSION = 2
+PROMPT_MARKER_CONTENT = f'prompted v{PROMPT_MARKER_VERSION}\n'.encode()
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
+UDEV_RULE_VERSION = 2
+UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
 _DANGEROUS_ENV_PREFIXES = ('LD_', 'PYTHON')
@@ -364,6 +368,19 @@ def should_offer_setup_prompt(env=None):
 # ---------------------------------------------------------------------------
 # Permission setup detection and one-time prompt marker
 # ---------------------------------------------------------------------------
+def udev_rule_is_current(path):
+    """Whether the installed udev rule includes the current permissions."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return False
+    # Accept either the version marker or current rule content so manually
+    # authored/updated rules with the libinput ignore property count too.
+    return (UDEV_RULE_VERSION_MARKER in text
+            or 'LIBINPUT_IGNORE_DEVICE' in text)
+
+
 def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
                             rule_path=None, helper_path=None,
                             udev_rule_path=None, perms_helper_path=None,
@@ -380,6 +397,10 @@ def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
     if rule is None or helper_file is None:
         return True
     if not os.path.isfile(rule) or not os.path.isfile(helper_file):
+        return True
+    if not udev_rule_is_current(rule):
+        # Older installs lack the hid driver attribute permissions and the
+        # libinput-ignore rules; prompt to rerun setup_root.
         return True
     if vhci_attrs is None:
         attrs = sorted(set(
@@ -399,12 +420,19 @@ def prompt_marker_path(env=None):
         _config_home(env), 'dualsense-linux', PROMPT_MARKER_NAME)
 
 
+def _prompt_marker_current(path):
+    try:
+        with open(path, 'rb') as f:
+            content = f.read(128)
+    except OSError:
+        return False
+    return content.strip() == PROMPT_MARKER_CONTENT.strip()
+
+
 def mark_prompted(env=None):
     path = prompt_marker_path(env)
     try:
-        if os.path.exists(path):
-            return True
-        _write_if_changed(path, b'prompted\n', mode=0o644)
+        _write_if_changed(path, PROMPT_MARKER_CONTENT, mode=0o644)
         return True
     except OSError:
         return False
@@ -417,7 +445,8 @@ def should_prompt_setup(env=None):
     ``is_appimage()`` and ``permission_setup_needed()`` separately).
     """
     env = _env(env)
-    if os.path.exists(prompt_marker_path(env)):
+    marker = prompt_marker_path(env)
+    if os.path.exists(marker) and _prompt_marker_current(marker):
         return False
     try:
         return bool(permission_setup_needed())
