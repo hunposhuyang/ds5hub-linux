@@ -2,8 +2,8 @@
 
 Mirrors the reference pipeline: 48 kHz USB PCM -> 45 kHz reservoir ->
 480-frame blocks.  Speaker blocks are encoded with Opus (48 kHz nominal,
-10 ms, 160 kbit/s CBR); haptics blocks are averaged 15:1 to 3 kHz and
-converted from S16 to S8.
+10 ms, 160 kbit/s CBR, complexity 5); haptics blocks are averaged 15:1 to
+3 kHz and converted from S16 to S8.
 """
 
 from __future__ import annotations
@@ -261,7 +261,7 @@ class OpusEncoder:
     """Minimal ctypes wrapper around a 48 kHz stereo Opus encoder."""
 
     def __init__(self, sample_rate: int = OPUS_RATE, channels: int = 2,
-                 bitrate: int = 160000, complexity: int = 10,
+                 bitrate: int = 160000, complexity: int = 5,
                  vbr: bool = False, signal: int = OPUS_SIGNAL_MUSIC,
                  frame_size: int = OPUS_FRAME_SAMPLES,
                  max_packet_bytes: int = OPUS_PAYLOAD_BYTES):

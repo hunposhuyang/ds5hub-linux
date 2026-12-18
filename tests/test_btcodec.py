@@ -1,3 +1,4 @@
+import ctypes
 import os
 import sys
 import unittest
@@ -57,6 +58,23 @@ class TestBtCodec(unittest.TestCase):
         finally:
             enc.close()
             dec.close()
+
+    def test_default_opus_complexity(self):
+        # OPUS_GET_COMPLEXITY_REQUEST from opus_defines.h.
+        get_complexity = 4011
+        enc = bc.OpusEncoder()
+        try:
+            self.assertEqual(enc.complexity, 5)
+            value = ctypes.c_int32(0)
+            ret = enc._lib.opus_encoder_ctl(
+                enc._handle, ctypes.c_int(get_complexity),
+                ctypes.byref(value))
+            self.assertEqual(ret, bc.OPUS_OK)
+            self.assertEqual(value.value, 5)
+            packet = enc.encode(np.zeros((2, 480), dtype=np.float32))
+            self.assertGreater(len(packet), 0)
+        finally:
+            enc.close()
 
     def test_s16_stereo_helpers(self):
         left = np.array([0, -1, 32767, -32768], dtype=np.int16)
