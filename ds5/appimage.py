@@ -19,11 +19,11 @@ from pathlib import Path
 
 DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
 PROMPT_MARKER_NAME = '.appimage-system-setup-prompted'
-PROMPT_MARKER_VERSION = 3
+PROMPT_MARKER_VERSION = 4
 PROMPT_MARKER_CONTENT = f'prompted v{PROMPT_MARKER_VERSION}\n'.encode()
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
-UDEV_RULE_VERSION = 3
+UDEV_RULE_VERSION = 4
 UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 

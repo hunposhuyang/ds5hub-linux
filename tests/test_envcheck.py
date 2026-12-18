@@ -131,7 +131,7 @@ class ReportStructureTests(EnvcheckTestBase):
                 'pacat', 'pw_cli', 'pw_dump', 'pw_cat', 'audio_server',
                 'audio_output', 'audio_monitor', 'audio_virtual_mic',
                 'audio_volume', 'modprobe',
-                'vhci_hcd', 'hid_playstation', 'snd_usb_audio',
+                'vhci_hcd', 'hid_playstation', 'hid_generic', 'snd_usb_audio',
                 'udev_permissions', 'display', 'bluez', 'dbus_session',
                 'tray'):
             self.assertIn(expected, ids)
@@ -293,6 +293,25 @@ class MissingDetectionTests(EnvcheckTestBase):
                       by_id['vhci_hcd']['fix'])
         self.assertIn('vhci_hcd', report['missing_required'])
 
+    def test_missing_hid_generic_module_is_required(self):
+        def kernel(module):
+            if module == 'hid-generic':
+                return {
+                    'available': False, 'loaded': False, 'source': None,
+                    'detail': '未找到内核模块 hid-generic',
+                }
+            return {
+                'available': True, 'loaded': True, 'source': 'loaded',
+                'detail': '已加载',
+            }
+
+        report = self._run_source(kernel=kernel)
+        self.assertFalse(report['ok'])
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['hid_generic']['status'], 'missing')
+        self.assertTrue(by_id['hid_generic']['required'])
+        self.assertIn('hid_generic', report['missing_required'])
+
     def test_missing_udev_setup_is_warning_with_setup_hint(self):
         self.rule.unlink()
         report = self._run_source()
@@ -319,6 +338,7 @@ class MissingDetectionTests(EnvcheckTestBase):
         for content in (
                 '# dualsense-linux-perms-rule-version=2\n'
                 'SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n',
+                '# dualsense-linux-perms-rule-version=3\n',
                 '# dualsense-linux-perms-rule-version=30\n'):
             self.rule.write_text(content)
             report = self._run_source()
@@ -448,6 +468,7 @@ class DistroMappingTests(unittest.TestCase):
             'pw_cat': 'pipewire-bin',
             'modprobe': 'kmod',
             'vhci_hcd': 'linux-modules-extra-$(uname -r)',
+            'hid_generic': 'linux-modules-extra-$(uname -r)',
             'bluez': 'bluez',
         }
         for item_id, package in expected.items():

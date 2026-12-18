@@ -243,6 +243,67 @@ class SetupRootPermissionTests(AppImageTestCase):
         self.assertIn('restore_legacy_hid_perms', text)
         self.assertGreaterEqual(text.count('restore_legacy_hid_perms'), 3)
 
+    def _run_user_validation(self, env_extra):
+        text = self._script()
+        start = text.index('TARGET_USER=""\n')
+        end = text.index('if ! command -v modprobe', start)
+        block = text[start:end]
+        harness = """
+id() {
+    case "$1" in
+        --) return 0 ;;
+        -u) printf '%s\\n' "$FAKE_UID" ;;
+        *) return 1 ;;
+    esac
+}
+getent() { return 2; }
+""" + block + "\necho VALIDATION_OK\n"
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'SUDO_USER': 'fakeuser',
+            'FAKE_UID': '1001',
+        }
+        env.update(env_extra)
+        return subprocess.run(
+            ['/bin/sh', '-c', harness], capture_output=True, text=True,
+            env=env)
+
+    def test_target_user_validation_rejects_system_and_nonlogin_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            passwd = Path(tmp) / 'passwd'
+            passwd.write_text(
+                'fakeuser:x:1001:1001:Fake:/home/fake:/bin/bash\n'
+                'sysuser:x:999:999:System:/var/lib/sys:/bin/sh\n'
+                'nogin:x:1002:1002:No:/home/no:/usr/sbin/nologin\n'
+                'mismatch:x:1000:1000:M:/home/m:/bin/bash\n')
+            ok = self._run_user_validation({
+                'DS5_PASSWD_FILE': str(passwd)})
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn('VALIDATION_OK', ok.stdout)
+            # UID < 1000 is a system account.
+            low = self._run_user_validation({
+                'SUDO_USER': 'sysuser', 'FAKE_UID': '999',
+                'DS5_PASSWD_FILE': str(passwd)})
+            self.assertNotEqual(low.returncode, 0)
+            self.assertIn('UID < 1000', low.stderr)
+            # Interactive UID but nologin/false shell is still refused.
+            nologin = self._run_user_validation({
+                'SUDO_USER': 'nogin', 'FAKE_UID': '1002',
+                'DS5_PASSWD_FILE': str(passwd)})
+            self.assertNotEqual(nologin.returncode, 0)
+            self.assertIn('non-login shell', nologin.stderr)
+            # passwd UID differing from id -u is refused.
+            mismatch = self._run_user_validation({
+                'SUDO_USER': 'mismatch', 'FAKE_UID': '1001',
+                'DS5_PASSWD_FILE': str(passwd)})
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn('UID mismatch', mismatch.stderr)
+            # Name whitelist still rejects shell metacharacters.
+            bad = self._run_user_validation({
+                'SUDO_USER': 'bad;id', 'DS5_PASSWD_FILE': str(passwd)})
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn('unsupported user name', bad.stderr)
+
     def test_installs_strict_helper_sudoers_and_uninstall_removes_them(self):
         text = self._script()
         self.assertIn(
@@ -257,6 +318,15 @@ class SetupRootPermissionTests(AppImageTestCase):
             '$TARGET_USER ALL=(root) NOPASSWD: '
             '/usr/local/libexec/dualsense-linux-hid-driver *',
             text)
+        # hid_generic is loaded and persisted for the bridge driver switch.
+        self.assertIn('modprobe hid_generic', text)
+        self.assertIn("printf 'vhci-hcd\\nhid_playstation\\nhid_generic\\n'",
+                      text)
+        # System accounts are rejected without weakening the name whitelist.
+        self.assertIn('TARGET_UID" -lt 1000', text)
+        self.assertIn('nologin|false)', text)
+        self.assertIn('case "$TARGET_USER" in', text)
+        self.assertIn('*[!A-Za-z0-9._-]*', text)
         self.assertIn('chown root:root "$sudoers_tmp"', text)
         self.assertIn('chmod 440 "$sudoers_tmp"', text)
         self.assertIn('visudo -cf', text)
@@ -330,6 +400,33 @@ class SetupRootPermissionTests(AppImageTestCase):
             self.assertEqual(proc.returncode, 0, err)
             self.assertEqual(written, hid_id)
             self.assertEqual(param.read_text().strip(), '0')
+
+    def test_helper_reports_missing_driver_directory_with_modprobe_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(tmp)
+            (drivers / 'hid-generic').rename(drivers / 'hid-generic.off')
+            proc = self._run_helper(
+                sysroot, 'switch', '0005:054C:0CE6.0001', 'generic')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('hid-generic driver directory not found',
+                          proc.stderr)
+            self.assertIn('modprobe hid_generic', proc.stderr)
+            self.assertEqual(param.read_text().strip(), '0')
+
+    def test_helper_playstation_bind_failure_rebinds_hid_generic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='hid-generic')
+            hid_id = '0005:054C:0CE6.0001'
+            (drivers / 'playstation/bind').unlink()
+            (drivers / 'playstation/bind').mkdir()
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'playstation')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('failed to write', proc.stderr)
+            self.assertEqual(
+                (drivers / 'hid-generic/unbind').read_text().strip(), hid_id)
+            self.assertEqual(
+                (drivers / 'hid-generic/bind').read_text().strip(), hid_id)
 
     def test_helper_switches_generic_restores_param_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -456,6 +553,21 @@ class SetupRootPermissionTests(AppImageTestCase):
         for line in rule.splitlines():
             if 'LIBINPUT_IGNORE_DEVICE' in line:
                 self.assertNotIn('hidraw', line)
+        # Bluetooth 0005: nodes are OWNER-only 0600, never uaccess; USB/virtual
+        # 0003: nodes use uaccess and are kept separate.
+        uaccess_lines = [line for line in rule.splitlines()
+                         if 'TAG+="uaccess"' in line]
+        self.assertEqual(len(uaccess_lines), 4)
+        for line in uaccess_lines:
+            self.assertIn('0003:054C:', line)
+            self.assertNotIn('0005:', line)
+        owner_lines = [line for line in rule.splitlines()
+                       if 'OWNER="@TARGET_USER@"' in line]
+        self.assertEqual(len(owner_lines), 4)
+        for line in owner_lines:
+            self.assertIn('0005:054C:', line)
+            self.assertIn('MODE="0600"', line)
+            self.assertNotIn('uaccess', line)
 
 
 class DesktopIntegrationTests(AppImageTestCase):
@@ -680,17 +792,20 @@ class PermissionSetupTests(AppImageTestCase):
         old = self.root / 'old.rules'
         new = self.root / 'new.rules'
         v2 = self.root / 'v2.rules'
+        v3 = self.root / 'v3.rules'
         prefix = self.root / 'prefix.rules'
         prop = self.root / 'prop.rules'
         old.write_text('# old vhci rules only\n')
         new.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
         v2.write_text('# dualsense-linux-perms-rule-version=2\n'
                       'LIBINPUT_IGNORE_DEVICE\n')
+        v3.write_text('# dualsense-linux-perms-rule-version=3\n')
         prefix.write_text('# dualsense-linux-perms-rule-version=30\n')
         prop.write_text('SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n')
         self.assertFalse(appimage.udev_rule_is_current(old))
         self.assertTrue(appimage.udev_rule_is_current(new))
         self.assertFalse(appimage.udev_rule_is_current(v2))
+        self.assertFalse(appimage.udev_rule_is_current(v3))
         self.assertFalse(appimage.udev_rule_is_current(prefix))
         self.assertFalse(appimage.udev_rule_is_current(prop))
         self.assertFalse(appimage.udev_rule_is_current(self.root / 'missing'))
@@ -706,7 +821,7 @@ class PermissionSetupTests(AppImageTestCase):
             self.assertTrue(appimage.should_prompt_setup())
             self.assertTrue(appimage.mark_prompted())
             self.assertFalse(appimage.should_prompt_setup())
-            self.assertEqual(marker.read_text(), 'prompted v3\n')
+            self.assertEqual(marker.read_text(), 'prompted v4\n')
 
     def test_permission_setup_uses_module_paths_by_default(self):
         rule = self.root / 'rule2'

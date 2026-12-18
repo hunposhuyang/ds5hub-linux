@@ -45,7 +45,7 @@ SYS_MODULE_DIR = '/sys/module'
 MODULES_DIR = '/lib/modules'
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
-UDEV_RULE_VERSION = 3
+UDEV_RULE_VERSION = 4
 UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 
 # Package names for the current (or an older) dependency.  Ubuntu 22.04 is
@@ -181,6 +181,12 @@ PACKAGE_MAP = {
         'suse': ['kernel-default-extra'],
     },
     'hid_playstation': {
+        'debian': ['linux-modules-extra-$(uname -r)'],
+        'fedora': ['kernel-modules-extra'],
+        'arch': ['linux'],
+        'suse': ['kernel-default-extra'],
+    },
+    'hid_generic': {
         'debian': ['linux-modules-extra-$(uname -r)'],
         'fedora': ['kernel-modules-extra'],
         'arch': ['linux'],
@@ -1039,6 +1045,7 @@ def _check_kernel(mode, appdir, items):
     module_specs = (
         ('vhci_hcd', 'vhci-hcd', 'vhci-hcd（蓝牙桥接必需）'),
         ('hid_playstation', 'hid-playstation', 'hid_playstation（DualSense HID 驱动）'),
+        ('hid_generic', 'hid-generic', 'hid_generic（蓝牙桥接 hid-generic 驱动）'),
         ('snd_usb_audio', 'snd-usb-audio', 'snd-usb-audio（虚拟 USB 声卡）'),
     )
     for item_id, module, label in module_specs:

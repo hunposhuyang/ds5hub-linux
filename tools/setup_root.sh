@@ -117,9 +117,59 @@ case "$TARGET_USER" in
         ;;
 esac
 TARGET_UID="$(id -u -- "$TARGET_USER" 2>/dev/null || true)"
-if [ -z "$TARGET_UID" ] || [ "$TARGET_UID" = 0 ]; then
+case "$TARGET_UID" in
+    ''|*[!0-9]*)
+        echo "setup_root.sh: cannot determine UID for user: $TARGET_USER" >&2
+        exit 1
+        ;;
+esac
+if [ "$TARGET_UID" -eq 0 ]; then
     echo "setup_root.sh: refusing to grant permissions to root/unknown user" >&2
     exit 1
+fi
+if [ "$TARGET_UID" -lt 1000 ]; then
+    echo "setup_root.sh: refusing system account with UID < 1000: $TARGET_USER ($TARGET_UID)" >&2
+    exit 1
+fi
+# Reject system accounts that use a non-login shell.  getent is preferred;
+# fall back to /etc/passwd (or DS5_PASSWD_FILE for tests/containers).
+TARGET_PASSWD=""
+if command -v getent >/dev/null 2>&1; then
+    TARGET_PASSWD="$(getent passwd "$TARGET_USER" 2>/dev/null | head -n 1 || true)"
+fi
+if [ -z "$TARGET_PASSWD" ]; then
+    passwd_file="${DS5_PASSWD_FILE:-/etc/passwd}"
+    if [ -r "$passwd_file" ]; then
+        TARGET_PASSWD="$(awk -F: -v u="$TARGET_USER" \
+            '$1 == u { print; exit }' "$passwd_file" 2>/dev/null || true)"
+    fi
+fi
+if [ -n "$TARGET_PASSWD" ]; then
+    TARGET_PASSWD_UID=""
+    IFS=: read -r _pw_name _pw_passwd TARGET_PASSWD_UID _pw_rest <<EOF
+$TARGET_PASSWD
+EOF
+    case "$TARGET_PASSWD_UID" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$TARGET_PASSWD_UID" != "$TARGET_UID" ]; then
+                echo "setup_root.sh: passwd UID mismatch for user $TARGET_USER (id=$TARGET_UID, passwd=$TARGET_PASSWD_UID)" >&2
+                exit 1
+            fi
+            if [ "$TARGET_PASSWD_UID" -lt 1000 ]; then
+                echo "setup_root.sh: refusing system account with UID < 1000: $TARGET_USER ($TARGET_PASSWD_UID)" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    TARGET_SHELL="${TARGET_PASSWD##*:}"
+    TARGET_SHELL_NAME="${TARGET_SHELL##*/}"
+    case "$TARGET_SHELL_NAME" in
+        nologin|false)
+            echo "setup_root.sh: refusing system account with non-login shell: $TARGET_USER ($TARGET_SHELL)" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 if ! command -v modprobe >/dev/null 2>&1; then
@@ -136,6 +186,10 @@ if ! modprobe vhci-hcd 2>/dev/null; then
 fi
 if ! modprobe hid_playstation 2>/dev/null; then
     echo "warning: could not load hid_playstation (built-in or missing)" >&2
+fi
+if ! modprobe hid_generic 2>/dev/null; then
+    echo "warning: could not load hid_generic (built-in or missing);" \
+         "蓝牙桥接需要 hid-generic 驱动切换物理手柄" >&2
 fi
 restore_legacy_hid_perms
 
@@ -154,7 +208,7 @@ chmod 755 /usr/local/libexec || true
 
 mkdir -p /etc/modules-load.d
 rm -f "$MODULES_CONF"
-printf 'vhci-hcd\nhid_playstation\n' > "$MODULES_CONF"
+printf 'vhci-hcd\nhid_playstation\nhid_generic\n' > "$MODULES_CONF"
 chmod 644 "$MODULES_CONF"
 
 helper_tmp="$(mktemp /usr/local/libexec/.dualsense-linux-perms.XXXXXX)"
@@ -275,6 +329,14 @@ is_bound() {
     [ -L "$p" ] || [ -e "$p" ]
 }
 
+if [ "$mode" = "generic" ]; then
+    [ -d "$DRIVERS_DIR/hid-generic" ] ||
+        fail "hid-generic driver directory not found: $DRIVERS_DIR/hid-generic (module hid_generic not loaded; load it with: modprobe hid_generic, then rerun setup_root.sh)"
+else
+    [ -d "$DRIVERS_DIR/playstation" ] ||
+        fail "playstation driver directory not found: $DRIVERS_DIR/playstation (module hid_playstation not loaded; load it with: modprobe hid_playstation, then rerun setup_root.sh)"
+fi
+
 if [ "$mode" = "generic" ] && is_bound hid-generic; then
     exit 0
 fi
@@ -292,6 +354,7 @@ original_param=$(printf '%s' "$original_param" | tr -d '\r\n')
 
 param_dirty=0
 unbound_playstation=0
+unbound_generic=0
 
 restore_param() {
     if [ "$param_dirty" -eq 1 ]; then
@@ -317,11 +380,25 @@ rollback_playstation() {
     return 0
 }
 
+rollback_generic() {
+    if [ "$unbound_generic" -eq 1 ]; then
+        unbound_generic=0
+        if [ -e "$DRIVERS_DIR/hid-generic/bind" ]; then
+            if ! printf '%s\n' "$hid_id" > "$DRIVERS_DIR/hid-generic/bind" 2>/dev/null; then
+                printf '%s\n' "dualsense-linux-hid-driver: failed to restore hid-generic driver" >&2
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
 cleanup() {
     rc=$?
     restore_param || true
     if [ "$rc" -ne 0 ]; then
         rollback_playstation || true
+        rollback_generic || true
     fi
     return "$rc"
 }
@@ -357,8 +434,10 @@ if [ "$original_param" != "0" ]; then
 fi
 if is_bound hid-generic; then
     write_attr "$DRIVERS_DIR/hid-generic/unbind" "$hid_id"
+    unbound_generic=1
 fi
 write_attr "$DRIVERS_DIR/playstation/bind" "$hid_id"
+unbound_generic=0
 restore_param || fail "failed to restore $IGNORE_PARAM"
 exit 0
 EOS
@@ -372,7 +451,7 @@ mv -f "$helper_hid_tmp" "$HID_DRIVER_HELPER"
 mkdir -p /etc/udev/rules.d
 rm -f "$UDEV_RULE"
 cat > "$UDEV_RULE" <<'EOS'
-# dualsense-linux-perms-rule-version=3
+# dualsense-linux-perms-rule-version=4
 # Reapply vhci/HID sysfs permissions when modules load or HID devices appear.
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="vhci_hcd", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
@@ -387,14 +466,15 @@ ACTION=="bind", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms
 # Bluetooth 0005 and USB/virtual USB 0003); hidraw/js game access is untouched.
 SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="*054C:0CE6*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="*054C:0DF2*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
-SUBSYSTEM=="hidraw", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="hidraw", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="input", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="input", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"
-# Bluetooth DualSense/Edge nodes are owned by the desktop user so the bridge
-# can chmod 0000 while active and restore access on stop (hides the physical
-# controller from Steam/SDL/browser duplicate input). USB/virtual nodes stay
-# on the uaccess rule above.
+# USB/virtual DualSense (0003:) hidraw/input nodes get the uaccess ACL.
+SUBSYSTEM=="hidraw", KERNELS=="0003:054C:0CE6.*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0003:054C:0DF2.*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="input", KERNELS=="0003:054C:0CE6.*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="input", KERNELS=="0003:054C:0DF2.*", MODE="0660", TAG+="uaccess"
+# Bluetooth DualSense/Edge (0005:) nodes are owned by the desktop user only
+# (no uaccess tag) so the bridge can chmod 0000 while active and restore
+# access on stop (hides the physical controller from Steam/SDL/browser
+# duplicate input).
 SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0CE6.*", OWNER="@TARGET_USER@", MODE="0600"
 SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0DF2.*", OWNER="@TARGET_USER@", MODE="0600"
 SUBSYSTEM=="input", KERNELS=="0005:054C:0CE6.*", OWNER="@TARGET_USER@", MODE="0600"
