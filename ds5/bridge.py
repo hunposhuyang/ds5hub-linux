@@ -1,10 +1,11 @@
 """Bluetooth DualSense -> virtual USB DualSense bridge over USB/IP.
 
-Keeps the real Bluetooth HID device bound to its current driver (usually
-hid-playstation, whose hidraw node already provides the raw transport), grabs
-its duplicate evdev nodes, reads raw 0x31 reports, and serves a full composite
-DualSense (UAC1 audio + HID) over USB/IP to vhci-hcd, so the kernel binds
-hid-playstation + snd-usb-audio to the virtual device.
+Temporarily detaches the real Bluetooth HID device from hid-playstation (using
+hid-generic for the raw hidraw transport), reads raw 0x31 reports, hides and
+grabs its duplicate input nodes, and serves a full composite DualSense (UAC1
+audio + HID) over USB/IP to vhci-hcd, so the kernel binds hid-playstation +
+snd-usb-audio to the virtual device.  On stop/failure the physical device is
+restored to hid-playstation.
 """
 import errno
 import fcntl
@@ -31,9 +32,18 @@ from .usbip.server import DeviceBackend, UsbipServer
 STREAM_PERIOD = 480 / 45000.0
 FEATURE_CACHE = pathlib.Path(__file__).parent / 'usbip' / 'feature_cache.json'
 SYSFS_ROOT = pathlib.Path('/sys')
+HID_DRIVERS_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'drivers'
+HID_DEVICES_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'devices'
 HIDRAW_CLASS_ROOT = SYSFS_ROOT / 'class' / 'hidraw'
 INPUT_CLASS_ROOT = SYSFS_ROOT / 'class' / 'input'
 DEV_ROOT = pathlib.Path('/dev')
+UNBIND_PATH = HID_DRIVERS_ROOT / 'playstation' / 'unbind'
+BIND_PATH = HID_DRIVERS_ROOT / 'playstation' / 'bind'
+GENERIC_BIND = HID_DRIVERS_ROOT / 'hid-generic' / 'bind'
+GENERIC_UNBIND = HID_DRIVERS_ROOT / 'hid-generic' / 'unbind'
+DRIVER_PLAYSTATION = 'playstation'
+DRIVER_HID_GENERIC = 'hid-generic'
+BT_DUALSENSE_PIDS = ('0CE6', '0DF2')
 EVIOCGRAB = 0x40044590
 UAC_MUTE = 0x01
 UAC_VOLUME = 0x02
@@ -42,6 +52,26 @@ UAC_MIC_UNIT = 5
 DEFAULT_LOCAL_MAC = bytes((0x01, 0x00, 0x00, 0x00, 0x00, 0x00))
 
 log = logging.getLogger(__name__)
+
+
+def _write_sysfs(path, text):
+    with open(path, 'w') as f:
+        f.write(text)
+
+
+def _driver_file(driver, action, sysfs_root=None):
+    if sysfs_root is None:
+        if driver == DRIVER_PLAYSTATION:
+            return pathlib.Path(UNBIND_PATH if action == 'unbind' else BIND_PATH)
+        return pathlib.Path(GENERIC_UNBIND if action == 'unbind' else GENERIC_BIND)
+    return (pathlib.Path(sysfs_root) / 'bus' / 'hid' / 'drivers'
+            / driver / action)
+
+
+def _devices_root(sysfs_root=None):
+    if sysfs_root is None:
+        return pathlib.Path(HID_DEVICES_ROOT)
+    return pathlib.Path(sysfs_root) / 'bus' / 'hid' / 'devices'
 
 
 def _hidraw_class_root(sysfs_root=None):
@@ -65,6 +95,37 @@ def hid_device_id(dev: HidDevice, sysfs_root=None) -> str:
     """Sysfs hid device id (e.g. 0005:054C:0CE6.0017) for a hidraw node."""
     link = _hidraw_device_link(dev, sysfs_root)
     return os.path.basename(os.path.realpath(link))
+
+
+def _is_bt_dualsense_hid_id(hid_id) -> bool:
+    """Only physical Bluetooth DualSense/Edge (bus 0005, 054C:0CE6/0DF2)."""
+    if not hid_id:
+        return False
+    head = os.path.basename(str(hid_id)).upper().split('.', 1)[0]
+    parts = head.split(':')
+    return (len(parts) == 3 and parts[0] == '0005'
+            and parts[1] == '054C' and parts[2] in BT_DUALSENSE_PIDS)
+
+
+def _driver_bound(driver, hid_id, sysfs_root=None) -> bool:
+    driver_dir = _driver_file(driver, 'unbind', sysfs_root).parent
+    if os.path.lexists(driver_dir / hid_id):
+        return True
+    dev_link = _devices_root(sysfs_root) / hid_id / 'driver'
+    if os.path.lexists(dev_link):
+        try:
+            return os.path.basename(os.path.realpath(dev_link)) == driver
+        except OSError:
+            return False
+    return False
+
+
+def _driver_error(action, driver, hid_id, path, exc):
+    if isinstance(exc, PermissionError):
+        return (f'无法{action} {driver} 驱动 ({path}): 权限不足；'
+                f'请运行 sudo tools/setup_root.sh '
+                f'(或 echo {hid_id} | sudo tee {path})')
+    return f'无法{action} {driver} 驱动 ({path}): {exc}'
 
 
 def wait_hidraw(uniq, timeout=3.0, *, hid_id=None, sysfs_root=None, dev_root=None):
@@ -702,6 +763,16 @@ class Bridge:
         self._error = None
         self._running = False
         self._mic_controls = None
+        self.driver_state = 'bound'
+        self.driver_error = None
+        self.detach_error = None
+        self.cleanup_errors = []
+        self.unbound_drivers = []
+        self._original_drivers = []
+        self._generic_bound_by_us = False
+        self._driver_prepared = False
+        self._needs_generic_unbind = False
+        self._needs_playstation_bind = False
 
     def set_mic_controls(self, denoise=True, strength=0.5,
                          threshold_db=-38.0, rnnoise=False):
@@ -744,6 +815,116 @@ class Bridge:
     @running.setter
     def running(self, value):
         self._running = bool(value)
+
+    def _record_cleanup_error(self, msg):
+        log.warning('%s', msg)
+        self.cleanup_errors.append(msg)
+        if self._error is None:
+            self._error = msg
+
+    def _prepare_driver_binding(self, hid_id):
+        """Detach playstation and bind hid-generic for raw BT transport.
+
+        Only the physical Bluetooth DualSense/Edge HID device is switched; a
+        device left on hid-generic by a previous crash is adopted and still
+        restored to playstation on stop.
+        """
+        if not _is_bt_dualsense_hid_id(hid_id):
+            return
+        sysfs_root = self.sysfs_root
+        originals = [d for d in (DRIVER_PLAYSTATION, DRIVER_HID_GENERIC)
+                     if _driver_bound(d, hid_id, sysfs_root)]
+        self._original_drivers = originals
+        self._driver_prepared = True
+        self._needs_generic_unbind = False
+        self._needs_playstation_bind = False
+        self._generic_bound_by_us = False
+        self.unbound_drivers = []
+        ps_bound = DRIVER_PLAYSTATION in originals
+        generic_bound = DRIVER_HID_GENERIC in originals
+        if ps_bound:
+            path = _driver_file(DRIVER_PLAYSTATION, 'unbind', sysfs_root)
+            try:
+                _write_sysfs(path, hid_id)
+            except (PermissionError, OSError) as exc:
+                self._driver_prepared = False
+                self._original_drivers = []
+                raise RuntimeError(_driver_error(
+                    '解绑', DRIVER_PLAYSTATION, hid_id, path, exc)) from exc
+            self.unbound_drivers.append(DRIVER_PLAYSTATION)
+            self.driver_state = 'detached'
+            if generic_bound:
+                self._needs_generic_unbind = True
+                self._needs_playstation_bind = True
+            else:
+                path = _driver_file(DRIVER_HID_GENERIC, 'bind', sysfs_root)
+                try:
+                    _write_sysfs(path, hid_id)
+                except (PermissionError, OSError) as exc:
+                    # Roll back the successful playstation unbind.
+                    self._needs_playstation_bind = True
+                    self._needs_generic_unbind = False
+                    self._restore_driver_binding()
+                    raise RuntimeError(_driver_error(
+                        '绑定', DRIVER_HID_GENERIC, hid_id, path, exc)) from exc
+                self._generic_bound_by_us = True
+                self._needs_generic_unbind = True
+                self._needs_playstation_bind = True
+        elif generic_bound:
+            # Crash residue: bridge via hid-generic, then restore playstation.
+            self.driver_state = 'detached'
+            self._needs_generic_unbind = True
+            self._needs_playstation_bind = True
+        else:
+            path = _driver_file(DRIVER_HID_GENERIC, 'bind', sysfs_root)
+            try:
+                _write_sysfs(path, hid_id)
+            except (PermissionError, OSError) as exc:
+                self._driver_prepared = False
+                self._original_drivers = []
+                raise RuntimeError(_driver_error(
+                    '绑定', DRIVER_HID_GENERIC, hid_id, path, exc)) from exc
+            self._generic_bound_by_us = True
+            self._needs_generic_unbind = True
+            self._needs_playstation_bind = True
+            self.driver_state = 'detached'
+
+    def _restore_driver_binding(self):
+        if not self._driver_prepared:
+            return True
+        hid_id = self.hid_id or ''
+        sysfs_root = self.sysfs_root
+        errors = []
+        if hid_id and os.path.lexists(_devices_root(sysfs_root) / hid_id):
+            generic_unbound = True
+            if self._needs_generic_unbind:
+                path = _driver_file(DRIVER_HID_GENERIC, 'unbind', sysfs_root)
+                try:
+                    _write_sysfs(path, hid_id)
+                except (PermissionError, OSError) as exc:
+                    errors.append(_driver_error(
+                        '解绑', DRIVER_HID_GENERIC, hid_id, path, exc))
+                    generic_unbound = False
+            if self._needs_playstation_bind and generic_unbound:
+                path = _driver_file(DRIVER_PLAYSTATION, 'bind', sysfs_root)
+                try:
+                    _write_sysfs(path, hid_id)
+                except (PermissionError, OSError) as exc:
+                    errors.append(_driver_error(
+                        '绑定', DRIVER_PLAYSTATION, hid_id, path, exc))
+        self._needs_generic_unbind = False
+        self._needs_playstation_bind = False
+        self._driver_prepared = False
+        self.unbound_drivers = []
+        self._original_drivers = []
+        self._generic_bound_by_us = False
+        if errors:
+            self.driver_error = '; '.join(errors)
+            self.driver_state = 'restore_failed'
+            self._record_cleanup_error(self.driver_error)
+            return False
+        self.driver_state = 'restored'
+        return True
 
     def _start_server(self, backend):
         requested = self._requested_port
@@ -806,6 +987,16 @@ class Bridge:
             if self.running:
                 return True
             self.error = None
+            self.driver_error = None
+            self.detach_error = None
+            self.cleanup_errors = []
+            self.driver_state = 'bound'
+            self._driver_prepared = False
+            self._needs_generic_unbind = False
+            self._needs_playstation_bind = False
+            self._generic_bound_by_us = False
+            self._original_drivers = []
+            self.unbound_drivers = []
             self._attached = False
             self.attached_port = None
             if any(d.bus == 'usb' and not d.virtual for d in self._enumerate_all()):
@@ -826,19 +1017,36 @@ class Bridge:
                 sysfs_available = (self.sysfs_root is not None
                                    or os.path.exists(link) or os.path.islink(link))
                 if sysfs_available:
-                    hid_id = (hid_device_id(dev, self.sysfs_root)
-                              if self.sysfs_root is not None else hid_device_id(dev))
+                    hid_id = (getattr(dev, 'hid_id', '') or
+                              hid_device_id(dev, self.sysfs_root)
+                              if self.sysfs_root is not None else
+                              (getattr(dev, 'hid_id', '') or hid_device_id(dev)))
+                    if not _is_bt_dualsense_hid_id(hid_id):
+                        resolved = wait_hidraw(
+                            getattr(dev, 'uniq', '') or None, timeout=1.5,
+                            sysfs_root=self.sysfs_root,
+                            dev_root=self.dev_root)
+                        if resolved is not None:
+                            dev.path = resolved.path
+                            hid_id = (getattr(resolved, 'hid_id', '') or
+                                      hid_device_id(resolved, self.sysfs_root))
                     self.hid_id = hid_id
+                    self._prepare_driver_binding(hid_id)
                     newdev = wait_hidraw(
                         getattr(dev, 'uniq', '') or None, timeout=1.5,
                         hid_id=hid_id, sysfs_root=self.sysfs_root,
                         dev_root=self.dev_root)
-                    if newdev is not None and newdev.path != dev.path:
+                    if newdev is None:
+                        raise RuntimeError('切换 hid-generic 后未能发现蓝牙 hidraw 节点')
+                    if newdev.path != dev.path:
                         dev.path = newdev.path
+                    if getattr(newdev, 'hid_id', ''):
+                        dev.hid_id = newdev.hid_id
                 grab_errors = []
                 grabbed_paths = []
+                grab_hid_id = getattr(dev, 'hid_id', '') or hid_id or ''
                 grabbed = grab_duplicate_evdevs(
-                    hid_id or '', sysfs_root=self.sysfs_root,
+                    grab_hid_id, sysfs_root=self.sysfs_root,
                     dev_root=self.dev_root, errors=grab_errors,
                     paths=grabbed_paths)
                 if grab_errors:
@@ -885,8 +1093,13 @@ class Bridge:
                         os.close(fd)
                     except OSError:
                         pass
-                self._restore_hidden_nodes()
-                self._running = False
+                try:
+                    self._restore_hidden_nodes()
+                finally:
+                    try:
+                        self._restore_driver_binding()
+                    finally:
+                        self._running = False
                 return False
             self.dev = dev
             self.backend = backend
@@ -944,5 +1157,10 @@ class Bridge:
                 except OSError:
                     pass
             self.grabbed = []
-            self._restore_hidden_nodes()
-            self._running = False
+            try:
+                self._restore_hidden_nodes()
+            finally:
+                try:
+                    self._restore_driver_binding()
+                finally:
+                    self._running = False

@@ -170,6 +170,33 @@ class AppImageDetectionTests(AppImageTestCase):
         perm.assert_not_called()
 
 
+class SetupRootPermissionTests(AppImageTestCase):
+    def _script(self):
+        return (ROOT / 'tools' / 'setup_root.sh').read_text(encoding='utf-8')
+
+    def test_helper_grants_only_playstation_and_hid_generic_attrs(self):
+        text = self._script()
+        for attr in (
+                '/sys/bus/hid/drivers/playstation/unbind',
+                '/sys/bus/hid/drivers/playstation/bind',
+                '/sys/bus/hid/drivers/hid-generic/unbind',
+                '/sys/bus/hid/drivers/hid-generic/bind'):
+            self.assertIn(attr, text)
+        start = text.index("cat > \"$helper_tmp\" <<'EOS'")
+        end = text.index('\nEOS\n', start)
+        helper = text[start:end]
+        self.assertIn('chown -- "$TARGET_USER" "$f"', helper)
+        self.assertIn('chmod 600 "$f"', helper)
+        self.assertNotIn('chmod 666', helper)
+        # Uninstall still returns driver attributes to root-only mode.
+        self.assertIn('restore_legacy_hid_perms', text)
+
+    def test_udev_rule_reapplies_perms_after_hid_generic_loads(self):
+        text = self._script()
+        self.assertIn('KERNEL=="hid_generic"', text)
+        self.assertIn('KERNEL=="hid_playstation"', text)
+
+
 class DesktopIntegrationTests(AppImageTestCase):
     def test_exec_quoting_handles_special_characters(self):
         path = '/tmp/a b/$x`y"z%w\\v.AppImage'

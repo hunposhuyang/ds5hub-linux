@@ -3,9 +3,9 @@
 #  * load vhci-hcd + hid-playstation (and persist via modules-load.d)
 #  * give the desktop user access to DualSense / DualSense Edge hidraw and
 #    evdev nodes (VID 054c, PIDs 0ce6 / 0df2) via udev uaccess ACLs
-#  * give the desktop user ownership of the vhci-hcd attach/detach sysfs
-#    attributes (kept across reboots / module reloads by a udev rule and a
-#    systemd oneshot service)
+#  * give the desktop user ownership of the vhci-hcd attach/detach and the
+#    playstation/hid-generic bind/unbind sysfs attributes (kept across reboots
+#    / module reloads by a udev rule and a systemd oneshot service)
 #
 # Usage: sudo tools/setup_root.sh [--uninstall]
 # The desktop user is taken from $SUDO_USER / $PKEXEC_UID / $SUDO_UID / $DS5_USER.
@@ -148,7 +148,8 @@ chmod 644 "$MODULES_CONF"
 helper_tmp="$(mktemp /usr/local/libexec/.dualsense-linux-perms.XXXXXX)"
 cat > "$helper_tmp" <<'EOS'
 #!/bin/sh
-# Make vhci-hcd attach/detach writable by the configured desktop user.
+# Make vhci-hcd attach/detach and DualSense HID driver bind/unbind
+# attributes writable by the configured desktop user.
 umask 022
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -166,15 +167,22 @@ for f in /sys/devices/platform/vhci_hcd.*/attach \
     fi
 done
 [ "$found" -eq 1 ] || rc=0
-# Restore root-only permissions on legacy hid driver bind/unbind attributes.
+# Only the four playstation / hid-generic driver attributes are user-writable;
+# do not open any other HID driver attributes.
+found=0
 for f in /sys/bus/hid/drivers/playstation/unbind \
          /sys/bus/hid/drivers/playstation/bind \
          /sys/bus/hid/drivers/hid-generic/unbind \
          /sys/bus/hid/drivers/hid-generic/bind; do
     [ -e "$f" ] || continue
-    chown root "$f" 2>/dev/null || true
-    chmod 200 "$f" 2>/dev/null || true
+    found=1
+    if chown -- "$TARGET_USER" "$f" 2>/dev/null && chmod 600 "$f" 2>/dev/null; then
+        :
+    else
+        rc=1
+    fi
 done
+[ "$found" -eq 1 ] || rc=0
 exit $rc
 EOS
 sed -i "s/@TARGET_USER@/$TARGET_USER/" "$helper_tmp"
@@ -183,7 +191,6 @@ mv -f "$helper_tmp" "$PERMS_SCRIPT"
 
 # Apply immediately; rerunning this script always repairs the attributes.
 "$PERMS_SCRIPT" || true
-restore_legacy_hid_perms
 
 mkdir -p /etc/udev/rules.d
 rm -f "$UDEV_RULE"
@@ -191,6 +198,7 @@ cat > "$UDEV_RULE" <<'EOS'
 # Reapply vhci sysfs ownership when the module loads or HID devices appear.
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="vhci_hcd", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_playstation", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_generic", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 ACTION=="add", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 ACTION=="bind", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
 # DualSense (054c:0ce6) and DualSense Edge (054c:0df2), USB and Bluetooth.
