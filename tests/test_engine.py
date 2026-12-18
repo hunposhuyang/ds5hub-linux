@@ -946,6 +946,65 @@ class EngineDefaultSinkTests(unittest.TestCase):
         calls = len(backend.calls)
         eng._observe_default_sink()
         self.assertEqual(len(backend.calls), calls + 1)  # only default_sink
+        self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_delayed_switch_on_connect_within_window_is_restored(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='builtin-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertFalse(any(c[0] == 'set_default_sink'
+                             for c in backend.calls))
+        # switch-on-connect runs only after _open_audio completed.
+        backend.default_sink_value = 'ds-sink'
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertTrue(eng.status['default_sink_restored'])
+        self.assertEqual(eng.status['default_sink'], 'builtin-sink')
+        self.assertFalse(eng.status['default_sink_is_dualsense'])
+        self.assertIsNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+
+    def test_manual_dualsense_selection_then_pipeline_reopen_is_not_overridden(
+            self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        set_calls = [c for c in backend.calls if c[0] == 'set_default_sink']
+        self.assertEqual(set_calls, [('set_default_sink', 'builtin-sink')])
+        # User deliberately picks the DualSense sink for controller output.
+        backend.default_sink_value = 'ds-sink'
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        # Reopening the audio pipeline for the same device instance must not
+        # re-arm the one-shot restore and override the user's choice.
+        eng._drop_audio_output()
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        set_calls = [c for c in backend.calls if c[0] == 'set_default_sink']
+        self.assertEqual(set_calls, [('set_default_sink', 'builtin-sink')])
+        self.assertTrue(eng.status['default_sink_is_dualsense'])
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_failed_automatic_restore_warns_and_keeps_switch_available(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'],
+            set_default_result=False)
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        self.assertIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertTrue(eng.status['default_sink_is_dualsense'])
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertTrue(eng.status['can_switch_default_sink'])
+        self.assertFalse(eng.status['default_sink_restored'])
 
     def test_later_manual_dualsense_selection_is_not_overridden(self):
         eng = self._engine()
@@ -955,7 +1014,8 @@ class EngineDefaultSinkTests(unittest.TestCase):
         self.assertNotIn(('set_default_sink', 'builtin-sink'), backend.calls)
         self.assertFalse(eng.status['default_sink_is_dualsense'])
         # The card was already ready without switching default; a later
-        # selection of DualSense is treated as a manual user choice.
+        # selection of DualSense after the restore window is a manual choice.
+        eng._restore_deadline = time.monotonic() - 1.0
         backend.default_sink_value = 'ds-sink'
         eng._observe_default_sink()
         self.assertEqual(backend.default_sink_value, 'ds-sink')

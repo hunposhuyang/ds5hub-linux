@@ -11,6 +11,7 @@ from . import hidproto, triggers
 from .device import HidDevice, enumerate_devices, find_device
 
 HOP = 480
+DEFAULT_SINK_RESTORE_WINDOW = 3.0
 
 
 def _finite_float(value, default=0.0):
@@ -123,6 +124,10 @@ class Engine:
         # inverse-cubic boost / saturation).
         self._haptic_comp = 1.0
         self._prior_default_sink = ''
+        self._restore_pending = False
+        self._restore_deadline = 0.0
+        self._restore_prior = ''
+        self._restore_armed_key = None
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
         self._monitor_retry_at = 0.0
@@ -570,6 +575,26 @@ class Engine:
                 return name
         return sinks[0]
 
+    def _arm_default_sink_restore(self, dev):
+        key = (getattr(dev, 'path', None), getattr(dev, 'bus', None),
+               bool(getattr(dev, 'virtual', False)))
+        if self._restore_armed_key == key:
+            return
+        self._restore_armed_key = key
+        prior = self._prior_default_sink
+        if (not prior or self._is_virtual_mic_sink(prior)
+                or self._default_sink_is_dualsense(prior)):
+            prior = ''
+        self._restore_prior = prior
+        self._restore_pending = True
+        self._restore_deadline = (
+            time.monotonic() + DEFAULT_SINK_RESTORE_WINDOW)
+
+    def _clear_restore_pending(self):
+        self._restore_pending = False
+        self._restore_deadline = 0.0
+        self._restore_prior = ''
+
     def _observe_default_sink(self, allow_restore=False, backend=None):
         backend = backend or getattr(self, '_backend', None)
         if backend is None:
@@ -578,38 +603,53 @@ class Engine:
             current = backend.default_sink() or ''
         except Exception:
             current = ''
+        now = time.monotonic()
+        if self._restore_pending and now > self._restore_deadline:
+            self._clear_restore_pending()
         if not current:
             self.status['default_sink'] = ''
             self.status['default_sink_is_dualsense'] = False
             self.status['default_sink_warning'] = None
+            self.status['default_sink_restored'] = False
             self.status['can_switch_default_sink'] = False
             return ''
         self.status['default_sink'] = current
         if self._is_virtual_mic_sink(current):
             self.status['default_sink_is_dualsense'] = False
             self.status['default_sink_warning'] = None
+            self.status['default_sink_restored'] = False
             self.status['can_switch_default_sink'] = False
             return current
         if not self._default_sink_is_dualsense(current):
             self._prior_default_sink = current
             self.status['default_sink_is_dualsense'] = False
             self.status['default_sink_warning'] = None
+            self.status['default_sink_restored'] = False
             self.status['can_switch_default_sink'] = False
+            if self._restore_pending:
+                if (not self._restore_prior
+                        or current != self._restore_prior):
+                    # No known baseline, or the user selected another output.
+                    self._clear_restore_pending()
             return current
         self.status['default_sink_is_dualsense'] = True
-        prior = self._prior_default_sink
-        # Only undo the PulseAudio switch-on-connect triggered as the card /
-        # bridge becomes ready; later manual selections are never overridden.
-        if allow_restore and prior and prior != current:
-            available = self._list_available_sinks(backend)
-            if not available or prior in available:
-                if self._set_backend_default_sink(backend, prior):
-                    self.status['default_sink'] = prior
-                    self.status['default_sink_is_dualsense'] = False
-                    self.status['default_sink_warning'] = None
-                    self.status['default_sink_restored'] = True
-                    self.status['can_switch_default_sink'] = False
-                    return prior
+        if self._restore_pending:
+            prior = self._restore_prior or self._prior_default_sink
+            if (prior and prior != current
+                    and not self._is_virtual_mic_sink(prior)):
+                available = self._list_available_sinks(backend)
+                if not available or prior in available:
+                    if self._set_backend_default_sink(backend, prior):
+                        self._clear_restore_pending()
+                        self._prior_default_sink = prior
+                        self.status['default_sink'] = prior
+                        self.status['default_sink_is_dualsense'] = False
+                        self.status['default_sink_warning'] = None
+                        self.status['default_sink_restored'] = True
+                        self.status['can_switch_default_sink'] = False
+                        return prior
+            # One-shot restore: never retry on this device instance.
+            self._clear_restore_pending()
         self.status['default_sink_restored'] = False
         target = self._pick_switch_default_sink(backend)
         self.status['can_switch_default_sink'] = bool(target)
@@ -625,6 +665,7 @@ class Engine:
         target = self._pick_switch_default_sink(backend)
         if not target or not self._set_backend_default_sink(backend, target):
             return None
+        self._clear_restore_pending()
         self._prior_default_sink = target
         self.status['default_sink'] = target
         self.status['default_sink_is_dualsense'] = False
@@ -674,8 +715,8 @@ class Engine:
             self._sink = getattr(out, 'sink', None)
             self._using_pw = bool(self._sink)
             self._refresh_sink_volume()
-            if self._sink:
-                self._observe_default_sink(allow_restore=True, backend=backend)
+            self._arm_default_sink_restore(dev)
+            self._observe_default_sink(backend=backend)
             self.status['audio'] = True
             self._audio_retry_at = 0.0
             self._vol_check_at = 0.0
@@ -860,6 +901,8 @@ class Engine:
         self._haptic_comp = 1.0
         self._expose_sink_status()
         self._reset_default_sink_state()
+        self._clear_restore_pending()
+        self._restore_armed_key = None
         self._backend = None
         self._tap_channels = 2
         self.status['monitor'] = False
