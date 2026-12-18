@@ -520,6 +520,8 @@ class PulseBackendTests(unittest.TestCase):
                                return_value=handle), \
                 mock.patch.object(self.backend, 'default_sink',
                                   side_effect=['desk-sink', 'ds5-mic-dn']), \
+                mock.patch.object(self.backend, 'list_sinks',
+                                  return_value=['desk-sink', 'ds5-mic-dn']), \
                 mock.patch.object(self.backend, 'set_default_sink',
                                   return_value=True) as setdef:
             got = self.backend.create_virtual_sink(
@@ -544,6 +546,8 @@ class PulseBackendTests(unittest.TestCase):
                                return_value=handle), \
                 mock.patch.object(self.backend, 'default_sink',
                                   side_effect=['desk-sink', 'ds5-mic-dn']), \
+                mock.patch.object(self.backend, 'list_sinks',
+                                  return_value=['desk-sink', 'ds5-mic-dn']), \
                 mock.patch.object(self.backend, 'set_default_sink',
                                   return_value=False) as setdef:
             self.backend.create_virtual_sink('ds5-mic-dn')
@@ -552,6 +556,8 @@ class PulseBackendTests(unittest.TestCase):
 
         with mock.patch.object(self.backend, 'default_sink',
                                return_value='ds5-mic-dn'), \
+                mock.patch.object(self.backend, 'list_sinks',
+                                  return_value=['desk-sink', 'ds5-mic-dn']), \
                 mock.patch.object(self.backend, 'set_default_sink',
                                   return_value=True) as setdef:
             self.assertTrue(self.backend.restore_default_sink_after_virtual(
@@ -599,11 +605,25 @@ class PulseBackendTests(unittest.TestCase):
         # switch-on-connect lands after create_virtual_sink returned.
         with mock.patch.object(self.backend, 'default_sink',
                                return_value='ds5-mic-dn'), \
+                mock.patch.object(self.backend, 'list_sinks',
+                                  return_value=['desk-sink', 'ds5-mic-dn']), \
                 mock.patch.object(self.backend, 'set_default_sink',
                                   return_value=True) as setdef:
             self.assertTrue(self.backend.restore_default_sink_after_virtual(
                 'ds5-mic-dn', 'desk-sink'))
         setdef.assert_called_once_with('desk-sink')
+
+    def test_restore_default_sink_after_virtual_skips_missing_previous(self):
+        with mock.patch.object(self.backend, 'default_sink',
+                               return_value='ds5-mic-dn'), \
+                mock.patch.object(self.backend, 'list_sinks',
+                                  return_value=['builtin-sink', 'ds5-mic-dn']), \
+                mock.patch.object(self.backend, 'set_default_sink',
+                                  return_value=True) as setdef:
+            self.assertTrue(self.backend.restore_default_sink_after_virtual(
+                'ds5-mic-dn', 'gone-sink'))
+        setdef.assert_called_once_with('builtin-sink')
+        self.assertIsNone(self.backend.default_sink_restore_error)
 
 
 class PipeWireBackendTests(unittest.TestCase):

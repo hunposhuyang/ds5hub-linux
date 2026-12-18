@@ -568,10 +568,12 @@ class MicBridge:
 
     def _choose_default_sink_target(self, previous):
         prev = str(previous or '').strip()
-        if prev and prev != self.sink_name and not is_virtual_mic_sink(prev):
+        sinks = self._list_sinks()
+        if (prev and prev != self.sink_name
+                and not is_virtual_mic_sink(prev)
+                and (not sinks or prev in sinks)):
             return prev
-        return select_restore_default_sink('', self.sink_name,
-                                           self._list_sinks())
+        return select_restore_default_sink('', self.sink_name, sinks)
 
     def _set_default_sink_error(self, message):
         with self._lock:

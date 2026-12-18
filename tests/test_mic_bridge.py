@@ -623,6 +623,8 @@ class MicBridgeDefaultSinkTests(unittest.TestCase):
         b = MicBridge(source='fake-src', sink_name='ds5-mic-dn')
         with mock.patch.object(mic_mod, 'pactl_default_sink',
                                side_effect=['builtin-sink', 'ds5-mic-dn']), \
+                mock.patch.object(mic_mod, 'list_pulse_sinks',
+                                  return_value=['builtin-sink', 'ds5-mic-dn']), \
                 mock.patch.object(mic_mod, 'set_pulse_default_sink',
                                   return_value=True) as setdef, \
                 mock.patch.object(mic_mod, 'create_null_sink',
@@ -706,6 +708,16 @@ class MicBridgeDefaultSinkTests(unittest.TestCase):
         self.assertEqual(backend.current_default, 'builtin-sink')
         self.assertIsNone(b.status()['default_sink_error'])
         b.stop()
+
+    def test_previous_sink_gone_falls_back_to_available_sink(self):
+        backend = self._Backend()
+        backend.sinks = ['builtin-sink', 'ds5-mic-dn']
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      backend=backend)
+        self.assertEqual(b._choose_default_sink_target('gone-sink'),
+                         'builtin-sink')
+        self.assertEqual(b._choose_default_sink_target('builtin-sink'),
+                         'builtin-sink')
 
     def test_start_without_other_sink_records_error(self):
         backend = self._Backend()

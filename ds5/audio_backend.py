@@ -80,15 +80,16 @@ class AudioBackend:
                 self.default_sink_restore_error = None
             return False
         prev = str(previous or '').strip()
+        try:
+            sinks = self.list_sinks() or []
+        except Exception:
+            sinks = []
         target = ''
         if (prev and prev != name
-                and not audio_mod.is_virtual_mic_sink(prev)):
+                and not audio_mod.is_virtual_mic_sink(prev)
+                and (not sinks or prev in sinks)):
             target = prev
         else:
-            try:
-                sinks = self.list_sinks() or []
-            except Exception:
-                sinks = []
             target = audio_mod.select_restore_default_sink('', name, sinks)
         if not target:
             self.default_sink_restore_error = (
