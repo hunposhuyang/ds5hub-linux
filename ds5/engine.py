@@ -123,8 +123,6 @@ class Engine:
         # inverse-cubic boost / saturation).
         self._haptic_comp = 1.0
         self._prior_default_sink = ''
-        self._auto_restore_default_sink = False
-        self._auto_restore_deadline = 0.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
         self._monitor_retry_at = 0.0
@@ -594,32 +592,24 @@ class Engine:
             return current
         if not self._default_sink_is_dualsense(current):
             self._prior_default_sink = current
-            if allow_restore and self._prior_default_sink:
-                self._auto_restore_default_sink = True
-                self._auto_restore_deadline = time.monotonic() + 3.0
             self.status['default_sink_is_dualsense'] = False
             self.status['default_sink_warning'] = None
             self.status['can_switch_default_sink'] = False
             return current
         self.status['default_sink_is_dualsense'] = True
         prior = self._prior_default_sink
+        # Only undo the PulseAudio switch-on-connect triggered as the card /
+        # bridge becomes ready; later manual selections are never overridden.
         if allow_restore and prior and prior != current:
-            self._auto_restore_default_sink = True
-            self._auto_restore_deadline = time.monotonic() + 3.0
-        can_auto = (self._auto_restore_default_sink
-                    and time.monotonic() <= self._auto_restore_deadline)
-        if can_auto and prior and prior != current:
             available = self._list_available_sinks(backend)
             if not available or prior in available:
                 if self._set_backend_default_sink(backend, prior):
-                    self._auto_restore_default_sink = False
                     self.status['default_sink'] = prior
                     self.status['default_sink_is_dualsense'] = False
                     self.status['default_sink_warning'] = None
                     self.status['default_sink_restored'] = True
                     self.status['can_switch_default_sink'] = False
                     return prior
-        self._auto_restore_default_sink = False
         self.status['default_sink_restored'] = False
         target = self._pick_switch_default_sink(backend)
         self.status['can_switch_default_sink'] = bool(target)
@@ -636,8 +626,6 @@ class Engine:
         if not target or not self._set_backend_default_sink(backend, target):
             return None
         self._prior_default_sink = target
-        self._auto_restore_default_sink = False
-        self._auto_restore_deadline = 0.0
         self.status['default_sink'] = target
         self.status['default_sink_is_dualsense'] = False
         self.status['default_sink_warning'] = None
@@ -646,8 +634,6 @@ class Engine:
         return target
 
     def _reset_default_sink_state(self):
-        self._auto_restore_default_sink = False
-        self._auto_restore_deadline = 0.0
         self.status['default_sink'] = ''
         self.status['default_sink_is_dualsense'] = False
         self.status['default_sink_warning'] = None
