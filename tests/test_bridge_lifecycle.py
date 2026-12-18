@@ -77,6 +77,41 @@ def make_sysfs(tmp, bound='playstation'):
     return root, devroot, hid_id
 
 
+def write_key_caps(evdir, bits=()):
+    """Write a sysfs-style high-word-first key bitmap."""
+    value = 0
+    maxbit = 0
+    for bit in bits:
+        value |= 1 << int(bit)
+        maxbit = max(maxbit, int(bit))
+    words = max(1, (maxbit // 64) + 1)
+    tokens = [f'{(value >> (64 * i)) & ((1 << 64) - 1):x}'
+              for i in reversed(range(words))]
+    caps = Path(evdir) / 'capabilities'
+    caps.mkdir(parents=True, exist_ok=True)
+    (caps / 'key').write_text(' '.join(tokens) + '\n')
+
+
+def add_input_node(root, devroot, hid_id, name='event0', *, joystick=False):
+    evdir = Path(root) / 'devices' / hid_id / 'input/input0'
+    evdir.mkdir(parents=True, exist_ok=True)
+    (evdir / name).write_text('')
+    class_root = Path(root) / 'class/input'
+    class_root.mkdir(parents=True, exist_ok=True)
+    link = class_root / name
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(evdir / name)
+    dev_input = Path(devroot) / 'input'
+    dev_input.mkdir(exist_ok=True)
+    evfile = dev_input / name
+    evfile.write_text('')
+    os.chmod(evfile, 0o644)
+    # BTN_SOUTH (0x130) is in the gamepad range; all-zero keys = optional.
+    write_key_caps(evdir, (0x130,) if joystick else ())
+    return evfile, evdir
+
+
 class DriverBindingTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch(
@@ -206,6 +241,7 @@ class DriverBindingTests(unittest.TestCase):
             evdir = root / 'devices' / hid_id / 'input/input0'
             evdir.mkdir(parents=True)
             (evdir / 'event0').write_text('')
+            write_key_caps(evdir, ())
             (root / 'class/input/event0').symlink_to(evdir / 'event0')
             (devroot / 'input').mkdir()
             (devroot / 'input/event0').write_text('')
@@ -471,6 +507,185 @@ class DriverBindingTests(unittest.TestCase):
                                     for e in b.cleanup_errors))
                 self.assertFalse(b.running)
 
+    def test_input_node_root_owned_then_chowned_race_grabs_and_hides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            evfile, _evdir = add_input_node(
+                root, devroot, hid_id, 'event0', joystick=True)
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0o600)
+            dev = FakeBtDev(path=str(hidraw_file))
+            orig_stat = os.stat
+            uid = os.getuid()
+            state = {'owner': 0}
+            sleeps = []
+
+            def fake_stat(path, *args, **kwargs):
+                st = orig_stat(path, *args, **kwargs)
+                try:
+                    text = os.fspath(path)
+                except TypeError:
+                    return st
+                if text == str(evfile) and state['owner'] != uid:
+                    values = list(st)
+                    values[4] = state['owner']
+                    return os.stat_result(values)
+                return st
+
+            def fake_sleep(_seconds):
+                sleeps.append(_seconds)
+                state['owner'] = uid
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge.os.stat', side_effect=fake_stat), \
+                    mock.patch('ds5.bridge.fcntl.ioctl', return_value=0):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot),
+                           input_timeout=0.5, poll_interval=0.01,
+                           sleep=fake_sleep)
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    self.assertGreaterEqual(len(sleeps), 1)
+                    self.assertEqual(len(b.grabbed), 1)
+                    self.assertIn(str(evfile), b.hidden_modes)
+                    self.assertEqual(
+                        orig_stat(evfile).st_mode & 0o777, 0)
+                finally:
+                    b.stop()
+                self.assertEqual(
+                    orig_stat(evfile).st_mode & 0o777, 0o644)
+                self.assertEqual(b.grabbed, [])
+                self.assertEqual(b.driver_state, 'restored')
+
+    def test_persistent_required_joystick_permission_failure_aborts_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            evfile, _evdir = add_input_node(
+                root, devroot, hid_id, 'event0', joystick=True)
+            dev = FakeBtDev()
+            orig_stat = os.stat
+
+            def fake_stat(path, *args, **kwargs):
+                st = orig_stat(path, *args, **kwargs)
+                try:
+                    text = os.fspath(path)
+                except TypeError:
+                    return st
+                if text == str(evfile):
+                    values = list(st)
+                    values[4] = 0
+                    return os.stat_result(values)
+                return st
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge.os.stat', side_effect=fake_stat):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot),
+                           input_timeout=0.05, poll_interval=0.01,
+                           sleep=lambda _s: time.sleep(0.005))
+                self.assertFalse(b.start())
+                self.assertIn('event0', b.error or '')
+                self.assertIn('joystick', b.error or '')
+                self.assertIn('setup_root', b.error or '')
+                self.assertFalse(dev.opened)
+                self.assertFalse(b.running)
+                self.assertEqual(
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
+                self.assertEqual(b.driver_state, 'restored')
+
+    def test_hide_node_warning_distinguishes_missing_rule_from_udev_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp) / 'event0'
+            node.write_text('')
+            orig_stat = os.stat
+
+            def fake_stat(path, *args, **kwargs):
+                st = orig_stat(path, *args, **kwargs)
+                if os.fspath(path) == str(node):
+                    values = list(st)
+                    values[4] = 0
+                    return os.stat_result(values)
+                return st
+
+            rule = Path(tmp) / 'rule'
+            b = Bridge()
+            with mock.patch('ds5.bridge.os.stat', side_effect=fake_stat), \
+                    mock.patch.object(bridge_module, 'UDEV_RULE_PATH',
+                                      str(rule)):
+                with self.assertLogs('ds5.bridge', level='WARNING') as logs:
+                    self.assertFalse(b._hide_node(str(node)))
+                self.assertIn('未配置', '\n'.join(logs.output))
+                rule.write_text(bridge_module.UDEV_RULE_VERSION_MARKER
+                                + '\n')
+                with self.assertLogs('ds5.bridge', level='WARNING') as logs:
+                    self.assertFalse(b._hide_node(str(node)))
+                self.assertIn('udev 尚未', '\n'.join(logs.output))
+
+    def test_start_original_error_and_cleanup_failure_are_merged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            dev = FakeBtDev()
+
+            def fake_helper(hid, mode):
+                if mode == 'playstation':
+                    raise RuntimeError(
+                        '权限不足；请运行 sudo tools/setup_root.sh')
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach',
+                               side_effect=RuntimeError('vhci missing')), \
+                    mock.patch('ds5.bridge._run_hid_driver_helper',
+                               side_effect=fake_helper):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                self.assertFalse(b.start())
+                err = b.error or ''
+                self.assertIn('vhci missing', err)
+                self.assertIn('playstation', err)
+                self.assertIn('setup_root', err)
+                self.assertEqual(b.driver_state, 'restore_failed')
+                self.assertTrue(b._driver_prepared)
+                self.assertTrue(b._needs_playstation_bind)
+                self.assertFalse(b.running)
+
+    def test_stop_retries_failed_driver_restore_until_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            dev = FakeBtDev()
+            attempts = {'playstation': 0}
+
+            def fake_helper(hid, mode):
+                if mode == 'playstation':
+                    attempts['playstation'] += 1
+                    if attempts['playstation'] == 1:
+                        raise RuntimeError('playstation busy')
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge._run_hid_driver_helper',
+                               side_effect=fake_helper):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                self.assertTrue(b.start(), b.error)
+                b.stop()
+                self.assertEqual(b.driver_state, 'restore_failed')
+                self.assertTrue(b._driver_prepared)
+                self.assertTrue(b._needs_playstation_bind)
+                self.assertIn('playstation busy', b.error or '')
+                self.assertTrue(any('playstation busy' in e
+                                    for e in b.cleanup_errors))
+                # A later stop retries the pending restore without reattaching.
+                b.stop()
+                self.assertEqual(attempts['playstation'], 2)
+                self.assertEqual(b.driver_state, 'restored')
+                self.assertFalse(b._driver_prepared)
+                self.assertIsNone(b.driver_error)
+                self.assertFalse(b.cleanup_errors)
+                self.assertIsNone(b.error)
+
     def test_invalid_hid_id_is_rejected_before_helper_call(self):
         b = Bridge(port=0)
         for bad_id in ('0005:054C:0CE6.zz',
@@ -529,6 +744,20 @@ class HidDriverHelperInvocationTests(unittest.TestCase):
                 bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
         msg = str(ctx.exception)
         self.assertIn('must be run as root', msg)
+        self.assertIn('setup_root', msg)
+
+    def test_missing_hid_generic_driver_reports_module_and_setup_hint(self):
+        proc = SimpleNamespace(
+            returncode=1, stdout='',
+            stderr=('dualsense-linux-hid-driver: hid-generic driver directory '
+                    'not found: /sys/bus/hid/drivers/hid-generic (module '
+                    'hid_generic not loaded; load it with: modprobe '
+                    'hid_generic, then rerun setup_root.sh)\n'))
+        with mock.patch('ds5.bridge.subprocess.run', return_value=proc):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
+        msg = str(ctx.exception)
+        self.assertIn('modprobe hid_generic', msg)
         self.assertIn('setup_root', msg)
 
     def test_sudo_missing_and_timeout_report_setup_root_hint(self):

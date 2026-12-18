@@ -379,6 +379,65 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertIn('bridge stop boom', eng.status['bridge_error'] or '')
         self.assertEqual(order, ['stop'])
 
+    def test_stop_keeps_cleanup_and_driver_diagnostics_in_status(self):
+        eng = Engine(self._config({'mic_denoise': False}), manage_bridge=True)
+        eng.running.set()
+
+        class CleanupErrorBridge:
+            error = ('start failed; 恢复 playstation 驱动失败: 权限不足')
+            driver_state = 'restore_failed'
+            driver_error = '恢复 playstation 驱动失败: 权限不足'
+            cleanup_errors = ['恢复 playstation 驱动失败: 权限不足']
+
+            def stop(self):
+                pass
+
+        eng._bridge = CleanupErrorBridge()
+        eng.stop()
+        self.assertEqual(eng.status['bridge'], 'off')
+        self.assertIn('start failed', eng.status['bridge_error'] or '')
+        self.assertIn('playstation', eng.status['bridge_error'] or '')
+        self.assertEqual(eng.status['bridge_driver_state'], 'restore_failed')
+        self.assertIn('playstation',
+                      eng.status['bridge_driver_error'] or '')
+        self.assertEqual(eng.status['bridge_cleanup_errors'],
+                         ['恢复 playstation 驱动失败: 权限不足'])
+
+    def test_bridge_start_failure_merges_original_and_cleanup_errors(self):
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        eng.running.set()
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+
+        class FailingBridge(FakeBridge):
+            def __init__(self):
+                super().__init__(start_result=False,
+                                 start_error='original start failure')
+                self.driver_state = 'restore_failed'
+                self.driver_error = '恢复 playstation 驱动失败: denied'
+                self.cleanup_errors = ['恢复 playstation 驱动失败: denied']
+
+            def start(self):
+                self.started += 1
+                self.error = ('original start failure; '
+                              '恢复 playstation 驱动失败: denied')
+                return False
+
+        with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device', return_value=raw), \
+                mock.patch('ds5.bridge.Bridge', side_effect=lambda: FailingBridge()):
+            eng._bridge_step()
+        self.assertEqual(eng.status['bridge'], 'error')
+        err = eng.status['bridge_error'] or ''
+        self.assertIn('original start failure', err)
+        self.assertIn('playstation', err)
+        self.assertEqual(eng.status['bridge_driver_state'], 'restore_failed')
+        self.assertIn('playstation',
+                      eng.status['bridge_driver_error'] or '')
+        self.assertTrue(any('playstation' in e
+                            for e in eng.status['bridge_cleanup_errors']))
+        self.assertIsNone(eng._bridge)
+
     def test_pick_device_bt_uses_virtual_usb_when_bridge_running(self):
         eng = Engine(self._config({'connection': 'bt'}), manage_bridge=True)
         eng.running.set()

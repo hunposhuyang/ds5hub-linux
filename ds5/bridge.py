@@ -39,6 +39,11 @@ INPUT_CLASS_ROOT = SYSFS_ROOT / 'class' / 'input'
 DEV_ROOT = pathlib.Path('/dev')
 HID_DRIVER_HELPER = '/usr/local/libexec/dualsense-linux-hid-driver'
 HID_DRIVER_TIMEOUT = 10.0
+UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
+UDEV_RULE_VERSION = 4
+UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
+INPUT_READY_TIMEOUT = 2.0
+INPUT_READY_POLL_INTERVAL = 0.05
 DRIVER_PLAYSTATION = 'playstation'
 DRIVER_HID_GENERIC = 'hid-generic'
 HELPER_MODE_GENERIC = 'generic'
@@ -47,6 +52,15 @@ BT_DUALSENSE_PIDS = ('0CE6', '0DF2')
 BT_DUALSENSE_HID_ID_RE = re.compile(
     r'^0005:054C:(?:0CE6|0DF2)\.[0-9A-Fa-f]+$')
 EVIOCGRAB = 0x40044590
+# Input key ranges used to recognise a gamepad/joystick event node.  Motion
+# sensor and touchpad event nodes have no buttons in these ranges and are
+# optional duplicate nodes.
+BTN_JOYSTICK = 0x120
+BTN_GAMEPAD = 0x13F
+BTN_DPAD_UP = 0x220
+BTN_DPAD_RIGHT = 0x223
+BTN_TRIGGER_HAPPY = 0x2C0
+BTN_TRIGGER_HAPPY_MAX = 0x2E7
 UAC_MUTE = 0x01
 UAC_VOLUME = 0x02
 UAC_PLAYBACK_UNIT = 2
@@ -103,7 +117,21 @@ def _output_text(value):
     return str(value)
 
 
-def _helper_hint(msg):
+def _helper_hint(msg, detail=''):
+    """Append actionable hints without hiding the helper's own error."""
+    detail = str(detail or '').lower()
+    missing_driver = (
+        'hid_generic' in detail
+        or 'hid-generic' in detail
+        or 'driver directory not found' in detail
+        or 'driver not loaded' in detail
+        or '驱动目录' in detail
+        or 'modprobe hid_generic' in detail
+        or 'sysfs attribute not found' in detail
+    )
+    if missing_driver:
+        return (f'{msg}；请确认 hid_generic 已加载（sudo modprobe hid_generic）'
+                '并重新运行 sudo tools/setup_root.sh')
     return (f'{msg}；请重新运行 sudo tools/setup_root.sh')
 
 
@@ -141,7 +169,7 @@ def _run_hid_driver_helper(hid_id, mode, *, helper_path=None,
             output = output[-300:]
         detail = output or f'退出码 {proc.returncode}'
         raise RuntimeError(_helper_hint(
-            f'无法切换 HID 驱动 ({hid_id} -> {mode}): {detail}'))
+            f'无法切换 HID 驱动 ({hid_id} -> {mode}): {detail}', detail))
 
 
 def wait_hidraw(uniq, timeout=3.0, *, hid_id=None, sysfs_root=None, dev_root=None):
@@ -162,6 +190,181 @@ def wait_hidraw(uniq, timeout=3.0, *, hid_id=None, sysfs_root=None, dev_root=Non
         if time.monotonic() >= deadline:
             return None
         time.sleep(0.05)
+
+
+def _input_entries_for_hid(hid_id, sysfs_root=None, dev_root=None):
+    if not hid_id:
+        return []
+    input_root = _input_class_root(sysfs_root)
+    dev_root_path = (pathlib.Path(dev_root) if dev_root is not None
+                     else pathlib.Path(DEV_ROOT))
+    entries = []
+    for node in sorted(glob.glob(str(input_root / '*'))):
+        rp = os.path.realpath(node)
+        if hid_id not in rp:
+            continue
+        name = os.path.basename(node)
+        entries.append((node, rp, name, dev_root_path / 'input' / name))
+    return entries
+
+
+def _read_bitmap_file(path):
+    """Parse a Linux sysfs input capability bitmap (high-word-first hex)."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read().strip()
+    except OSError:
+        return None
+    if not text:
+        return 0
+    value = 0
+    try:
+        for token in text.split():
+            value = (value << 64) | int(token, 16)
+    except ValueError:
+        return None
+    return value
+
+
+def _input_event_is_joystick(sysfs_node):
+    """Classify an event node as joystick (True), optional (False), unknown.
+
+    Real sysfs has /sys/class/input/eventX (dir) -> .../inputN/eventX with
+    eventX/device pointing at inputN.  Test fixtures may symlink to a plain
+    file inside inputN; support both layouts.
+    """
+    real = os.path.realpath(sysfs_node)
+    candidates = []
+    try:
+        node_is_dir = os.path.isdir(sysfs_node)
+    except OSError:
+        node_is_dir = False
+    if node_is_dir or os.path.isdir(real):
+        candidates.extend((
+            os.path.join(real, 'device', 'capabilities', 'key'),
+            os.path.join(sysfs_node, 'device', 'capabilities', 'key'),
+            os.path.join(os.path.dirname(real), 'capabilities', 'key'),
+        ))
+    else:
+        parent = os.path.dirname(real)
+        candidates.extend((
+            os.path.join(parent, 'capabilities', 'key'),
+            os.path.join(parent, 'device', 'capabilities', 'key'),
+        ))
+    value = None
+    for candidate in candidates:
+        value = _read_bitmap_file(candidate)
+        if value is not None:
+            break
+    if value is None:
+        return None
+    joystick_bits = (
+        ((1 << (BTN_GAMEPAD - BTN_JOYSTICK + 1)) - 1) << BTN_JOYSTICK
+        | ((1 << (BTN_DPAD_RIGHT - BTN_DPAD_UP + 1)) - 1) << BTN_DPAD_UP
+        | ((1 << (BTN_TRIGGER_HAPPY_MAX - BTN_TRIGGER_HAPPY + 1)) - 1)
+        << BTN_TRIGGER_HAPPY
+    )
+    return bool(value & joystick_bits)
+
+
+def _udev_rule_is_current():
+    try:
+        with open(UDEV_RULE_PATH, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return False
+    return any(line.strip() == UDEV_RULE_VERSION_MARKER
+               for line in text.splitlines())
+
+
+def _node_owner_ready(path):
+    """Return (ready, detail) for a /dev node owned by the current user."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return False, str(exc)
+    if st.st_uid == os.getuid():
+        return True, ''
+    return False, f'属主 uid={st.st_uid}，当前 uid={os.getuid()}'
+
+
+def wait_hidraw_node_ready(path, *, timeout=INPUT_READY_TIMEOUT,
+                           poll_interval=INPUT_READY_POLL_INTERVAL,
+                           sleep=None):
+    """Wait for an existing hidraw node to become owned by the current user.
+
+    Nonexistent paths are tolerated for test doubles that stub dev.open().
+    """
+    if not path or not os.path.exists(path):
+        return True
+    sleep = sleep or time.sleep
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        ready, detail = _node_owner_ready(path)
+        if ready:
+            return True
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f'hidraw 节点属主未就绪: {path}（{detail}）；'
+                '请检查 udev 规则或重新运行 sudo tools/setup_root.sh')
+        remaining = max(0.0, deadline - time.monotonic())
+        sleep(min(max(0.01, float(poll_interval)), remaining))
+
+
+def wait_input_nodes_ready(hid_id, *, sysfs_root=None, dev_root=None,
+                           timeout=INPUT_READY_TIMEOUT,
+                           poll_interval=INPUT_READY_POLL_INTERVAL,
+                           sleep=None):
+    """Wait for the target hid device's input nodes to be udev-ready.
+
+    Gamepad event nodes are required: if their devnode never becomes owned
+    by the current user within the timeout, raise RuntimeError so the bridge
+    aborts instead of silently leaking duplicate input.  Optional duplicate
+    event/js nodes only produce a warning after the timeout.  When no input
+    nodes exist at all (e.g. minimal test sysfs), return immediately.
+    """
+    if not hid_id:
+        return True
+    sleep = sleep or time.sleep
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    pending_required = []
+    pending_optional = []
+    while True:
+        entries = _input_entries_for_hid(hid_id, sysfs_root, dev_root)
+        if not entries:
+            return True
+        pending_required = []
+        pending_optional = []
+        for sysfs_node, _rp, name, devnode in entries:
+            ready, detail = _node_owner_ready(devnode)
+            if ready:
+                continue
+            if name.startswith('event'):
+                required = _input_event_is_joystick(sysfs_node) is not False
+            else:
+                required = False
+            item = (devnode, name, detail)
+            if required:
+                pending_required.append(item)
+            else:
+                pending_optional.append(item)
+        if not pending_required and not pending_optional:
+            return True
+        if time.monotonic() >= deadline:
+            break
+        remaining = max(0.0, deadline - time.monotonic())
+        sleep(min(max(0.01, float(poll_interval)), remaining))
+    if pending_required:
+        nodes = '、'.join(str(devnode) for devnode, _name, _detail in
+                         pending_required)
+        details = '; '.join(f'{devnode}: {detail}' for devnode, _name, detail
+                            in pending_required)
+        raise RuntimeError(
+            f'必需的 joystick 输入节点未就绪: {nodes}（{details}）；'
+            '请检查 udev 规则或重新运行 sudo tools/setup_root.sh')
+    for devnode, _name, detail in pending_optional:
+        log.warning('可选输入节点未就绪，跳过: %s (%s)', devnode, detail)
+    return True
 
 
 def _ensure_node_owner_access(path):
@@ -185,30 +388,37 @@ def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None
     if not hid_id:
         return []
     grabbed = []
-    input_root = _input_class_root(sysfs_root)
-    dev_root_path = pathlib.Path(dev_root) if dev_root is not None else pathlib.Path(DEV_ROOT)
-    for node in sorted(glob.glob(str(input_root / '*'))):
-        rp = os.path.realpath(node)
-        if hid_id not in rp:
-            continue
-        name = os.path.basename(node)
-        devnode = dev_root_path / 'input' / name
+    for sysfs_node, _rp, name, devnode in _input_entries_for_hid(
+            hid_id, sysfs_root, dev_root):
         if not name.startswith('event'):
-            if paths is not None and devnode.exists():
+            if devnode.exists():
                 _ensure_node_owner_access(devnode)
-                paths.append(str(devnode))
+                if paths is not None:
+                    paths.append(str(devnode))
             continue
+        required = _input_event_is_joystick(sysfs_node) is not False
         _ensure_node_owner_access(devnode)
         try:
             fd = os.open(str(devnode), os.O_RDONLY | os.O_NONBLOCK)
         except PermissionError as exc:
-            # Only joystick event nodes get a uaccess ACL by default; the
-            # motion-sensor/touchpad nodes are optional duplicates.
-            log.warning('skip %s (permission denied: %s)', devnode, exc)
+            # Only joystick event nodes are required; motion-sensor/touchpad
+            # nodes are optional duplicates.  A required node denied here
+            # must abort start instead of silently leaking input.
+            if required and errors is not None:
+                errors.append(f'无法打开必需输入节点 {devnode}: {exc}')
+            if required:
+                log.warning('无法打开必需输入节点 %s (permission denied: %s)',
+                            devnode, exc)
+            else:
+                log.warning('skip 可选输入节点 %s (permission denied: %s)',
+                            devnode, exc)
             continue
         except OSError as exc:
-            if errors is not None:
-                errors.append(f'无法打开 {devnode}: {exc}')
+            if required:
+                if errors is not None:
+                    errors.append(f'无法打开 {devnode}: {exc}')
+            else:
+                log.warning('skip 可选输入节点 %s: %s', devnode, exc)
             continue
         try:
             fcntl.ioctl(fd, EVIOCGRAB, 1)
@@ -220,16 +430,25 @@ def grab_duplicate_evdevs(hid_id, *, sysfs_root=None, dev_root=None, errors=None
                 os.close(fd)
             except OSError:
                 pass
-            log.warning('skip %s (permission denied: %s)', devnode, exc)
+            if required and errors is not None:
+                errors.append(f'无法独占必需输入节点 {devnode}: {exc}')
+            if required:
+                log.warning('无法独占必需输入节点 %s (permission denied: %s)',
+                            devnode, exc)
+            else:
+                log.warning('skip 可选输入节点 %s (permission denied: %s)',
+                            devnode, exc)
         except OSError as exc:
             try:
                 os.close(fd)
             except OSError:
                 pass
-            if errors is not None:
-                errors.append(f'无法独占 {devnode}: {exc}')
+            if required:
+                if errors is not None:
+                    errors.append(f'无法独占 {devnode}: {exc}')
+            else:
+                log.warning('skip 可选输入节点 %s: %s', devnode, exc)
     return grabbed
-
 
 def _parse_local_mac_bytes(uniq):
     text = str(uniq or '').strip()
@@ -770,7 +989,8 @@ class Bridge:
     """Owns the Bluetooth hidraw side, the USB/IP server and the vhci attach."""
 
     def __init__(self, port=3240, busid='1-1', *, sysfs_root=None, dev_root=None,
-                 vhci_root=None, helper_runner=None):
+                 vhci_root=None, helper_runner=None, sleep=None,
+                 input_timeout=None, poll_interval=None):
         self._requested_port = int(port)
         self.port = int(port)
         self.busid = busid
@@ -778,6 +998,12 @@ class Bridge:
         self.dev_root = dev_root
         self.vhci_root = vhci_root
         self.helper_runner = helper_runner
+        self._sleep = sleep
+        self.input_timeout = (INPUT_READY_TIMEOUT if input_timeout is None
+                              else float(input_timeout))
+        self.poll_interval = (INPUT_READY_POLL_INTERVAL
+                              if poll_interval is None
+                              else float(poll_interval))
         self.lock = threading.Lock()
         self.dev = None
         self.backend = None
@@ -800,6 +1026,7 @@ class Bridge:
         self._driver_prepared = False
         self._needs_generic_unbind = False
         self._needs_playstation_bind = False
+        self._driver_cleanup_msgs = []
 
     def set_mic_controls(self, denoise=True, strength=0.5,
                          threshold_db=-38.0, rnnoise=False):
@@ -813,13 +1040,29 @@ class Bridge:
 
     @property
     def error(self):
-        if self._error is None:
-            b = getattr(self, 'backend', None)
-            if b is not None:
-                stop_ev = getattr(b, 'stop', None)
-                if stop_ev is not None and stop_ev.is_set():
-                    return getattr(b, 'error', None)
-        return self._error
+        parts = []
+
+        def add(value):
+            if value is None:
+                return
+            text = str(value).strip()
+            if not text or text in parts:
+                return
+            if any(text in existing for existing in parts):
+                return
+            parts.append(text)
+
+        add(self._error)
+        b = getattr(self, 'backend', None)
+        if b is not None:
+            stop_ev = getattr(b, 'stop', None)
+            if stop_ev is not None and stop_ev.is_set():
+                add(getattr(b, 'error', None))
+        add(self.driver_error)
+        add(self.detach_error)
+        for msg in list(self.cleanup_errors):
+            add(msg)
+        return '; '.join(parts) if parts else None
 
     @error.setter
     def error(self, value):
@@ -845,9 +1088,12 @@ class Bridge:
 
     def _record_cleanup_error(self, msg):
         log.warning('%s', msg)
-        self.cleanup_errors.append(msg)
-        if self._error is None:
-            self._error = msg
+        if msg not in self.cleanup_errors:
+            self.cleanup_errors.append(msg)
+
+    def _discard_cleanup_errors(self, needle):
+        self.cleanup_errors = [msg for msg in self.cleanup_errors
+                               if needle not in str(msg)]
 
     def _run_driver_helper(self, hid_id, mode):
         mode = str(mode)
@@ -862,11 +1108,13 @@ class Bridge:
                 raise
             except Exception as exc:
                 raise RuntimeError(_helper_hint(
-                    f'无法切换 HID 驱动 ({hid_id} -> {mode}): {exc}')) from exc
+                    f'无法切换 HID 驱动 ({hid_id} -> {mode}): {exc}',
+                    str(exc))) from exc
             rc = getattr(result, 'returncode', result)
             if isinstance(rc, int) and rc != 0:
                 raise RuntimeError(_helper_hint(
-                    f'无法切换 HID 驱动 ({hid_id} -> {mode}): 退出码 {rc}'))
+                    f'无法切换 HID 驱动 ({hid_id} -> {mode}): 退出码 {rc}',
+                    f'退出码 {rc}'))
             return
         _run_hid_driver_helper(hid_id, mode)
 
@@ -917,17 +1165,28 @@ class Bridge:
                 self._run_driver_helper(hid_id, HELPER_MODE_PLAYSTATION)
             except RuntimeError as exc:
                 errors.append(f'恢复 {DRIVER_PLAYSTATION} 驱动失败: {exc}')
+        if errors:
+            # Keep the pending restore state so a later stop() can retry and
+            # the device is never silently left on hid-generic/unbound.
+            self.driver_error = '; '.join(errors)
+            self.driver_state = 'restore_failed'
+            self._needs_generic_unbind = True
+            self._needs_playstation_bind = True
+            self._driver_prepared = True
+            self._record_cleanup_error(self.driver_error)
+            if self.driver_error not in self._driver_cleanup_msgs:
+                self._driver_cleanup_msgs.append(self.driver_error)
+            return False
         self._needs_generic_unbind = False
         self._needs_playstation_bind = False
         self._driver_prepared = False
         self.unbound_drivers = []
         self._original_drivers = []
         self._generic_bound_by_us = False
-        if errors:
-            self.driver_error = '; '.join(errors)
-            self.driver_state = 'restore_failed'
-            self._record_cleanup_error(self.driver_error)
-            return False
+        for msg in getattr(self, '_driver_cleanup_msgs', []):
+            self._discard_cleanup_errors(msg)
+        self._driver_cleanup_msgs = []
+        self.driver_error = None
         self.driver_state = 'restored'
         return True
 
@@ -965,10 +1224,21 @@ class Bridge:
         try:
             st = os.stat(path)
         except OSError:
-            return
+            return True
         if st.st_uid != os.getuid():
-            log.warning('无法隐藏原始蓝牙输入节点 %s: 节点不归当前用户所有（请重新运行 sudo tools/setup_root.sh）', path)
-            return
+            if _udev_rule_is_current():
+                log.warning(
+                    '无法隐藏原始蓝牙输入节点 %s: 节点属主 uid=%s 不是当前用户'
+                    '（udev 尚未完成属主设置；如持续出现请重新运行 '
+                    'sudo tools/setup_root.sh）',
+                    path, st.st_uid)
+            else:
+                log.warning(
+                    '无法隐藏原始蓝牙输入节点 %s: 节点不归当前用户所有'
+                    '（未配置或未更新 udev 规则；请重新运行 '
+                    'sudo tools/setup_root.sh）',
+                    path)
+            return False
         mode = st.st_mode & 0o777
         if mode == 0:
             mode = 0o600
@@ -976,8 +1246,9 @@ class Bridge:
             os.chmod(path, 0)
         except OSError as exc:
             log.warning('无法隐藏原始蓝牙输入节点 %s: %s', path, exc)
-            return
+            return False
         self.hidden_modes[path] = mode
+        return True
 
     def _restore_hidden_nodes(self):
         failures = []
@@ -993,6 +1264,8 @@ class Bridge:
                 remaining[path] = mode
                 self._record_cleanup_error(msg)
         self.hidden_modes = remaining
+        if not failures:
+            self._discard_cleanup_errors('恢复原始蓝牙输入节点权限失败')
         return failures
 
     def start(self):
@@ -1010,6 +1283,7 @@ class Bridge:
             self._generic_bound_by_us = False
             self._original_drivers = []
             self.unbound_drivers = []
+            self._driver_cleanup_msgs = []
             self._attached = False
             self.attached_port = None
             if any(d.bus == 'usb' and not d.virtual for d in self._enumerate_all()):
@@ -1055,9 +1329,26 @@ class Bridge:
                         dev.path = newdev.path
                     if getattr(newdev, 'hid_id', ''):
                         dev.hid_id = newdev.hid_id
+                    grab_hid_id = getattr(dev, 'hid_id', '') or hid_id or ''
+                    # The driver switch rebinds the HID device; udev applies
+                    # OWNER/MODE asynchronously to the freshly created nodes.
+                    # Wait for ownership before grabbing/hiding so the
+                    # physical controller cannot leak as duplicate input.
+                    if grab_hid_id:
+                        wait_hidraw_node_ready(
+                            dev.path, timeout=self.input_timeout,
+                            poll_interval=self.poll_interval,
+                            sleep=self._sleep)
+                        wait_input_nodes_ready(
+                            grab_hid_id, sysfs_root=self.sysfs_root,
+                            dev_root=self.dev_root,
+                            timeout=self.input_timeout,
+                            poll_interval=self.poll_interval,
+                            sleep=self._sleep)
+                else:
+                    grab_hid_id = getattr(dev, 'hid_id', '') or hid_id or ''
                 grab_errors = []
                 grabbed_paths = []
-                grab_hid_id = getattr(dev, 'hid_id', '') or hid_id or ''
                 grabbed = grab_duplicate_evdevs(
                     grab_hid_id, sysfs_root=self.sysfs_root,
                     dev_root=self.dev_root, errors=grab_errors,
@@ -1071,8 +1362,19 @@ class Bridge:
                 # browser) while we keep the already-open fds.  The udev rule
                 # makes them owned by the desktop user so chmod is permitted.
                 self.hidden_modes = {}
+                hide_errors = []
                 for path in [dev.path] + grabbed_paths:
-                    self._hide_node(path)
+                    if self._hide_node(path):
+                        continue
+                    basename = os.path.basename(str(path))
+                    if basename.startswith('event'):
+                        sysfs_node = (_input_class_root(self.sysfs_root)
+                                      / basename)
+                        if _input_event_is_joystick(sysfs_node) is not False:
+                            hide_errors.append(
+                                f'无法隐藏必需的 joystick 输入节点 {path}')
+                if hide_errors:
+                    raise RuntimeError('; '.join(hide_errors))
                 backend = BridgeBackend(dev)
                 if self._mic_controls is not None:
                     backend.set_mic_controls(*self._mic_controls)
@@ -1153,6 +1455,7 @@ class Bridge:
             self._attached = False
             self.attached_port = None
             self.detach_error = None
+            self._discard_cleanup_errors('vhci detach failed')
             return True
         msg = f'vhci detach failed ({target}): {last_exc}'
         self.detach_error = msg

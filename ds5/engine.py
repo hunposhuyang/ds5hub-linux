@@ -86,6 +86,9 @@ class Engine:
                        'mic': False, 'audio': False, 'monitor': False,
                        'monitor_error': None, 'audio_backend': None, 'error': None,
                        'bridge': 'off', 'bridge_error': None,
+                       'bridge_driver_state': None,
+                       'bridge_driver_error': None,
+                       'bridge_cleanup_errors': [],
                        'event_port': None, 'event_error': None,
                        'mic_level': 0.0, 'mic_input_rms': 0.0, 'mic_output_rms': 0.0,
                        'mic_error': None, 'mic_denoise': False, 'mic_gate': False,
@@ -248,6 +251,32 @@ class Engine:
         except Exception:
             pass
 
+    def _merge_bridge_error(self, err):
+        if not err:
+            return
+        err = str(err).strip()
+        if not err:
+            return
+        current = self.status.get('bridge_error')
+        if not current:
+            self.status['bridge_error'] = err
+        elif err not in current:
+            self.status['bridge_error'] = f'{current}; {err}'
+
+    def _capture_bridge_diagnostics(self, bridge):
+        if bridge is None:
+            return
+        self.status['bridge_driver_state'] = getattr(
+            bridge, 'driver_state', None)
+        self.status['bridge_driver_error'] = getattr(
+            bridge, 'driver_error', None)
+        cleanup = getattr(bridge, 'cleanup_errors', None)
+        try:
+            self.status['bridge_cleanup_errors'] = [
+                str(msg) for msg in (cleanup or [])]
+        except Exception:
+            self.status['bridge_cleanup_errors'] = []
+
     def _stop_bridge_locked(self):
         b = self._bridge
         self._bridge = None
@@ -255,13 +284,11 @@ class Engine:
             try:
                 b.stop()
             except Exception as exc:
-                err = f'{type(exc).__name__}: {exc}'
-                if not self.status.get('bridge_error'):
-                    self.status['bridge_error'] = err
+                self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
+                self._merge_bridge_error(getattr(b, 'error', None))
             else:
-                err = getattr(b, 'error', None)
-                if err and not self.status.get('bridge_error'):
-                    self.status['bridge_error'] = err
+                self._merge_bridge_error(getattr(b, 'error', None))
+            self._capture_bridge_diagnostics(b)
         self.status['bridge'] = 'off'
 
     def stop(self):
@@ -336,14 +363,16 @@ class Engine:
                     err = getattr(getattr(b, 'backend', None), 'error', None)
                 try:
                     b.stop()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._merge_bridge_error(
+                        f'{type(exc).__name__}: {exc}')
+                after_err = getattr(b, 'error', None)
+                self._capture_bridge_diagnostics(b)
                 self._bridge = None
                 b = None
                 if want and not usb_phys:
                     self.status['bridge'] = 'error'
-                    if err:
-                        self.status['bridge_error'] = err
+                    self._merge_bridge_error(after_err or err)
                     self._bridge_retry_at = 0.0
             if want and not usb_phys and self._bridge is None \
                     and time.monotonic() >= self._bridge_retry_at:
@@ -359,31 +388,36 @@ class Engine:
                     if started and self.running.is_set():
                         self.status['bridge'] = 'running'
                         self.status['bridge_error'] = None
+                        self._capture_bridge_diagnostics(b)
                     elif started:
                         # stop() cleared running while start() was in flight;
                         # tear the just-started bridge down before returning.
                         try:
                             b.stop()
                         except Exception as exc:
-                            if not self.status.get('bridge_error'):
-                                self.status['bridge_error'] = (
-                                    f'{type(exc).__name__}: {exc}')
+                            self._merge_bridge_error(
+                                f'{type(exc).__name__}: {exc}')
                         if self._bridge is b:
                             self._bridge = None
                         err = getattr(b, 'error', None)
-                        if err and not self.status.get('bridge_error'):
-                            self.status['bridge_error'] = err
+                        self._merge_bridge_error(err)
+                        self._capture_bridge_diagnostics(b)
                         self.status['bridge'] = 'off'
                         return
                     else:
                         err = b.error
+                        stop_err = None
                         try:
                             b.stop()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            stop_err = f'{type(exc).__name__}: {exc}'
+                        after_err = getattr(b, 'error', None)
                         self._bridge = None
+                        self._capture_bridge_diagnostics(b)
                         self.status['bridge'] = 'error'
-                        self.status['bridge_error'] = err
+                        self.status['bridge_error'] = None
+                        self._merge_bridge_error(after_err or err)
+                        self._merge_bridge_error(stop_err)
                         self._bridge_retry_at = time.monotonic() + 5.0
             elif not want or usb_phys:
                 self.status['bridge'] = 'usb' if usb_phys else 'off'
@@ -393,7 +427,7 @@ class Engine:
             try:
                 self._bridge_step()
             except Exception as exc:
-                self.status['bridge_error'] = f'{type(exc).__name__}: {exc}'
+                self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
             time.sleep(1.0)
 
     def _pick_device(self, timeout):
