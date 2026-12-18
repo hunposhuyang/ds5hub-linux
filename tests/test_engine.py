@@ -434,10 +434,15 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertEqual(bridge.stop_calls, 1)
         self.assertIs(eng._bridge_cleanup_retry, bridge)
         self.assertEqual(eng.status['bridge_driver_state'], 'restore_failed')
+        self.assertGreater(eng._bridge_cleanup_retry_at, 0.0)
         with mock.patch.object(engine_mod, 'enumerate_devices',
                                return_value=[]), \
                 mock.patch.object(engine_mod, 'find_device',
                                   return_value=None):
+            # Backoff defers the retry until the scheduled time.
+            eng._bridge_step()
+            self.assertEqual(bridge.stop_calls, 1)
+            eng._bridge_cleanup_retry_at = 0.0
             eng._bridge_step()
         self.assertEqual(bridge.stop_calls, 2)
         self.assertIsNone(eng._bridge_cleanup_retry)

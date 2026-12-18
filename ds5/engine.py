@@ -133,6 +133,8 @@ class Engine:
         self._restore_armed_key = None
         self._manual_dualsense_default = False
         self._bridge_cleanup_retry = None
+        self._bridge_cleanup_retry_at = 0.0
+        self._bridge_cleanup_retry_delay = 5.0
         self._mic_default_sink_check_at = 0.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
@@ -294,19 +296,31 @@ class Engine:
         self._capture_bridge_diagnostics(bridge)
         self._merge_bridge_error(getattr(bridge, 'error', None))
         if self._bridge_cleanup_needs_retry(bridge):
-            self._bridge_cleanup_retry = bridge
+            if self._bridge_cleanup_retry is not bridge:
+                self._bridge_cleanup_retry = bridge
+                self._bridge_cleanup_retry_at = time.monotonic() + 5.0
+                self._bridge_cleanup_retry_delay = 5.0
         elif self._bridge_cleanup_retry is bridge:
             self._bridge_cleanup_retry = None
+            self._bridge_cleanup_retry_at = 0.0
+            self._bridge_cleanup_retry_delay = 5.0
 
     def _retry_bridge_cleanup_locked(self):
         b = self._bridge_cleanup_retry
         if b is None:
+            return
+        now = time.monotonic()
+        if now < self._bridge_cleanup_retry_at:
             return
         try:
             b.stop()
         except Exception as exc:
             self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
         self._retain_bridge_for_cleanup_locked(b)
+        if self._bridge_cleanup_retry is b:
+            delay = min(60.0, max(5.0, self._bridge_cleanup_retry_delay * 2.0))
+            self._bridge_cleanup_retry_delay = delay
+            self._bridge_cleanup_retry_at = time.monotonic() + delay
 
     def _stop_bridge_locked(self):
         b = self._bridge
@@ -353,6 +367,7 @@ class Engine:
         with self._bridge_lock:
             if self._bridge is not None:
                 self._stop_bridge_locked()
+            self._bridge_cleanup_retry_at = 0.0
             self._retry_bridge_cleanup_locked()
         self._stop_event_server()
         self._release_lock()
