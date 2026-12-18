@@ -442,6 +442,8 @@ class AppSignalTests(unittest.TestCase):
                        for name in ('gi', 'gi.repository', 'ui.app', 'ui.tray')}
         self.signal_calls = []
         self.idle_calls = []
+        self.timeout_calls = []
+        self.removed_sources = []
         outer = self
 
         class FakeApplication:
@@ -469,11 +471,20 @@ class AppSignalTests(unittest.TestCase):
             outer.idle_calls.append((callback, args))
             return len(outer.idle_calls)
 
+        def timeout_add(interval, callback, *args):
+            outer.timeout_calls.append((interval, callback, args))
+            return 100 + len(outer.timeout_calls)
+
+        def source_remove(source_id):
+            outer.removed_sources.append(source_id)
+            return True
+
         fake_glib = types.SimpleNamespace(
             PRIORITY_DEFAULT=0,
             unix_signal_add=unix_signal_add,
             idle_add=idle_add,
-            timeout_add=lambda *a: 1,
+            timeout_add=timeout_add,
+            source_remove=source_remove,
         )
         fake_repo = types.ModuleType('gi.repository')
         fake_repo.Adw = types.SimpleNamespace(
@@ -522,17 +533,22 @@ class AppSignalTests(unittest.TestCase):
         win = mock.Mock()
         app.win = win
         callback = self.signal_calls[0][2]
-        self.assertFalse(callback())
+        # Signal sources stay installed (return True) until do_shutdown.
+        self.assertTrue(callback())
         self.assertTrue(app._quitting)
-        self.assertTrue(win.close.called)
+        self.assertEqual(win.close.call_count, 1)
+        # A second signal during cleanup is handled idempotently.
+        self.assertTrue(callback())
+        self.assertEqual(win.close.call_count, 1)
         # With no window the app quits directly.
         app2 = self._new_app()
         app2.win = None
         app2._on_quit_signal()
+        app2._on_quit_signal()
         self.assertTrue(app2._quitting)
         self.assertEqual(app2.quit_calls, 1)
 
-    def test_fallback_signal_handler_schedules_quit_via_idle_add(self):
+    def test_fallback_signal_handler_sets_flag_and_timeout_polls(self):
         app = self.app
         self.fake_glib.unix_signal_add = None
         installed = {}
@@ -541,13 +557,54 @@ class AppSignalTests(unittest.TestCase):
                 side_effect=lambda sig, handler: installed.setdefault(sig, handler)):
             app._install_signal_handlers()
         self.assertEqual(set(installed), {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+        self.assertEqual(len(self.timeout_calls), 1)
+        self.assertIn(100 + 1, app._signal_sources)
         app.win = mock.Mock()
         installed[signal.SIGTERM](signal.SIGTERM, None)
-        self.assertEqual(len(self.idle_calls), 1)
-        callback, args = self.idle_calls[0]
-        self.assertFalse(callback(*args))
+        # The fallback handler only records the signal; no GLib call.
+        self.assertEqual(self.idle_calls, [])
+        self.assertEqual(app._pending_quit_signal, signal.SIGTERM)
+        self.assertFalse(app._quitting)
+        _interval, poll, _args = self.timeout_calls[0]
+        self.assertTrue(poll())
         self.assertTrue(app._quitting)
         self.assertTrue(app.win.close.called)
+        self.assertIsNone(app._pending_quit_signal)
+
+    def test_bridge_subtitle_shows_short_warning_in_off_and_usb_states(self):
+        text_off = self.app_mod._bridge_status_subtitle({
+            'bridge': 'off',
+            'bridge_error': '原始错误；恢复 playstation 驱动失败: 权限不足',
+        })
+        self.assertIn('桥接', text_off)
+        self.assertLessEqual(len(text_off), MAX_DESC_CHARS)
+        text_cleanup = self.app_mod._bridge_status_subtitle({
+            'bridge': 'off',
+            'bridge_cleanup_errors': ['恢复原始蓝牙输入节点权限失败: denied'],
+            'bridge_error': 'boom',
+        })
+        self.assertIn('清理', text_cleanup)
+        self.assertLessEqual(len(text_cleanup), MAX_DESC_CHARS)
+        text_driver = self.app_mod._bridge_status_subtitle({
+            'bridge': 'usb',
+            'bridge_driver_error': '恢复 playstation 驱动失败: 权限不足',
+            'bridge_error': '恢复 playstation 驱动失败: 权限不足',
+        })
+        self.assertIn('USB', text_driver)
+        self.assertIn('驱动', text_driver)
+        self.assertLessEqual(len(text_driver), MAX_DESC_CHARS)
+        text_clean_usb = self.app_mod._bridge_status_subtitle({
+            'bridge': 'usb', 'bridge_error': None,
+            'bridge_cleanup_errors': [],
+        })
+        self.assertEqual(text_clean_usb, 'USB 直连，无需桥接')
+        self.assertEqual(
+            self.app_mod._bridge_status_subtitle({'bridge': 'off'}),
+            '关闭')
+        self.assertLessEqual(
+            len(self.app_mod._bridge_warning_text({
+                'bridge_cleanup_errors': ['x' * 200]})),
+            MAX_DESC_CHARS)
 
     def test_shutdown_stops_engine_and_closes_tray_even_on_error(self):
         app = self.app
@@ -565,6 +622,15 @@ class AppSignalTests(unittest.TestCase):
         self.assertTrue(app2.engine.stop.called)
         self.assertTrue(app2.tray.close.called)
         self.assertEqual(app2.base_shutdown_calls, 1)
+
+    def test_shutdown_removes_installed_signal_sources(self):
+        app = self.app
+        app._install_signal_handlers()
+        sources = list(app._signal_sources)
+        self.assertTrue(sources)
+        app.do_shutdown()
+        self.assertEqual(sorted(self.removed_sources), sorted(sources))
+        self.assertEqual(app._signal_sources, [])
 
 
 @unittest.skipUnless(_has_gi(), 'PyGObject not available')

@@ -28,6 +28,68 @@ def _desc(text):
     return text
 
 
+def _clip_text(text, limit=MAX_DESC_CHARS):
+    text = str(text or '')
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    return text[:limit - 1] + '…'
+
+
+def _bridge_warning_text(state):
+    """Short bridge cleanup/driver warning shown in off/usb/error states."""
+    if not state:
+        return None
+    driver_error = state.get('bridge_driver_error')
+    cleanup_errors = state.get('bridge_cleanup_errors') or []
+    error = state.get('bridge_error')
+    if driver_error:
+        prefix = '桥接驱动恢复失败: '
+        detail = driver_error
+    elif cleanup_errors:
+        prefix = '桥接清理失败: '
+        detail = cleanup_errors[-1]
+    elif error:
+        prefix = '桥接错误: '
+        detail = error
+    else:
+        return None
+    detail = str(detail).splitlines()[0] if str(detail) else ''
+    room = MAX_DESC_CHARS - len(prefix)
+    if room <= 1:
+        return _clip_text(prefix, MAX_DESC_CHARS)
+    return prefix + _clip_text(detail, room)
+
+
+def _bridge_status_subtitle(state, bridge=None):
+    br = state.get('bridge')
+    if br == 'running':
+        extra = ''
+        backend = getattr(bridge, 'backend', None)
+        if backend is not None:
+            try:
+                extra = (f" · mic {backend.mic_packets} 包 / "
+                         f"{backend.mic_enabled and '开' or '关'}")
+            except Exception:
+                extra = ''
+        return '运行中（虚拟 USB）' + extra
+    warning = _bridge_warning_text(state)
+    if br == 'usb':
+        base = 'USB 直连，无需桥接'
+        if warning:
+            return _clip_text(f'{base} · {warning}', MAX_DESC_CHARS)
+        return base
+    if br == 'error':
+        if warning:
+            return warning
+        return _clip_text('错误: ' + str(state.get('bridge_error') or ''),
+                          MAX_DESC_CHARS)
+    if warning:
+        return warning
+    return '关闭'
+
+
 def _format_number(value, decimals):
     if decimals <= 0:
         return str(int(round(float(value))))
@@ -374,19 +436,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_sink.set_subtitle(sink_text)
         self.btn_sink.set_visible(
             bool(warning and st.get('can_switch_default_sink')))
-        br = st.get('bridge')
-        if br == 'running':
-            b = self.engine._bridge
-            extra = ''
-            if b is not None and b.backend is not None:
-                extra = f" · mic {b.backend.mic_packets} 包 / {b.backend.mic_enabled and '开' or '关'}"
-            self.lbl_bridge.set_subtitle('运行中（虚拟 USB）' + extra)
-        elif br == 'usb':
-            self.lbl_bridge.set_subtitle('USB 直连，无需桥接')
-        elif br == 'error':
-            self.lbl_bridge.set_subtitle('错误: ' + str(st.get('bridge_error')))
-        else:
-            self.lbl_bridge.set_subtitle('关闭')
+        self.lbl_bridge.set_subtitle(_bridge_status_subtitle(
+            st, getattr(self.engine, '_bridge', None)))
         if st.get('mic'):
             mic_parts = ['运行']
             mic_parts.append('降噪: ' + ('开' if st.get('mic_denoise') else '关'))
@@ -485,6 +536,7 @@ class App(Adw.Application):
         self._setup_in_progress = False
         self._signals_installed = False
         self._signal_sources = []
+        self._pending_quit_signal = None
 
     def do_activate(self):
         self._install_signal_handlers()
@@ -611,6 +663,8 @@ class App(Adw.Application):
         self.win.present()
 
     def _request_quit(self):
+        if self._quitting:
+            return
         self._quitting = True
         if self.win is not None:
             self.win.close()
@@ -621,15 +675,23 @@ class App(Adw.Application):
         self._request_quit()
 
     def _on_quit_signal(self, *_args):
-        log.info('收到退出信号，正在清理并退出')
+        if not self._quitting:
+            log.info('收到退出信号，正在清理并退出')
         self._request_quit()
-        return False
+        # Keep the GLib unix-signal source installed until do_shutdown()
+        # removes it so a second signal during cleanup is not unhandled.
+        return True
 
-    def _signal_handler(self, _signum, _frame):
-        try:
-            GLib.idle_add(self._on_quit_signal)
-        except Exception:
+    def _signal_handler(self, signum, _frame):
+        # Python signal handler fallback: only set a flag (no GLib/alloc/log
+        # calls).  A pre-installed timeout source polls and dispatches it.
+        self._pending_quit_signal = signum
+
+    def _poll_pending_quit_signal(self):
+        if self._pending_quit_signal is not None:
+            self._pending_quit_signal = None
             self._on_quit_signal()
+        return True
 
     def _install_signal_handlers(self):
         if self._signals_installed:
@@ -637,16 +699,39 @@ class App(Adw.Application):
         self._signals_installed = True
         signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
         unix_signal_add = getattr(GLib, 'unix_signal_add', None)
-        for sig in signals:
-            try:
-                if unix_signal_add is not None:
+        if unix_signal_add is not None:
+            for sig in signals:
+                try:
                     source_id = unix_signal_add(
                         GLib.PRIORITY_DEFAULT, int(sig), self._on_quit_signal)
-                    self._signal_sources.append(source_id)
-                else:
-                    signal.signal(sig, self._signal_handler)
+                    if source_id:
+                        self._signal_sources.append(source_id)
+                except Exception:
+                    log.debug('注册退出信号处理失败: %s', sig, exc_info=True)
+            return
+        for sig in signals:
+            try:
+                signal.signal(sig, self._signal_handler)
             except Exception:
                 log.debug('注册退出信号处理失败: %s', sig, exc_info=True)
+        timeout_add = getattr(GLib, 'timeout_add', None)
+        if timeout_add is not None:
+            try:
+                source_id = timeout_add(100, self._poll_pending_quit_signal)
+                if source_id:
+                    self._signal_sources.append(source_id)
+            except Exception:
+                log.debug('注册退出信号轮询失败', exc_info=True)
+
+    def _remove_signal_sources(self):
+        sources, self._signal_sources = self._signal_sources, []
+        remove = getattr(GLib, 'source_remove', None)
+        for source_id in sources:
+            if remove is not None:
+                try:
+                    remove(source_id)
+                except Exception:
+                    pass
 
     def do_shutdown(self):
         try:
@@ -658,6 +743,10 @@ class App(Adw.Application):
                 if self.tray is not None:
                     self.tray.close()
             finally:
+                try:
+                    self._remove_signal_sources()
+                except Exception:
+                    log.debug('清理退出信号源失败', exc_info=True)
                 Adw.Application.do_shutdown(self)
 
 
