@@ -86,7 +86,6 @@ class PulseBackend(AudioBackend):
             try:
                 out = audio_mod.PwOut(sink, transport='pulse')
                 out.open()
-                self.set_sink_volume(sink, 100)
                 return out
             except Exception as exc:
                 if out is not None:

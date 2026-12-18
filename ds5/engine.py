@@ -92,7 +92,8 @@ class Engine:
                        'mic_gate_threshold_db': _finite_float(
                            config.get('mic_gate_threshold_db'), -38.0),
                        'mic_strength': _finite_float(
-                           config.get('mic_denoise_strength'), 0.6)}
+                           config.get('mic_denoise_strength'), 0.6),
+                       'sink_volume': 1.0, 'sink_muted': False}
         self._bridge = None
         self._bridge_lock = threading.Lock()
         self._bridge_retry_at = 0.0
@@ -113,6 +114,9 @@ class Engine:
         self._tap_lock = threading.Lock()
         self._audio_stop = threading.Event()
         self._sink_vol = 1.0
+        self._sink_mute = False
+        # Kept at 1.0: the user's sink volume is respected as-is (no
+        # inverse-cubic boost / saturation).
         self._haptic_comp = 1.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
@@ -519,11 +523,7 @@ class Engine:
                 raise RuntimeError('engine stopped while opening audio')
             self._sink = getattr(out, 'sink', None)
             self._using_pw = bool(self._sink)
-            if self._sink and backend.name in ('pulse', 'pipewire'):
-                try:
-                    backend.set_sink_volume(self._sink, 100)
-                except Exception:
-                    pass
+            self._refresh_sink_volume()
             self.status['audio'] = True
             self._audio_retry_at = 0.0
             self._vol_check_at = 0.0
@@ -666,14 +666,29 @@ class Engine:
     def _refresh_sink_volume(self):
         backend = getattr(self, '_backend', None)
         if not (self._using_pw and self._sink and backend is not None):
+            self._sink_vol = 1.0
+            self._sink_mute = False
             self._haptic_comp = 1.0
+            self._expose_sink_status()
             return
         try:
-            self._sink_vol, _ = backend.sink_volume(self._sink)
-            gain = max(0.05, float(self._sink_vol)) ** 3  # PulseAudio cubic volume law
-            self._haptic_comp = max(1.0, min(8.0, 1.0 / gain))
+            vol, muted = backend.sink_volume(self._sink)
+            vol = float(vol)
+            if not np.isfinite(vol) or vol < 0.0:
+                vol = 1.0
+            self._sink_vol = vol
+            self._sink_mute = bool(muted)
         except Exception:
-            self._haptic_comp = 1.0
+            self._sink_vol = 1.0
+            self._sink_mute = False
+        # Respect the user's sink volume: no inverse-cubic boost or
+        # saturation, and mute never triggers automatic unmute.
+        self._haptic_comp = 1.0
+        self._expose_sink_status()
+
+    def _expose_sink_status(self):
+        self.status['sink_volume'] = float(self._sink_vol)
+        self.status['sink_muted'] = bool(self._sink_mute)
 
     def _teardown_pipeline(self):
         audio_thread = getattr(self, '_audio_thread', None)
@@ -691,6 +706,10 @@ class Engine:
         self._out = None
         self._sink = None
         self._using_pw = False
+        self._sink_vol = 1.0
+        self._sink_mute = False
+        self._haptic_comp = 1.0
+        self._expose_sink_status()
         self._backend = None
         self._tap_channels = 2
         self.status['monitor'] = False
@@ -1097,11 +1116,7 @@ class Engine:
         # Speaker channels stay silent here: the pad speaker is fed only by
         # the system output stream when the user selects the DualSense sink.
         buf = np.zeros((n, 4), np.float32)
-        comp = float(getattr(self, '_haptic_comp', 1.0))
-        if comp > 1.0:
-            buf[:, 2] = np.tanh(np.asarray(wl) * comp)
-            buf[:, 3] = np.tanh(np.asarray(wr) * comp)
-        else:
+        if not self._sink_mute:
             buf[:, 2] = np.clip(wl, -1, 1)
             buf[:, 3] = np.clip(wr, -1, 1)
         try:
@@ -1146,6 +1161,10 @@ class Engine:
         out, self._out = self._out, None
         self._sink = None
         self._using_pw = False
+        self._sink_vol = 1.0
+        self._sink_mute = False
+        self._haptic_comp = 1.0
+        self._expose_sink_status()
         self._tap_channels = 2
         self._default_sink = ''
         self._audio_retry_at = time.monotonic() + 1.0

@@ -34,6 +34,9 @@ class _FakeOut:
     def write_floats(self, frames):
         self.buf = np.array(frames, copy=True)
 
+    def close(self):
+        pass
+
 
 class EngineRoutingTests(unittest.TestCase):
     def _engine(self, values=None):
@@ -527,9 +530,10 @@ class _FakeAudioBackend:
 
     def __init__(self, sink='ds-sink', out=None, monitor=None,
                  monitor_cap=True, monitor_reason='', open_error=None,
-                 monitor_error=None):
+                 monitor_error=None, sink_volume=(1.0, False)):
         self.sink = sink
         self.out = out
+        self.sink_volume_result = sink_volume
         self.monitor = monitor or mock.Mock(channels=2, active=True)
         self.monitor_cap = monitor_cap
         self.monitor_reason = monitor_reason
@@ -571,7 +575,8 @@ class _FakeAudioBackend:
         return True
 
     def sink_volume(self, sink):
-        return 1.0, False
+        self.calls.append(('sink_volume', sink))
+        return self.sink_volume_result
 
 
 class EngineAudioOpenCleanupTests(unittest.TestCase):
@@ -656,6 +661,74 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         eng._refresh_tap_if_needed()
         self.assertEqual(len(backend.calls), calls_before)
         self.assertIsNone(eng._tap)
+
+    def test_open_audio_never_forces_sink_volume_or_mute(self):
+        eng = self._engine()
+        out = _FakeOut()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(out=out, sink_volume=(0.35, True))
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[self._card()]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertTrue(eng._open_audio(self._dev()))
+        self.assertFalse(any(call[0] == 'set_sink_volume'
+                             for call in backend.calls))
+        self.assertIn(('sink_volume', 'ds-sink'), backend.calls)
+        self.assertAlmostEqual(eng.status['sink_volume'], 0.35)
+        self.assertTrue(eng.status['sink_muted'])
+        self.assertEqual(eng._haptic_comp, 1.0)
+        # Muted sink: project outputs zero on haptic channels, no unmute.
+        eng._engine = _FakeDsp()
+        eng._process_block(np.full((HOP, 2), 0.6, dtype=np.float32))
+        self.assertIsNotNone(out.buf)
+        np.testing.assert_array_equal(out.buf, np.zeros((HOP, 4), dtype=np.float32))
+        self.assertFalse(any(call[0] == 'set_sink_volume'
+                             for call in backend.calls))
+
+    def test_low_sink_volume_is_not_boosted_or_saturated(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(sink_volume=(0.25, False))
+        eng._backend = backend
+        eng._sink = 'ds-sink'
+        eng._using_pw = True
+        eng._engine = _FakeDsp()
+        eng._out = _FakeOut()
+        eng._refresh_sink_volume()
+        self.assertEqual(eng._haptic_comp, 1.0)
+        self.assertAlmostEqual(eng.status['sink_volume'], 0.25)
+        self.assertFalse(eng.status['sink_muted'])
+        eng._process_block(np.full((HOP, 2), 0.8, dtype=np.float32))
+        # _FakeDsp halves the input: no inverse-cubic boost, no tanh.
+        np.testing.assert_allclose(eng._out.buf[:, 2], 0.4, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(eng._out.buf[:, 3], 0.4, rtol=0, atol=1e-6)
+
+    def test_runtime_mute_zeroes_haptics_until_unmuted_by_user(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(sink_volume=(1.0, False))
+        eng._backend = backend
+        eng._sink = 'ds-sink'
+        eng._using_pw = True
+        eng._engine = _FakeDsp()
+        eng._out = _FakeOut()
+        eng._refresh_sink_volume()
+        self.assertFalse(eng.status['sink_muted'])
+        eng._process_block(np.full((HOP, 2), 0.5, dtype=np.float32))
+        self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
+
+        backend.sink_volume_result = (0.05, True)
+        eng._refresh_sink_volume()
+        self.assertEqual(eng._haptic_comp, 1.0)
+        self.assertTrue(eng.status['sink_muted'])
+        self.assertAlmostEqual(eng.status['sink_volume'], 0.05)
+        eng._process_block(np.full((HOP, 2), 0.5, dtype=np.float32))
+        np.testing.assert_array_equal(
+            eng._out.buf[:, 2:4],
+            np.zeros((HOP, 2), dtype=np.float32))
+        backend.sink_volume_result = (0.05, False)
+        eng._refresh_sink_volume()
+        eng._process_block(np.full((HOP, 2), 0.5, dtype=np.float32))
+        self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
 
     def test_audio_loop_runs_fixed_clock_without_monitor_tap(self):
         eng = self._engine()

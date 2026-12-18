@@ -349,7 +349,7 @@ class PulseBackendTests(unittest.TestCase):
             pipewire=True, raw=True)
         self.backend = PulseBackend(self.probe)
 
-    def test_open_output_uses_pacat_transport_and_sets_volume(self):
+    def test_open_output_uses_pacat_transport_and_keeps_user_volume(self):
         out = mock.Mock()
         out.sink = 'ds-sink'
         with mock.patch.object(audio, 'PwOut', return_value=out) as pwout, \
@@ -358,7 +358,7 @@ class PulseBackendTests(unittest.TestCase):
         self.assertIs(got, out)
         pwout.assert_called_once_with('ds-sink', transport='pulse')
         out.open.assert_called_once_with()
-        setvol.assert_called_once_with('ds-sink', 100)
+        setvol.assert_not_called()
 
     def test_open_output_falls_back_to_alsa_and_closes_failed_pulse(self):
         pulse_out = mock.Mock()
