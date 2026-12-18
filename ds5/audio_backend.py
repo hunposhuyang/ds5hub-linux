@@ -128,37 +128,14 @@ class PulseBackend(AudioBackend):
         default = self.default_sink()
         if not default:
             raise AudioError('无法确定默认输出 sink（系统音频监听不可用）')
-        target_is_dualsense = bool(sink and default == sink)
-        if target_is_dualsense:
-            target = sink
-        else:
-            target = default
-            try:
-                target_is_dualsense = audio_mod._looks_like_dualsense(target)
-            except Exception:
-                target_is_dualsense = False
-        source = target + '.monitor'
-        try:
-            detected = int(self.sink_channels(target))
-        except Exception:
-            detected = 0
-        if detected >= 4 or target_is_dualsense:
-            # A >=4-channel sink must be captured as 4ch with an explicit
-            # channel map; a 2ch capture would downmix haptic channels into
-            # FL/FR and feed them back into the DSP.
-            if detected < 4:
-                raise AudioError(
-                    f'无法以 4 声道采集系统监听 {target}'
-                    f'（检测到 {detected} 声道，拒绝 2 声道下混）')
-            channels = 4
-            channel_map = audio_mod.DEFAULT_4CH_CHANNEL_MAP
-        else:
-            channels = 2
-            channel_map = None
+        plan = audio_mod.resolve_monitor_plan(
+            sink, default, self.sink_channels)
+        source = plan.target + '.monitor'
         kwargs = dict(
-            source=source, channels=channels, backend='parec', fallback=False)
-        if channel_map is not None:
-            kwargs['channel_map'] = channel_map
+            source=source, channels=plan.channels, backend='parec',
+            fallback=False)
+        if plan.channel_map is not None:
+            kwargs['channel_map'] = plan.channel_map
         tap = audio_mod.MonitorTap(**kwargs)
         tap.start()
         return tap

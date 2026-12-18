@@ -399,6 +399,49 @@ class PulseBackendTests(unittest.TestCase):
             source='desk-sink.monitor', channels=2, backend='parec',
             fallback=False)
 
+    def test_open_monitor_uses_two_channels_for_non_dualsense_high_channel_sink(
+            self):
+        for detected in (4, 6):
+            tap = mock.Mock()
+            tap.channels = 2
+            with mock.patch.object(audio, 'MonitorTap', return_value=tap) as ctor, \
+                    mock.patch.object(self.backend, 'default_sink',
+                                      return_value='hdmi-sink'), \
+                    mock.patch.object(self.backend, 'sink_channels',
+                                      return_value=detected):
+                self.assertIs(self.backend.open_monitor('ds-sink'), tap)
+            ctor.assert_called_once_with(
+                source='hdmi-sink.monitor', channels=2, backend='parec',
+                fallback=False)
+            self.assertNotIn('channel_map', ctor.call_args.kwargs)
+
+    def test_open_monitor_sink_none_uses_shared_target_and_channel_plan(self):
+        tap = mock.Mock()
+        tap.channels = 4
+        with mock.patch.object(audio, 'MonitorTap', return_value=tap) as ctor, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='dualsense-usb'), \
+                mock.patch.object(self.backend, 'sink_channels',
+                                  return_value=4):
+            self.assertIs(self.backend.open_monitor(None), tap)
+        ctor.assert_called_once_with(
+            source='dualsense-usb.monitor', channels=4, backend='parec',
+            fallback=False,
+            channel_map='front-left,front-right,rear-left,rear-right')
+
+        tap2 = mock.Mock()
+        tap2.channels = 2
+        with mock.patch.object(audio, 'MonitorTap', return_value=tap2) as ctor, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='hdmi-7.1'), \
+                mock.patch.object(self.backend, 'sink_channels',
+                                  return_value=8):
+            self.backend.open_monitor(None)
+        ctor.assert_called_once_with(
+            source='hdmi-7.1.monitor', channels=2, backend='parec',
+            fallback=False)
+        self.assertNotIn('channel_map', ctor.call_args.kwargs)
+
     def test_open_monitor_refuses_two_channel_downmix_for_dualsense_sink(self):
         with mock.patch.object(audio, 'MonitorTap') as ctor, \
                 mock.patch.object(self.backend, 'default_sink',

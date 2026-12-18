@@ -13,6 +13,7 @@ import re
 import select
 import subprocess
 import time
+from collections import namedtuple
 
 import numpy as np
 
@@ -1087,6 +1088,43 @@ def pulse_sink_channels(sink_name, default=2):
 # ---------------------------------------------------------------------------
 
 DEFAULT_4CH_CHANNEL_MAP = 'front-left,front-right,rear-left,rear-right'
+
+MonitorPlan = namedtuple(
+    'MonitorPlan', 'target channels channel_map is_dualsense')
+
+
+def resolve_monitor_plan(sink=None, default_sink=None, sink_channels=None):
+    """Shared monitor target/channel resolution for backend and engine.
+
+    Non-DualSense default sinks are always captured as 2 channels, regardless
+    of their native channel count.  A DualSense target is captured as 4
+    channels with an explicit channel map; if the sink reports fewer than 4
+    channels we refuse to downmix into FL/FR.
+    """
+    default = str(default_sink or '').strip()
+    if not default:
+        raise AudioError('无法确定默认输出 sink（系统音频监听不可用）')
+    sink = str(sink or '').strip()
+    if sink and default == sink:
+        target = sink
+        is_dualsense = True
+    else:
+        target = default
+        try:
+            is_dualsense = bool(_looks_like_dualsense(target))
+        except Exception:
+            is_dualsense = False
+    if not is_dualsense:
+        return MonitorPlan(target, 2, None, False)
+    try:
+        detected = int(sink_channels(target)) if callable(sink_channels) else 0
+    except Exception:
+        detected = 0
+    if detected < 4:
+        raise AudioError(
+            f'无法以 4 声道采集系统监听 {target}'
+            f'（检测到 {detected} 声道，拒绝 2 声道下混）')
+    return MonitorPlan(target, 4, DEFAULT_4CH_CHANNEL_MAP, True)
 
 
 class MonitorTap:

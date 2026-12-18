@@ -999,6 +999,42 @@ class LiveAlsaTests(unittest.TestCase):
             out.close()
 
 
+class MonitorPlanTests(unittest.TestCase):
+    def test_non_dualsense_default_always_uses_two_channels(self):
+        for channels in (2, 4, 6, 8):
+            plan = audio.resolve_monitor_plan(
+                'ds-sink', 'hdmi-sink', lambda _name: channels)
+            self.assertEqual(plan.target, 'hdmi-sink')
+            self.assertEqual(plan.channels, 2)
+            self.assertIsNone(plan.channel_map)
+            self.assertFalse(plan.is_dualsense)
+
+    def test_sink_none_uses_dualsense_name_detection(self):
+        plan = audio.resolve_monitor_plan(
+            None, 'usb-DualSense-controller', lambda _name: 4)
+        self.assertEqual(plan.target, 'usb-DualSense-controller')
+        self.assertEqual(plan.channels, 4)
+        self.assertEqual(plan.channel_map, audio.DEFAULT_4CH_CHANNEL_MAP)
+        self.assertTrue(plan.is_dualsense)
+
+    def test_dualsense_target_requires_four_channels(self):
+        plan = audio.resolve_monitor_plan(
+            'ds-sink', 'ds-sink', lambda _name: 4)
+        self.assertEqual(plan.target, 'ds-sink')
+        self.assertEqual(plan.channels, 4)
+        self.assertEqual(plan.channel_map, audio.DEFAULT_4CH_CHANNEL_MAP)
+        with self.assertRaises(AudioError):
+            audio.resolve_monitor_plan('ds-sink', 'ds-sink', lambda _n: 2)
+        with self.assertRaises(AudioError):
+            audio.resolve_monitor_plan(
+                'ds-sink', 'ds-sink',
+                lambda _n: (_ for _ in ()).throw(RuntimeError('boom')))
+
+    def test_missing_default_sink_raises(self):
+        with self.assertRaises(AudioError):
+            audio.resolve_monitor_plan('ds-sink', None, lambda _n: 4)
+
+
 @unittest.skipUnless(PIPEWIRE_PULSE_AVAILABLE and shutil.which('pw-cli'),
                      'PipeWire pulse-compatible session not available')
 class VirtualSinkTests(unittest.TestCase):

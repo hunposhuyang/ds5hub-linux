@@ -791,13 +791,13 @@ class Engine:
             tap = self._tap
         tap_alive = (tap is not None
                      and bool(getattr(tap, 'active', True)))
-        want_channels = 2
-        sink = self._sink
-        if sink and default == sink:
-            try:
-                want_channels = 4 if backend.sink_channels(sink) >= 4 else 2
-            except Exception:
-                want_channels = 2
+        try:
+            from . import audio as audio_mod
+            plan = audio_mod.resolve_monitor_plan(
+                self._sink, default, backend.sink_channels)
+            want_channels = plan.channels
+        except Exception:
+            want_channels = 0
         if (tap_alive and default == self._default_sink
                 and want_channels == self._tap_channels):
             return

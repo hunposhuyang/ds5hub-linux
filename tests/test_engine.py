@@ -798,6 +798,104 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         eng._process_block(np.full((HOP, 2), 0.5, dtype=np.float32))
         self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
 
+class _PlanMonitorBackend(_FakeAudioBackend):
+    def __init__(self, *args, channel_map=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.channel_map = dict(channel_map or {})
+        self.taps = []
+
+    def sink_channels(self, sink):
+        return self.channel_map.get(sink, 4)
+
+    def open_monitor(self, sink=None):
+        self.calls.append(('open_monitor', sink))
+        if self.monitor_error is not None:
+            raise self.monitor_error
+        plan = audio.resolve_monitor_plan(
+            sink, self.default_sink_value, self.sink_channels)
+        tap = mock.Mock(channels=plan.channels, active=True)
+        self.taps.append(tap)
+        return tap
+
+
+class EngineMonitorPlanTests(unittest.TestCase):
+    def _engine(self):
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        try:
+            json.dump({'mic_denoise': False}, tmp)
+            tmp.close()
+            cfg = Config(tmp.name)
+        finally:
+            os.unlink(tmp.name)
+        eng = Engine(cfg, manage_bridge=False)
+        eng.running.set()
+        eng._out = _FakeOut()
+        return eng
+
+    def _open_calls(self, backend):
+        return [c for c in backend.calls if c[0] == 'open_monitor']
+
+    def test_non_dualsense_high_channel_default_stays_two_channel_without_reopen(
+            self):
+        for channels in (4, 6):
+            for sink in ('ds-sink', None):
+                eng = self._engine()
+                eng._sink = sink
+                backend = _PlanMonitorBackend(
+                    default_sink='hdmi-sink',
+                    sinks=['hdmi-sink', 'ds-sink'],
+                    channel_map={'hdmi-sink': channels, 'ds-sink': 4})
+                eng._backend = backend
+                self.assertTrue(eng._try_open_monitor(force=True))
+                self.assertEqual(eng._tap_channels, 2)
+                self.assertEqual(len(backend.taps), 1)
+                for _ in range(3):
+                    eng._refresh_tap_if_needed()
+                self.assertEqual(len(self._open_calls(backend)), 1)
+                self.assertEqual(len(backend.taps), 1)
+                self.assertEqual(eng._tap_channels, 2)
+
+    def test_sink_none_with_dualsense_looking_default_does_not_loop(self):
+        eng = self._engine()
+        eng._sink = None
+        backend = _PlanMonitorBackend(
+            default_sink='dualsense-usb',
+            sinks=['dualsense-usb'],
+            channel_map={'dualsense-usb': 4})
+        eng._backend = backend
+        self.assertTrue(eng._try_open_monitor(force=True))
+        self.assertEqual(eng._tap_channels, 4)
+        self.assertEqual(len(backend.taps), 1)
+        for _ in range(3):
+            eng._refresh_tap_if_needed()
+        self.assertEqual(len(self._open_calls(backend)), 1)
+        self.assertEqual(eng._tap_channels, 4)
+
+    def test_default_sink_switches_builtin_dualsense_builtin(self):
+        eng = self._engine()
+        eng._sink = 'ds-sink'
+        backend = _PlanMonitorBackend(
+            default_sink='builtin-sink',
+            sinks=['builtin-sink', 'ds-sink'],
+            channel_map={'builtin-sink': 2, 'ds-sink': 4})
+        eng._backend = backend
+        self.assertTrue(eng._try_open_monitor(force=True))
+        self.assertEqual([t.channels for t in backend.taps], [2])
+        self.assertEqual(eng._default_sink, 'builtin-sink')
+
+        backend.default_sink_value = 'ds-sink'
+        eng._refresh_tap_if_needed()
+        self.assertEqual([t.channels for t in backend.taps], [2, 4])
+        self.assertEqual(eng._tap_channels, 4)
+        self.assertEqual(eng._default_sink, 'ds-sink')
+
+        backend.default_sink_value = 'builtin-sink'
+        eng._refresh_tap_if_needed()
+        self.assertEqual([t.channels for t in backend.taps], [2, 4, 2])
+        self.assertEqual(eng._tap_channels, 2)
+        self.assertEqual(eng._default_sink, 'builtin-sink')
+
+
 class EngineDefaultSinkTests(unittest.TestCase):
     def _engine(self):
         tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
