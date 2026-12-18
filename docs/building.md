@@ -218,23 +218,26 @@ sudo tools/setup_root.sh            # 加载模块、安装 udev/systemd 配置�
 sudo tools/setup_root.sh --uninstall
 ```
 
-桌面用户识别顺序：`SUDO_USER`（非 root）> `PKEXEC_UID` 对应用户 > `SUDO_UID` 对应用户 > `DS5_USER` 环境变量。若无法确定有效用户（例如直接以 root 登录且未设置 `DS5_USER`），脚本报错退出；用户名还要求不以 `-` 或数字开头、只含 `A-Za-z0-9._-`，且 UID 不能为 0。因此应通过 `sudo`（从桌面用户）或 `pkexec` 调用；仅在直接以 root 运行时用 `DS5_USER=用户名` 指定目标用户。
+桌面用户识别顺序：`SUDO_USER`（非 root）> `PKEXEC_UID` 对应用户 > `SUDO_UID` 对应用户 > `DS5_USER` 环境变量。若无法确定有效用户（例如直接以 root 登录且未设置 `DS5_USER`），脚本报错退出；用户名还要求不以 `-` 或数字开头、只含 `A-Za-z0-9._-`，且 UID 必须 >= 1000（拒绝 root 与系统账号），并通过 `getent passwd`（或 `/etc/passwd`）拒绝 `nologin`/`false` 等非登录 shell 的系统账号。因此应通过 `sudo`（从桌面用户）或 `pkexec` 调用；仅在直接以 root 运行时用 `DS5_USER=用户名` 指定目标用户。
 
 安装流程：
 
-1. 检查 `modprobe`；`modprobe vhci-hcd` 失败则退出（Debian/Ubuntu 提示安装 `linux-modules-extra-$(uname -r)`）；`modprobe hid_playstation` 失败仅警告。
-2. 写入 `/etc/modules-load.d/dualsense-linux.conf`（`vhci-hcd`、`hid_playstation`），开机自动加载。
-3. 安装 `/usr/local/libexec/dualsense-linux-perms.sh`（755）：遍历 `/sys/devices/platform/vhci_hcd.*/attach` 与 `detach`，将其 `chown` 给桌面用户并 `chmod 600`（不再使用 666）；同时检查旧版遗留的 `/sys/bus/hid/drivers/{playstation,hid-generic}/{bind,unbind}`，若存在则恢复为 root 所有、`chmod 200`。脚本立即执行一次以修复权限。
-4. 写入 `/etc/udev/rules.d/60-dualsense-linux-perms.rules`：
-   - `vhci_hcd`/`hid_playstation` 模块加载及 HID `add`/`bind` 事件重新运行权限脚本；
-   - 对 `hidraw` 与 `input` 子系统按父设备名匹配 `*054C:0CE6*` 与 `*054C:0DF2*`（覆盖 USB 与蓝牙、DualSense 与 DualSense Edge），设置 `MODE="0660", TAG+="uaccess"`。
+1. 检查 `modprobe`；`modprobe vhci-hcd` 失败则退出（Debian/Ubuntu 提示安装 `linux-modules-extra-$(uname -r)`）；`modprobe hid_playstation` 与 `modprobe hid_generic` 失败仅警告（后者是蓝牙桥接切换物理手柄到 hid-generic 所需）。
+2. 写入 `/etc/modules-load.d/dualsense-linux.conf`（`vhci-hcd`、`hid_playstation`、`hid_generic`），开机自动加载。
+3. 安装 `/usr/local/libexec/dualsense-linux-perms.sh`（755）：遍历 `/sys/devices/platform/vhci_hcd.*/attach` 与 `detach`，将其 `chown` 给桌面用户并 `chmod 600`（不再使用 666）；同时检查旧版遗留的 `/sys/bus/hid/drivers/{playstation,hid-generic}/{bind,unbind}` 与 `/sys/module/hid/parameters/ignore_special_drivers`，若存在则恢复为 root 所有、`chmod 200`/`600`（全局 HID 驱动属性始终 root-only）。脚本立即执行一次以修复权限。
+4. 安装严格 root helper `/usr/local/libexec/dualsense-linux-hid-driver`（`root:root`、755）及 sudoers 规则 `/etc/sudoers.d/dualsense-linux-hid-driver`（`TARGET_USER ALL=(root) NOPASSWD: /usr/local/libexec/dualsense-linux-hid-driver *`，存在 `visudo` 时先校验）。helper 仅接受 `switch <hid_id> generic|playstation`，校验 `hid_id` 与设备 `uevent` 的 `HID_ID`，临时设置并在退出时恢复 `ignore_special_drivers`，失败时回滚绑定（playstation 绑定失败回绑 hid-generic）；不会把全局 HID `bind`/`unbind` 暴露给用户。
+5. 写入 `/etc/udev/rules.d/60-dualsense-linux-perms.rules`（当前版本标记 `version=4`）：
+   - `vhci_hcd`/`hid`/`hid_playstation`/`hid_generic` 模块加载及 HID `add`/`bind` 事件重新运行权限脚本；
+   - 对 `input/event*` 按父设备名匹配 `*054C:0CE6*`/`*054C:0DF2*` 设置 `ENV{LIBINPUT_IGNORE_DEVICE}="1"`（USB 与蓝牙均生效，hidraw/js 不受影响）；
+   - USB/虚拟 USB（`0003:`）的 `hidraw` 与 `input` 节点设置 `MODE="0660", TAG+="uaccess"`；
+   - 蓝牙（`0005:`）的 `hidraw` 与 `input` 节点仅设置 `OWNER="TARGET_USER", MODE="0600"`（不带 `uaccess`），使桥接可临时 `chmod 000` 隐藏并在停止时恢复；
    - 若存在 `udevadm`，执行 `udevadm control --reload-rules`、对 `hidraw`/`input` 触发 `change` 事件并 `settle`。
-5. 若检测到 systemd（`/run/systemd/system` 存在且 `systemctl` 可用），写入并启用 `dualsense-linux-perms.service`（`Type=oneshot`，`ExecStart=/usr/local/libexec/dualsense-linux-perms.sh`，`RemainAfterExit=yes`，`WantedBy=multi-user.target`），并 `daemon-reload`、`enable`、`restart`。无 systemd 时给出警告，不安装开机服务。
-6. 脚本可重复运行以修复权限属性；不会自动安装任何软件包或下载内容。
+6. 若检测到 systemd（`/run/systemd/system` 存在且 `systemctl` 可用），写入并启用 `dualsense-linux-perms.service`（`Type=oneshot`，`ExecStart=/usr/local/libexec/dualsense-linux-perms.sh`，`RemainAfterExit=yes`，`WantedBy=multi-user.target`），并 `daemon-reload`、`enable`、`restart`。无 systemd 时给出警告，不安装开机服务。
+7. 脚本可重复运行以修复权限属性；不会自动安装任何软件包或下载内容。
 
 `--uninstall` 行为：
 
 - 若检测到 systemd，先 `systemctl disable --now dualsense-linux-perms.service` 并 `daemon-reload`；
-- 删除 `/etc/systemd/system/dualsense-linux-perms.service`、`/etc/udev/rules.d/60-dualsense-linux-perms.rules`、`/usr/local/libexec/dualsense-linux-perms.sh`、`/etc/modules-load.d/dualsense-linux.conf`；
-- 将 `vhci_hcd.*/{attach,detach}` 恢复为 `root` 所有、`chmod 200`（内核默认仅 root 可写），并把旧版遗留的 HID 驱动 `bind`/`unbind` 权限恢复为 root-only；若存在 `udevadm` 则重载规则、对 `hidraw`/`input` 触发 `change` 并 `settle`；
+- 删除 `/etc/systemd/system/dualsense-linux-perms.service`、`/etc/udev/rules.d/60-dualsense-linux-perms.rules`、`/usr/local/libexec/dualsense-linux-perms.sh`、`/usr/local/libexec/dualsense-linux-hid-driver`、`/etc/sudoers.d/dualsense-linux-hid-driver`、`/etc/modules-load.d/dualsense-linux.conf`；
+- 将 `vhci_hcd.*/{attach,detach}` 恢复为 `root` 所有、`chmod 200`（内核默认仅 root 可写），并把旧版遗留的 HID 驱动 `bind`/`unbind` 与 `ignore_special_drivers` 权限恢复为 root-only；若存在 `udevadm` 则重载规则、对 `hidraw`/`input` 触发 `change` 并 `settle`；
 - 不会执行 `rmmod` 卸载内核模块，也不会删除用户目录中的配置或应用文件（这些由 `install.sh --uninstall` 清理）。

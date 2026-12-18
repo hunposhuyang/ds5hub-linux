@@ -131,7 +131,7 @@ DS5_PYTHON=/usr/bin/python3 ./ds5ui
 
 ## 手动运行与 root 初始化
 
-首次使用前需运行 root 初始化（加载 `vhci-hcd`/`hid_playstation`、安装 udev 规则与 vhci 权限配置）：
+首次使用前需运行 root 初始化（加载 `vhci-hcd`/`hid_playstation`/`hid_generic`、安装 udev 规则、权限 helper 与严格 HID 驱动 helper/sudoers）：
 
 ```sh
 sudo tools/setup_root.sh
