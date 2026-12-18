@@ -1086,6 +1086,9 @@ def pulse_sink_channels(sink_name, default=2):
 # MonitorTap
 # ---------------------------------------------------------------------------
 
+DEFAULT_4CH_CHANNEL_MAP = 'front-left,front-right,rear-left,rear-right'
+
+
 class MonitorTap:
     """Capture system/game monitor audio via parec (with pw-cat fallback)."""
 
@@ -1093,7 +1096,7 @@ class MonitorTap:
     # different channel order (FR lands on ch2, RL on ch3, RR is dropped),
     # which breaks ch0/1 isolation from the haptic channels.
     DEFAULT_CHANNEL_MAPS = {
-        4: 'front-left,front-right,rear-left,rear-right',
+        4: DEFAULT_4CH_CHANNEL_MAP,
     }
     _PW_CHANNEL_NAMES = {
         'front-left': 'FL', 'front-right': 'FR', 'front-center': 'FC',

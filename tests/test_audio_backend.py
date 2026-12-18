@@ -383,7 +383,8 @@ class PulseBackendTests(unittest.TestCase):
             self.assertIs(self.backend.open_monitor('ds-sink'), tap)
         ctor.assert_called_once_with(
             source='ds-sink.monitor', channels=4, backend='parec',
-            fallback=False)
+            fallback=False,
+            channel_map='front-left,front-right,rear-left,rear-right')
         tap.start.assert_called_once_with()
 
         tap2 = mock.Mock()
@@ -397,6 +398,31 @@ class PulseBackendTests(unittest.TestCase):
         ctor.assert_called_once_with(
             source='desk-sink.monitor', channels=2, backend='parec',
             fallback=False)
+
+    def test_open_monitor_refuses_two_channel_downmix_for_dualsense_sink(self):
+        with mock.patch.object(audio, 'MonitorTap') as ctor, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='ds-sink'), \
+                mock.patch.object(self.backend, 'sink_channels',
+                                  return_value=2):
+            with self.assertRaises(AudioError) as ctx:
+                self.backend.open_monitor('ds-sink')
+        ctor.assert_not_called()
+        self.assertIn('4 声道', str(ctx.exception))
+
+    def test_open_monitor_four_channel_failure_does_not_retry_two_channel(self):
+        tap = mock.Mock()
+        tap.start.side_effect = AudioError('parec 4ch failed')
+        with mock.patch.object(audio, 'MonitorTap',
+                               return_value=tap) as ctor, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='ds-sink'), \
+                mock.patch.object(self.backend, 'sink_channels',
+                                  return_value=4):
+            with self.assertRaises(AudioError):
+                self.backend.open_monitor('ds-sink')
+        ctor.assert_called_once()
+        tap.start.assert_called_once()
 
     def test_list_sinks_and_set_default_sink_use_pactl(self):
         calls = []
@@ -436,12 +462,37 @@ class PulseBackendTests(unittest.TestCase):
     def test_create_virtual_sink_delegates_to_pulse_helper(self):
         handle = mock.Mock()
         with mock.patch.object(audio, 'create_pulse_null_sink',
-                               return_value=handle) as create:
+                               return_value=handle) as create, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='desk-sink'):
             got = self.backend.create_virtual_sink(
                 'ds5-mic-dn', description='desc', channels=2)
         self.assertIs(got, handle)
         create.assert_called_once_with(
             'ds5-mic-dn', description='desc', channels=2)
+
+    def test_create_virtual_sink_restores_default_sink_after_null_switch(self):
+        handle = mock.Mock()
+        with mock.patch.object(audio, 'create_pulse_null_sink',
+                               return_value=handle), \
+                mock.patch.object(self.backend, 'default_sink',
+                                  side_effect=['desk-sink', 'ds5-mic-dn']), \
+                mock.patch.object(self.backend, 'set_default_sink',
+                                  return_value=True) as setdef:
+            got = self.backend.create_virtual_sink(
+                'ds5-mic-dn', description='desc', channels=2)
+        self.assertIs(got, handle)
+        setdef.assert_called_once_with('desk-sink')
+
+    def test_create_virtual_sink_leaves_default_sink_when_not_switched(self):
+        handle = mock.Mock()
+        with mock.patch.object(audio, 'create_pulse_null_sink',
+                               return_value=handle), \
+                mock.patch.object(self.backend, 'default_sink',
+                                  side_effect=['desk-sink', 'desk-sink']), \
+                mock.patch.object(self.backend, 'set_default_sink') as setdef:
+            self.backend.create_virtual_sink('ds5-mic-dn')
+        setdef.assert_not_called()
 
 
 class PipeWireBackendTests(unittest.TestCase):
@@ -468,6 +519,18 @@ class PipeWireBackendTests(unittest.TestCase):
             handle.close()
             handle.close()
         destroy.assert_called_once_with(88)
+
+    def test_create_virtual_sink_restores_default_sink_after_native_switch(self):
+        backend = self._backend()
+        handle = audio.PipeWireVirtualSink('ds5-mic-dn', 88)
+        with mock.patch.object(audio, 'create_null_sink', return_value=88), \
+                mock.patch.object(backend, 'default_sink',
+                                  side_effect=['desk-sink', 'ds5-mic-dn']), \
+                mock.patch.object(backend, 'set_default_sink',
+                                  return_value=True) as setdef:
+            got = backend.create_virtual_sink('ds5-mic-dn')
+        self.assertIs(got.name, 'ds5-mic-dn')
+        setdef.assert_called_once_with('desk-sink')
 
     def test_monitor_unsupported_reports_reason(self):
         backend = self._backend()

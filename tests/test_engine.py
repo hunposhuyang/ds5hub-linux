@@ -66,6 +66,32 @@ class EngineRoutingTests(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(buf[:, 2]))), 0.0)
         self.assertGreater(float(np.max(np.abs(buf[:, 3]))), 0.0)
 
+    def test_dsp_receives_only_front_channels_from_four_channel_monitor(self):
+        class RecordingDsp:
+            def __init__(self):
+                self.calls = []
+
+            def process(self, left, right):
+                self.calls.append((np.array(left, copy=True),
+                                   np.array(right, copy=True)))
+                return left, right
+
+        eng = self._engine({'haptics_enabled': True})
+        dsp = RecordingDsp()
+        eng._engine = dsp
+        block = np.zeros((HOP, 4), dtype=np.float32)
+        block[:, 0] = 0.25
+        block[:, 1] = -0.5
+        block[:, 2] = 0.9
+        block[:, 3] = -0.99
+        eng._process_block(block)
+        left, right = dsp.calls[0]
+        np.testing.assert_allclose(left, 0.25, rtol=0, atol=0)
+        np.testing.assert_allclose(right, -0.5, rtol=0, atol=0)
+        # The large rear-channel injection never reaches the DSP or output.
+        np.testing.assert_allclose(eng._out.buf[:, 2], 0.25, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(eng._out.buf[:, 3], -0.5, rtol=0, atol=1e-6)
+
     def test_legacy_config_key_is_ignored_on_load(self):
         tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
         try:
@@ -643,6 +669,28 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         out.close.assert_not_called()
         self.assertIn(('open_output', self._card(), 'ds-sink'), backend.calls)
         self.assertIn(('open_monitor', 'ds-sink'), backend.calls)
+
+    def test_four_channel_monitor_error_disables_monitor_without_fallback(self):
+        eng = self._engine()
+        out = _FakeOut()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(
+            out=out, default_sink='ds-sink',
+            sinks=['builtin-sink', 'ds-sink'],
+            monitor_error=audio.AudioError(
+                '无法以 4 声道采集系统监听 ds-sink（检测到 2 声道）'))
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[self._card()]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertTrue(eng._open_audio(self._dev()))
+        self.assertIs(eng._out, out)
+        self.assertTrue(eng.status['audio'])
+        self.assertFalse(eng.status['monitor'])
+        self.assertIn('4 声道', eng.status['monitor_error'])
+        self.assertGreater(eng._monitor_retry_at, time.monotonic())
+        self.assertEqual(
+            len([c for c in backend.calls if c[0] == 'open_monitor']), 1)
 
     def test_monitor_capability_unavailable_is_nonfatal(self):
         eng = self._engine()

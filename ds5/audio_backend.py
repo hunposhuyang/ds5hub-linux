@@ -128,23 +128,61 @@ class PulseBackend(AudioBackend):
         default = self.default_sink()
         if not default:
             raise AudioError('无法确定默认输出 sink（系统音频监听不可用）')
-        if sink and default == sink:
-            channels = 4 if self.sink_channels(sink) >= 4 else 2
-            source = sink + '.monitor'
+        target_is_dualsense = bool(sink and default == sink)
+        if target_is_dualsense:
+            target = sink
+        else:
+            target = default
+            try:
+                target_is_dualsense = audio_mod._looks_like_dualsense(target)
+            except Exception:
+                target_is_dualsense = False
+        source = target + '.monitor'
+        try:
+            detected = int(self.sink_channels(target))
+        except Exception:
+            detected = 0
+        if detected >= 4 or target_is_dualsense:
+            # A >=4-channel sink must be captured as 4ch with an explicit
+            # channel map; a 2ch capture would downmix haptic channels into
+            # FL/FR and feed them back into the DSP.
+            if detected < 4:
+                raise AudioError(
+                    f'无法以 4 声道采集系统监听 {target}'
+                    f'（检测到 {detected} 声道，拒绝 2 声道下混）')
+            channels = 4
+            channel_map = audio_mod.DEFAULT_4CH_CHANNEL_MAP
         else:
             channels = 2
-            source = default + '.monitor'
-        tap = audio_mod.MonitorTap(
+            channel_map = None
+        kwargs = dict(
             source=source, channels=channels, backend='parec', fallback=False)
+        if channel_map is not None:
+            kwargs['channel_map'] = channel_map
+        tap = audio_mod.MonitorTap(**kwargs)
         tap.start()
         return tap
+
+    def _restore_default_sink_after_null_sink(self, previous, name):
+        if not previous or not name or previous == name:
+            return False
+        try:
+            if (self.default_sink() or '') != name:
+                return False
+        except Exception:
+            return False
+        return self.set_default_sink(previous)
 
     def create_virtual_sink(self, name, description=None, channels=2):
         cap = self.probe.capability('virtual_mic')
         if not cap.ok:
             raise AudioError(cap.reason or '虚拟麦克风不可用')
         try:
-            return audio_mod.create_pulse_null_sink(
+            previous = self.default_sink() or ''
+        except Exception:
+            previous = ''
+        try:
+            handle = audio_mod.create_pulse_null_sink(
                 name, description=description, channels=channels)
         except Exception as exc:
             # pipewire-pulse may reject module-null-sink in unusual setups;
@@ -155,11 +193,17 @@ class PulseBackend(AudioBackend):
                 try:
                     node_id = audio_mod.create_null_sink(
                         name, description=description, channels=channels)
-                    return audio_mod.PipeWireVirtualSink(name, node_id)
+                    handle = audio_mod.PipeWireVirtualSink(name, node_id)
                 except Exception as fallback_exc:
                     raise AudioError(
                         f'{exc}; PipeWire 原生回退失败: {fallback_exc}') from fallback_exc
-            raise
+            else:
+                raise
+        try:
+            self._restore_default_sink_after_null_sink(previous, name)
+        except Exception:
+            pass
+        return handle
 
     def sink_volume(self, sink_name):
         return audio_mod.sink_volume(sink_name)
@@ -254,9 +298,19 @@ class PipeWireBackend(AudioBackend):
         cap = self.probe.capability('virtual_mic')
         if not cap.ok:
             raise AudioError(cap.reason or '虚拟麦克风不可用')
+        try:
+            previous = self.default_sink() or ''
+        except Exception:
+            previous = ''
         node_id = audio_mod.create_null_sink(
             name, description=description, channels=channels,
             confirm_sink=False)
+        try:
+            if (previous and previous != name
+                    and (self.default_sink() or '') == name):
+                self.set_default_sink(previous)
+        except Exception:
+            pass
         return audio_mod.PipeWireVirtualSink(name, node_id)
 
     def sink_volume(self, sink_name):

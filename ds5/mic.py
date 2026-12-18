@@ -23,7 +23,9 @@ from .audio import (
     destroy_pw_node,
     find_dualsense_source,
     host_env,
+    pactl_default_sink,
     pw_cat_supports_raw,
+    set_pulse_default_sink,
 )
 from .rnnoise import (
     RNNoiseDenoise,
@@ -513,6 +515,43 @@ class MicBridge:
             return self.denoise.rnnoise_available
 
     # -- process setup -----------------------------------------------------
+    def _default_sink(self):
+        backend = self._backend
+        if backend is not None:
+            fn = getattr(backend, 'default_sink', None)
+            if not callable(fn):
+                return ''
+            try:
+                return fn() or ''
+            except Exception:
+                return ''
+        try:
+            return pactl_default_sink() or ''
+        except Exception:
+            return ''
+
+    def _set_default_sink(self, name):
+        backend = self._backend
+        if backend is not None:
+            fn = getattr(backend, 'set_default_sink', None)
+            if not callable(fn):
+                return False
+            try:
+                return bool(fn(name))
+            except Exception:
+                return False
+        try:
+            return bool(set_pulse_default_sink(name))
+        except Exception:
+            return False
+
+    def _restore_default_sink(self, previous):
+        if not previous or previous == self.sink_name:
+            return False
+        if self._default_sink() != self.sink_name:
+            return False
+        return self._set_default_sink(previous)
+
     def _spawn_capture(self, source, env=None):
         mode = self.capture_backend
         backend_obj = self._backend
@@ -633,6 +672,7 @@ class MicBridge:
             play = None
             cap = None
             try:
+                previous_default = self._default_sink()
                 if self._backend is not None:
                     sink_handle = self._backend.create_virtual_sink(
                         self.sink_name,
@@ -646,6 +686,12 @@ class MicBridge:
                         description='DualSense denoised microphone',
                         channels=2)
                     self._sink_node_id = node_id
+                try:
+                    # module-switch-on-connect may make the new null sink
+                    # the default; restore the user's previous default.
+                    self._restore_default_sink(previous_default)
+                except Exception:
+                    pass
                 play = self._spawn_playback(self.sink_name)
                 self._play = play
                 cap, backend = self._spawn_capture(source)

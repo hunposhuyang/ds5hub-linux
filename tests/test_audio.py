@@ -278,6 +278,39 @@ class MonitorTapTests(unittest.TestCase):
                 except Exception:
                     pass
 
+    def test_four_channel_monitor_keeps_channel_order(self):
+        rfd, wfd = os.pipe()
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+        frames = np.array([
+            [0.1, 0.2, 0.3, 0.4],
+            [0.5, 0.6, 0.7, 0.8],
+        ], dtype='<f4')
+        os.write(wfd, frames.tobytes())
+
+        class FakeProc:
+            stdout = read_file
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tap = MonitorTap(source='ds.monitor', channels=4)
+        with mock.patch.object(audio.subprocess, 'Popen', return_value=FakeProc()):
+            tap.start()
+            try:
+                got = tap.read(2, timeout=0.5)
+            finally:
+                tap.close()
+                os.close(wfd)
+                read_file.close()
+        self.assertEqual(got.shape, (2, 4))
+        np.testing.assert_allclose(got, frames)
+
     def test_read_without_start_raises(self):
         tap = MonitorTap(source='fake.monitor')
         with self.assertRaises(AudioError):
@@ -921,6 +954,31 @@ class PwOutBackendTests(unittest.TestCase):
                                   side_effect=FileNotFoundError('pacat')):
             with self.assertRaises(AudioError):
                 audio.PwOut('dualsense-sink').open()
+
+
+class PulseSinkHelpersTests(unittest.TestCase):
+    def test_list_pulse_sinks_parses_short_listing(self):
+        calls = []
+
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            calls.append(list(cmd))
+            if cmd == ['pactl', 'list', 'short', 'sinks']:
+                return (0, '1\tbuiltin\tPipeWire\ts16le 2ch\tRUNNING\n'
+                           '2\tds5-mic-dn\tPipeWire\ts16le 2ch\tIDLE\n', '')
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            self.assertEqual(audio.list_pulse_sinks(),
+                             ['builtin', 'ds5-mic-dn'])
+        self.assertIn(['pactl', 'list', 'short', 'sinks'], calls)
+
+    def test_set_pulse_default_sink_uses_pactl(self):
+        with mock.patch.object(audio, '_run_cmd',
+                               return_value=(0, '', '')) as run:
+            self.assertTrue(audio.set_pulse_default_sink('builtin'))
+            self.assertFalse(audio.set_pulse_default_sink(''))
+        run.assert_called_once_with(
+            ['pactl', 'set-default-sink', 'builtin'], timeout=2.0)
 
 
 @unittest.skipUnless(LIVE_CARD is not None, 'DualSense ALSA card not connected')
