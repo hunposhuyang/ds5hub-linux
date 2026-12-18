@@ -131,6 +131,8 @@ class Engine:
         self._restore_deadline = 0.0
         self._restore_prior = ''
         self._restore_armed_key = None
+        self._manual_dualsense_default = False
+        self._bridge_cleanup_retry = None
         self._mic_default_sink_check_at = 0.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
@@ -277,6 +279,31 @@ class Engine:
         except Exception:
             self.status['bridge_cleanup_errors'] = []
 
+    def _bridge_has_cleanup_issues(self, bridge):
+        if bridge is None:
+            return False
+        if getattr(bridge, 'driver_state', None) == 'restore_failed':
+            return True
+        if getattr(bridge, 'cleanup_errors', None):
+            return True
+        if getattr(bridge, 'hidden_modes', None):
+            return True
+        return False
+
+    def _retry_bridge_cleanup_locked(self):
+        b = self._bridge_cleanup_retry
+        if b is None:
+            return
+        try:
+            b.stop()
+        except Exception as exc:
+            self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
+        else:
+            self._merge_bridge_error(getattr(b, 'error', None))
+        self._capture_bridge_diagnostics(b)
+        if not self._bridge_has_cleanup_issues(b):
+            self._bridge_cleanup_retry = None
+
     def _stop_bridge_locked(self):
         b = self._bridge
         self._bridge = None
@@ -289,6 +316,10 @@ class Engine:
             else:
                 self._merge_bridge_error(getattr(b, 'error', None))
             self._capture_bridge_diagnostics(b)
+            if self._bridge_has_cleanup_issues(b):
+                self._bridge_cleanup_retry = b
+            elif self._bridge_cleanup_retry is b:
+                self._bridge_cleanup_retry = None
         self.status['bridge'] = 'off'
 
     def stop(self):
@@ -325,6 +356,7 @@ class Engine:
         with self._bridge_lock:
             if self._bridge is not None:
                 self._stop_bridge_locked()
+            self._retry_bridge_cleanup_locked()
         self._stop_event_server()
         self._release_lock()
 
@@ -348,6 +380,7 @@ class Engine:
         with self._bridge_lock:
             if not self.running.is_set():
                 return
+            self._retry_bridge_cleanup_locked()
             want = self._bridge_auto_on()
             usb_phys = any(d.bus == 'usb' and not d.virtual
                            for d in enumerate_devices())
@@ -638,6 +671,13 @@ class Engine:
         if self._restore_armed_key == key:
             return
         self._restore_armed_key = key
+        if self._manual_dualsense_default:
+            # The user already chose DualSense explicitly; reconnecting a
+            # device must not override that choice with an old baseline.
+            self._restore_prior = ''
+            self._restore_pending = False
+            self._restore_deadline = 0.0
+            return
         prior = self._prior_default_sink
         if (not prior or self._is_virtual_mic_sink(prior)
                 or self._default_sink_is_dualsense(prior)):
@@ -704,6 +744,7 @@ class Engine:
             return self._handle_virtual_mic_default(current, backend)
         if not self._default_sink_is_dualsense(current):
             self._prior_default_sink = current
+            self._manual_dualsense_default = False
             self.status['default_sink_is_dualsense'] = False
             self.status['default_sink_warning'] = None
             self.status['default_sink_restored'] = False
@@ -724,6 +765,7 @@ class Engine:
                     if self._set_backend_default_sink(backend, prior):
                         self._clear_restore_pending()
                         self._prior_default_sink = prior
+                        self._manual_dualsense_default = False
                         self.status['default_sink'] = prior
                         self.status['default_sink_is_dualsense'] = False
                         self.status['default_sink_warning'] = None
@@ -732,6 +774,10 @@ class Engine:
                         return prior
             # One-shot restore: never retry on this device instance.
             self._clear_restore_pending()
+        # Whether the user selected DualSense deliberately or a one-shot
+        # restore failed, remember the choice so device reconnect/teardown
+        # will not override it with an older baseline.
+        self._manual_dualsense_default = True
         self.status['default_sink_restored'] = False
         target = self._pick_switch_default_sink(backend)
         self.status['can_switch_default_sink'] = bool(target)
@@ -753,8 +799,9 @@ class Engine:
         if not target or not self._set_backend_default_sink(backend, target):
             return None
         self._clear_restore_pending()
-        self._prior_default_sink = target
+        self._prior_default_sink = '' if self._default_sink_is_dualsense(target) else target
         is_dualsense = self._default_sink_is_dualsense(target)
+        self._manual_dualsense_default = is_dualsense
         self.status['default_sink'] = target
         self.status['default_sink_is_dualsense'] = is_dualsense
         self.status['default_sink_warning'] = (

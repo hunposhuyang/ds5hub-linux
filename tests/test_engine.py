@@ -403,6 +403,47 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertEqual(eng.status['bridge_cleanup_errors'],
                          ['恢复 playstation 驱动失败: 权限不足'])
 
+    def test_failed_bridge_cleanup_is_retained_and_retried(self):
+        eng = Engine(self._config({'mic_denoise': False}), manage_bridge=True)
+        eng.running.set()
+
+        class CleanupRetryBridge:
+            error = 'cleanup failed'
+            driver_state = 'restore_failed'
+            driver_error = 'restore failed'
+            cleanup_errors = ['restore failed']
+            hidden_modes = {'/dev/input/event9': 0o600}
+            running = True
+
+            def __init__(self):
+                self.stop_calls = 0
+
+            def stop(self):
+                self.stop_calls += 1
+                self.running = False
+                if self.stop_calls >= 2:
+                    self.error = None
+                    self.driver_state = 'restored'
+                    self.driver_error = None
+                    self.cleanup_errors = []
+                    self.hidden_modes = {}
+
+        bridge = CleanupRetryBridge()
+        eng._bridge = bridge
+        eng._stop_bridge_locked()
+        self.assertEqual(bridge.stop_calls, 1)
+        self.assertIs(eng._bridge_cleanup_retry, bridge)
+        self.assertEqual(eng.status['bridge_driver_state'], 'restore_failed')
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device',
+                                  return_value=None):
+            eng._bridge_step()
+        self.assertEqual(bridge.stop_calls, 2)
+        self.assertIsNone(eng._bridge_cleanup_retry)
+        self.assertEqual(eng.status['bridge_driver_state'], 'restored')
+        self.assertEqual(eng.status['bridge_cleanup_errors'], [])
+
     def test_bridge_start_failure_merges_original_and_cleanup_errors(self):
         eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
                      manage_bridge=True)
@@ -1050,6 +1091,28 @@ class EngineDefaultSinkTests(unittest.TestCase):
         self.assertTrue(eng.status['default_sink_is_dualsense'])
         self.assertIsNotNone(eng.status['default_sink_warning'])
         self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_manual_dualsense_selection_survives_teardown_and_reconnect(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        # User deliberately chooses DualSense after the automatic restore.
+        backend.default_sink_value = 'ds-sink'
+        eng._observe_default_sink()
+        self.assertTrue(eng._manual_dualsense_default)
+        backend.calls.clear()
+        # Full teardown + reopen (e.g. device reconnect) must not re-arm the
+        # old baseline restore and override the user's choice.
+        eng._teardown_pipeline()
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        self.assertFalse(any(c[0] == 'set_default_sink'
+                             for c in backend.calls))
+        self.assertTrue(eng.status['default_sink_is_dualsense'])
+        self.assertIsNotNone(eng.status['default_sink_warning'])
 
     def test_failed_automatic_restore_warns_and_keeps_switch_available(self):
         eng = self._engine()
