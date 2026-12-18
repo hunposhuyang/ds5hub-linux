@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -174,27 +175,268 @@ class SetupRootPermissionTests(AppImageTestCase):
     def _script(self):
         return (ROOT / 'tools' / 'setup_root.sh').read_text(encoding='utf-8')
 
-    def test_helper_grants_only_playstation_and_hid_generic_attrs(self):
+    def _hid_helper_source(self):
+        text = self._script()
+        start = text.index("cat > \"$helper_hid_tmp\" <<'EOS'")
+        end = text.index('\nEOS\n', start)
+        block = text[start:end]
+        return block.split('\n', 1)[1]
+
+    def _helper_script(self, sysroot):
+        source = self._hid_helper_source()
+        source = source.replace('/sys/', str(sysroot) + '/')
+        source = source.replace('[ "$(id -u)" -eq 0 ]', '[ 0 -eq 0 ]')
+        path = self.root / 'dualsense-linux-hid-driver-test'
+        path.write_text(source, encoding='utf-8')
+        path.chmod(0o755)
+        return path
+
+    def _run_helper(self, sysroot, *args):
+        helper = self._helper_script(sysroot)
+        return subprocess.run(
+            [str(helper), *args], capture_output=True, text=True)
+
+    def _make_fake_hid_sysfs(self, tmp, *, bound='playstation',
+                             hid_id='0005:054C:0CE6.0001',
+                             uevent_id='0005:0000054C:00000CE6',
+                             param_value='0\n'):
+        sysroot = Path(tmp) / 'sys'
+        bus_dev = sysroot / 'bus/hid/devices' / hid_id
+        bus_dev.mkdir(parents=True)
+        if uevent_id is not None:
+            (bus_dev / 'uevent').write_text(
+                f'HID_ID={uevent_id}\nHID_NAME=DualSense\n')
+        drivers = sysroot / 'bus/hid/drivers'
+        for drv in ('playstation', 'hid-generic'):
+            (drivers / drv).mkdir(parents=True)
+            (drivers / drv / 'unbind').write_text('')
+            (drivers / drv / 'bind').write_text('')
+        if bound:
+            (drivers / bound / hid_id).symlink_to(bus_dev)
+        param = sysroot / 'module/hid/parameters/ignore_special_drivers'
+        param.parent.mkdir(parents=True)
+        if param_value is not None:
+            param.write_text(param_value)
+        return sysroot, bus_dev, drivers, param
+
+    def test_perms_helper_keeps_global_hid_attrs_root_only(self):
         text = self._script()
         for attr in (
                 '/sys/bus/hid/drivers/playstation/unbind',
                 '/sys/bus/hid/drivers/playstation/bind',
                 '/sys/bus/hid/drivers/hid-generic/unbind',
-                '/sys/bus/hid/drivers/hid-generic/bind'):
+                '/sys/bus/hid/drivers/hid-generic/bind',
+                '/sys/module/hid/parameters/ignore_special_drivers'):
             self.assertIn(attr, text)
         start = text.index("cat > \"$helper_tmp\" <<'EOS'")
         end = text.index('\nEOS\n', start)
         helper = text[start:end]
-        self.assertIn('chown -- "$TARGET_USER" "$f"', helper)
+        # Only the vhci attributes are chowned to the desktop user.
+        self.assertEqual(helper.count('chown -- "$TARGET_USER" "$f"'), 1)
+        self.assertIn('/sys/devices/platform/vhci_hcd.*/attach', helper)
+        self.assertIn('chown root:root "$f"', helper)
+        self.assertIn('chmod 200 "$f"', helper)
         self.assertIn('chmod 600 "$f"', helper)
-        self.assertNotIn('chmod 666', helper)
-        # Uninstall still returns driver attributes to root-only mode.
+        self.assertIn('ignore_special_drivers', helper)
+        self.assertNotIn('chmod 666', text)
+        # Install and uninstall both repair legacy HID ownership.
         self.assertIn('restore_legacy_hid_perms', text)
+        self.assertGreaterEqual(text.count('restore_legacy_hid_perms'), 3)
+
+    def test_installs_strict_helper_sudoers_and_uninstall_removes_them(self):
+        text = self._script()
+        self.assertIn(
+            'HID_DRIVER_HELPER=/usr/local/libexec/dualsense-linux-hid-driver',
+            text)
+        self.assertIn(
+            'SUDOERS_FILE=/etc/sudoers.d/dualsense-linux-hid-driver', text)
+        self.assertIn('helper_hid_tmp', text)
+        self.assertIn('chown root:root "$helper_hid_tmp"', text)
+        self.assertIn('chmod 755 "$helper_hid_tmp"', text)
+        self.assertIn(
+            '$TARGET_USER ALL=(root) NOPASSWD: '
+            '/usr/local/libexec/dualsense-linux-hid-driver *',
+            text)
+        self.assertIn('chown root:root "$sudoers_tmp"', text)
+        self.assertIn('chmod 440 "$sudoers_tmp"', text)
+        self.assertIn('visudo -cf', text)
+        self.assertIn('"$HID_DRIVER_HELPER"', text)
+        self.assertIn('"$SUDOERS_FILE"', text)
+        uninstall = text[text.index('uninstall() {'):text.index('if [ "${1:-}" = "--uninstall" ]')]
+        self.assertIn('"$HID_DRIVER_HELPER"', uninstall)
+        self.assertIn('"$SUDOERS_FILE"', uninstall)
+        self.assertIn('restore_legacy_hid_perms', uninstall)
+
+    def test_strict_helper_validates_arguments_and_has_no_eval(self):
+        source = self._hid_helper_source()
+        self.assertNotIn('eval', source)
+        self.assertIn('ignore_special_drivers', source)
+        self.assertIn('0005:0000054C:00000CE6', source)
+        self.assertIn('0005:0000054C:00000DF2', source)
+        self.assertIn('generic|playstation', source)
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(tmp)
+            for args, needle in (
+                    ((), 'usage:'),
+                    (('switch', '0005:054C:0CE6.0001'), 'usage:'),
+                    (('run', '0005:054C:0CE6.0001', 'generic'),
+                     'unsupported action'),
+                    (('switch', '0005:054C:0CE6.zz', 'generic'),
+                     'invalid hid_id'),
+                    (('switch', '0005:054C:0CE6.0001;id', 'generic'),
+                     'invalid hid_id'),
+                    (('switch', '0003:054C:0CE6.0001', 'generic'),
+                     'invalid hid_id'),
+                    (('switch', '0005:054C:0CE6.0001', 'other'),
+                     'invalid mode'),
+                    (('switch', '0005:054C:0CE6.9999', 'generic'),
+                     'not found')):
+                proc = self._run_helper(sysroot, *args)
+                self.assertNotEqual(proc.returncode, 0, args)
+                self.assertIn(needle, proc.stderr)
+            self.assertEqual(param.read_text().strip(), '0')
+            self.assertFalse(
+                (drivers / 'playstation/unbind').read_text().strip())
+        # Syntax check via /bin/sh -n on the generated script.
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = self._helper_script(Path(tmp) / 'sys')
+            proc = subprocess.run(['/bin/sh', '-n', str(helper)],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_helper_sets_param_during_generic_bind_and_restores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='playstation')
+            hid_id = '0005:054C:0CE6.0001'
+            bind = drivers / 'hid-generic/bind'
+            bind.unlink()
+            os.mkfifo(bind)
+            helper = self._helper_script(sysroot)
+            proc = subprocess.Popen(
+                [str(helper), 'switch', hid_id, 'generic'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            seen = None
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                seen = param.read_text().strip()
+                if seen == '1' or proc.poll() is not None:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(seen, '1')
+            with open(bind, 'r') as f:
+                written = f.read().strip()
+            _out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(written, hid_id)
+            self.assertEqual(param.read_text().strip(), '0')
+
+    def test_helper_switches_generic_restores_param_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='playstation')
+            hid_id = '0005:054C:0CE6.0001'
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'generic')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(param.read_text().strip(), '0')
+            self.assertEqual(
+                (drivers / 'playstation/unbind').read_text().strip(), hid_id)
+            self.assertEqual(
+                (drivers / 'hid-generic/bind').read_text().strip(), hid_id)
+            # Already on hid-generic: idempotent and parameter untouched.
+            (drivers / 'playstation' / hid_id).unlink()
+            (drivers / 'hid-generic' / hid_id).symlink_to(
+                sysroot / 'bus/hid/devices' / hid_id)
+            param.write_text('0\n')
+            for rel in ('playstation/unbind', 'hid-generic/bind'):
+                (drivers / rel).write_text('')
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'generic')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(param.read_text().strip(), '0')
+            self.assertEqual(
+                (drivers / 'hid-generic/bind').read_text(), '')
+            self.assertEqual(
+                (drivers / 'playstation/unbind').read_text(), '')
+
+    def test_helper_switch_playstation_and_preserves_param(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='hid-generic')
+            hid_id = '0005:054C:0CE6.0001'
+            param.write_text('1\n')
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'playstation')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(param.read_text().strip(), '1')
+            self.assertEqual(
+                (drivers / 'hid-generic/unbind').read_text().strip(), hid_id)
+            self.assertEqual(
+                (drivers / 'playstation/bind').read_text().strip(), hid_id)
+            # Already on playstation: idempotent success.
+            (drivers / 'hid-generic' / hid_id).unlink()
+            (drivers / 'playstation' / hid_id).symlink_to(
+                sysroot / 'bus/hid/devices' / hid_id)
+            (drivers / 'hid-generic/unbind').write_text('')
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'playstation')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_helper_bind_failure_restores_param_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='playstation')
+            hid_id = '0005:054C:0CE6.0001'
+            (drivers / 'hid-generic/bind').unlink()
+            (drivers / 'hid-generic/bind').mkdir()
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'generic')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('failed to write', proc.stderr)
+            self.assertEqual(param.read_text().strip(), '0')
+            self.assertEqual(
+                (drivers / 'playstation/bind').read_text().strip(), hid_id)
+
+    def test_helper_param_failures_are_reported_without_silent_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='playstation')
+            hid_id = '0005:054C:0CE6.0001'
+            # Unreadable parameter file (directory) fails before unbinding.
+            param.unlink()
+            param.mkdir()
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'generic')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('cannot read', proc.stderr)
+            self.assertEqual(
+                (drivers / 'playstation/unbind').read_text(), '')
+            # Read-only parameter file fails to write; playstation is rolled back.
+            param.rmdir()
+            param.write_text('0\n')
+            if os.geteuid() == 0:
+                self.skipTest('root bypasses chmod-based permission test')
+            param.chmod(0o400)
+            proc = self._run_helper(sysroot, 'switch', hid_id, 'generic')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('failed to write', proc.stderr)
+            self.assertEqual(param.read_text().strip(), '0')
+            self.assertEqual(
+                (drivers / 'playstation/bind').read_text().strip(), hid_id)
+
+    def test_helper_rejects_uevent_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sysroot, _dev, drivers, param = self._make_fake_hid_sysfs(
+                tmp, bound='playstation',
+                uevent_id='0005:0000054C:00000DF2')
+            proc = self._run_helper(
+                sysroot, 'switch', '0005:054C:0CE6.0001', 'generic')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('HID_ID mismatch', proc.stderr)
+            self.assertEqual(
+                (drivers / 'playstation/unbind').read_text(), '')
+            self.assertEqual(param.read_text().strip(), '0')
 
     def test_udev_rule_reapplies_perms_after_hid_generic_loads(self):
         text = self._script()
         self.assertIn('KERNEL=="hid_generic"', text)
         self.assertIn('KERNEL=="hid_playstation"', text)
+        self.assertIn('KERNEL=="hid"', text)
 
     def test_udev_rule_ignores_libinput_only_for_event_nodes(self):
         text = self._script()
@@ -437,26 +679,34 @@ class PermissionSetupTests(AppImageTestCase):
     def test_old_rule_content_and_unchanged_rule_marker_detection(self):
         old = self.root / 'old.rules'
         new = self.root / 'new.rules'
+        v2 = self.root / 'v2.rules'
+        prefix = self.root / 'prefix.rules'
         prop = self.root / 'prop.rules'
         old.write_text('# old vhci rules only\n')
         new.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
+        v2.write_text('# dualsense-linux-perms-rule-version=2\n'
+                      'LIBINPUT_IGNORE_DEVICE\n')
+        prefix.write_text('# dualsense-linux-perms-rule-version=30\n')
         prop.write_text('SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n')
         self.assertFalse(appimage.udev_rule_is_current(old))
         self.assertTrue(appimage.udev_rule_is_current(new))
-        self.assertTrue(appimage.udev_rule_is_current(prop))
+        self.assertFalse(appimage.udev_rule_is_current(v2))
+        self.assertFalse(appimage.udev_rule_is_current(prefix))
+        self.assertFalse(appimage.udev_rule_is_current(prop))
         self.assertFalse(appimage.udev_rule_is_current(self.root / 'missing'))
 
     def test_stale_prompt_marker_reprompts_after_rule_update(self):
         marker = Path(appimage.prompt_marker_path(
             env={'XDG_CONFIG_HOME': str(self.config_home)}))
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text('prompted\n')
+        marker.write_text('prompted v2\n')
         with mock.patch.dict(os.environ, self.env, clear=True), \
                 mock.patch.object(appimage, 'permission_setup_needed',
                                   return_value=True):
             self.assertTrue(appimage.should_prompt_setup())
             self.assertTrue(appimage.mark_prompted())
             self.assertFalse(appimage.should_prompt_setup())
+            self.assertEqual(marker.read_text(), 'prompted v3\n')
 
     def test_permission_setup_uses_module_paths_by_default(self):
         rule = self.root / 'rule2'

@@ -45,7 +45,7 @@ SYS_MODULE_DIR = '/sys/module'
 MODULES_DIR = '/lib/modules'
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
-UDEV_RULE_VERSION = 2
+UDEV_RULE_VERSION = 3
 UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 
 # Package names for the current (or an older) dependency.  Ubuntu 22.04 is
@@ -1019,8 +1019,8 @@ def _udev_rule_is_current(path):
             text = f.read()
     except OSError:
         return False
-    return (UDEV_RULE_VERSION_MARKER in text
-            or 'LIBINPUT_IGNORE_DEVICE' in text)
+    return any(line.strip() == UDEV_RULE_VERSION_MARKER
+               for line in text.splitlines())
 
 
 def _check_kernel(mode, appdir, items):

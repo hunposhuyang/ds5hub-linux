@@ -315,6 +315,22 @@ class MissingDetectionTests(EnvcheckTestBase):
             str(ROOT / 'tools' / 'setup_root.sh'))
         self.assertEqual(by_id['udev_permissions']['fix'], expected)
 
+    def test_v2_or_substring_rule_marker_is_outdated(self):
+        for content in (
+                '# dualsense-linux-perms-rule-version=2\n'
+                'SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n',
+                '# dualsense-linux-perms-rule-version=30\n'):
+            self.rule.write_text(content)
+            report = self._run_source()
+            by_id = {item['id']: item for item in report['items']}
+            self.assertEqual(by_id['udev_permissions']['status'], 'warning',
+                             content)
+            self.assertIn('版本过旧', by_id['udev_permissions']['detail'])
+        self.rule.write_text(envcheck.UDEV_RULE_VERSION_MARKER + '\n')
+        report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], 'ok')
+
     def test_simulated_ssh_session_does_not_fail(self):
         env = {
             'HOME': str(self.tmp_path / 'home'),

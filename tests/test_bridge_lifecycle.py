@@ -7,12 +7,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ds5 import bridge as bridge_module  # noqa: E402
 from ds5.bridge import Bridge, BridgeBackend  # noqa: E402
 
 
@@ -56,7 +58,7 @@ def make_sysfs(tmp, bound='playstation'):
     bus_dev = root / 'bus/hid/devices' / hid_id
     bus_dev.mkdir(parents=True)
     (bus_dev / 'uevent').write_text(
-        'HID_ID=0005:054C:0CE6\nHID_NAME=DualSense\n'
+        'HID_ID=0005:0000054C:00000CE6\nHID_NAME=DualSense\n'
         'HID_UNIQ=d4:2f:4b:5c:48:3f\n')
     drivers = root / 'bus/hid/drivers'
     for drv in ('playstation', 'hid-generic'):
@@ -69,11 +71,23 @@ def make_sysfs(tmp, bound='playstation'):
     hidraw.mkdir(parents=True)
     (hidraw / 'device').symlink_to(bus_dev)
     (root / 'class/input').mkdir(parents=True)
+    param_dir = root / 'module/hid/parameters'
+    param_dir.mkdir(parents=True)
+    (param_dir / 'ignore_special_drivers').write_text('0\n')
     return root, devroot, hid_id
 
 
 class DriverBindingTests(unittest.TestCase):
-    def test_start_unbinds_playstation_binds_generic_and_stop_restores(self):
+    def setUp(self):
+        patcher = mock.patch(
+            'ds5.bridge._run_hid_driver_helper', return_value=None)
+        self.helper = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _helper_calls(self):
+        return [call.args for call in self.helper.call_args_list]
+
+    def test_start_switches_generic_and_stop_restores_playstation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
             dev = FakeBtDev()
@@ -84,22 +98,22 @@ class DriverBindingTests(unittest.TestCase):
                 try:
                     self.assertTrue(b.start(), b.error)
                     self.assertTrue(dev.opened)
-                    drivers = root / 'bus/hid/drivers'
                     self.assertEqual(
-                        (drivers / 'playstation/unbind').read_text().strip(),
-                        hid_id)
-                    self.assertEqual(
-                        (drivers / 'hid-generic/bind').read_text().strip(),
-                        hid_id)
+                        self._helper_calls(), [(hid_id, 'generic')])
                     self.assertEqual(b.driver_state, 'detached')
+                    param = (root / 'module/hid/parameters/'
+                             'ignore_special_drivers')
+                    self.assertEqual(param.read_text().strip(), '0')
                     b.stop()
                     b.stop()  # repeated stop is safe
                     self.assertEqual(
-                        (drivers / 'hid-generic/unbind').read_text().strip(),
-                        hid_id)
-                    self.assertEqual(
-                        (drivers / 'playstation/bind').read_text().strip(),
-                        hid_id)
+                        self._helper_calls(),
+                        [(hid_id, 'generic'), (hid_id, 'playstation')])
+                    # The bridge never writes global HID sysfs files itself.
+                    drivers = root / 'bus/hid/drivers'
+                    for rel in ('playstation/unbind', 'playstation/bind',
+                                'hid-generic/unbind', 'hid-generic/bind'):
+                        self.assertEqual((drivers / rel).read_text(), '')
                     self.assertTrue(dev.closed)
                     self.assertEqual(b.driver_state, 'restored')
                     detach.assert_called_once_with('1-1')
@@ -116,72 +130,53 @@ class DriverBindingTests(unittest.TestCase):
                 b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 self.assertFalse(b.start())
                 self.assertIn('vhci missing', b.error)
-                drivers = root / 'bus/hid/drivers'
                 self.assertEqual(
-                    (drivers / 'playstation/unbind').read_text().strip(),
-                    hid_id)
-                self.assertEqual(
-                    (drivers / 'hid-generic/bind').read_text().strip(),
-                    hid_id)
-                self.assertEqual(
-                    (drivers / 'hid-generic/unbind').read_text().strip(),
-                    hid_id)
-                self.assertEqual(
-                    (drivers / 'playstation/bind').read_text().strip(),
-                    hid_id)
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
                 self.assertTrue(dev.closed)
                 self.assertFalse(b.running)
                 self.assertEqual(b.driver_state, 'restored')
 
-    def test_unbind_permission_failure_is_reported_and_aborts_start(self):
+    def test_helper_permission_failure_aborts_start_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
             dev = FakeBtDev()
-            unbind = root / 'bus/hid/drivers/playstation/unbind'
-
-            def fake_write(path, text):
-                p = Path(path)
-                if p == unbind:
-                    raise PermissionError('denied')
-                p.write_text(text)
-
-            with mock.patch('ds5.bridge._write_sysfs',
-                            side_effect=fake_write), \
-                    mock.patch('ds5.bridge.find_device', return_value=dev):
-                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
-                self.assertFalse(b.start())
-                self.assertIn('playstation', b.error)
-                self.assertIn('setup_root', b.error)
-                self.assertFalse(dev.opened)
-                self.assertFalse(b.running)
-                drivers = root / 'bus/hid/drivers'
-                self.assertEqual(
-                    (drivers / 'hid-generic/bind').read_text(), '')
-
-    def test_generic_bind_failure_rolls_back_playstation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
-            dev = FakeBtDev()
-            bind = root / 'bus/hid/drivers/hid-generic/bind'
-
-            def fake_write(path, text):
-                p = Path(path)
-                if p == bind:
-                    raise PermissionError('denied')
-                p.write_text(text)
-
-            with mock.patch('ds5.bridge._write_sysfs',
-                            side_effect=fake_write), \
-                    mock.patch('ds5.bridge.find_device', return_value=dev):
+            self.helper.side_effect = [
+                RuntimeError(
+                    '无法切换 HID 驱动 (hid -> hid-generic): 权限不足；'
+                    '请重新运行 sudo tools/setup_root.sh'),
+                None,
+            ]
+            with mock.patch('ds5.bridge.find_device', return_value=dev):
                 b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 self.assertFalse(b.start())
                 self.assertIn('hid-generic', b.error)
                 self.assertIn('setup_root', b.error)
                 self.assertFalse(dev.opened)
-                drivers = root / 'bus/hid/drivers'
+                self.assertFalse(b.running)
                 self.assertEqual(
-                    (drivers / 'playstation/bind').read_text().strip(),
-                    hid_id)
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
+                self.assertEqual(b.driver_state, 'restored')
+
+    def test_generic_bind_failure_rolls_back_playstation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            dev = FakeBtDev()
+            self.helper.side_effect = [
+                RuntimeError('hid-generic bind failed'),
+                None,
+            ]
+            with mock.patch('ds5.bridge.find_device', return_value=dev):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                self.assertFalse(b.start())
+                self.assertIn('hid-generic', b.error)
+                self.assertIn('hid-generic bind failed', b.error)
+                self.assertFalse(dev.opened)
+                self.assertEqual(
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
+                self.assertEqual(b.driver_state, 'restored')
 
     def test_grab_failure_is_reported_and_aborts_start(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,16 +195,10 @@ class DriverBindingTests(unittest.TestCase):
                 self.assertTrue(b.error)
                 self.assertIn('event0', b.error)
                 self.assertFalse(dev.opened)
-                drivers = root / 'bus/hid/drivers'
                 self.assertEqual(
-                    (drivers / 'playstation/unbind').read_text().strip(),
-                    hid_id)
-                self.assertEqual(
-                    (drivers / 'hid-generic/unbind').read_text().strip(),
-                    hid_id)
-                self.assertEqual(
-                    (drivers / 'playstation/bind').read_text().strip(),
-                    hid_id)
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
+                self.assertEqual(b.driver_state, 'restored')
 
     def test_permission_denied_evdev_is_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,19 +304,16 @@ class DriverBindingTests(unittest.TestCase):
                 b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 try:
                     self.assertTrue(b.start(), b.error)
-                    drivers = root / 'bus/hid/drivers'
                     self.assertEqual(
-                        (drivers / 'playstation/unbind').read_text(), '')
-                    self.assertEqual(
-                        (drivers / 'hid-generic/bind').read_text(), '')
+                        self._helper_calls(), [(hid_id, 'generic')])
                     self.assertEqual(b.driver_state, 'detached')
+                    param = (root / 'module/hid/parameters/'
+                             'ignore_special_drivers')
+                    self.assertEqual(param.read_text().strip(), '0')
                     b.stop()
                     self.assertEqual(
-                        (drivers / 'hid-generic/unbind').read_text().strip(),
-                        hid_id)
-                    self.assertEqual(
-                        (drivers / 'playstation/bind').read_text().strip(),
-                        hid_id)
+                        self._helper_calls(),
+                        [(hid_id, 'generic'), (hid_id, 'playstation')])
                     self.assertEqual(b.driver_state, 'restored')
                 finally:
                     b.stop()
@@ -462,22 +448,19 @@ class DriverBindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
             dev = FakeBtDev()
-            playstation_bind = root / 'bus/hid/drivers/playstation/bind'
-            real_write = __import__('ds5.bridge', fromlist=['_write_sysfs'])._write_sysfs
-            failing = {'enabled': False}
 
-            def fake_write(path, text):
-                if failing['enabled'] and Path(path) == playstation_bind:
-                    raise PermissionError('denied')
-                real_write(path, text)
+            def fake_helper(hid, mode):
+                if mode == 'playstation':
+                    raise RuntimeError(
+                        '权限不足；请运行 sudo tools/setup_root.sh')
 
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=None), \
                     mock.patch('ds5.bridge.vhci.detach'), \
-                    mock.patch('ds5.bridge._write_sysfs', side_effect=fake_write):
+                    mock.patch('ds5.bridge._run_hid_driver_helper',
+                               side_effect=fake_helper):
                 b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 self.assertTrue(b.start(), b.error)
-                failing['enabled'] = True
                 b.stop()
                 self.assertTrue(dev.closed)
                 self.assertEqual(b.driver_state, 'restore_failed')
@@ -487,6 +470,97 @@ class DriverBindingTests(unittest.TestCase):
                 self.assertTrue(any('playstation' in e
                                     for e in b.cleanup_errors))
                 self.assertFalse(b.running)
+
+    def test_invalid_hid_id_is_rejected_before_helper_call(self):
+        b = Bridge(port=0)
+        for bad_id in ('0005:054C:0CE6.zz',
+                       '0005:054C:0CE6.0001;id',
+                       '0005:054C:0CE6.0001/../x',
+                       '0005:054C:0CE6.'):
+            with self.assertRaises(RuntimeError):
+                b._prepare_driver_binding(bad_id)
+        # Non-Bluetooth devices are ignored without invoking the helper.
+        b._prepare_driver_binding('0003:054C:0CE6.0001')
+        self.helper.assert_not_called()
+
+    def test_injected_helper_runner_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            dev = FakeBtDev()
+            calls = []
+            runner = lambda hid, mode: calls.append((hid, mode))
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot),
+                           helper_runner=runner)
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    b.stop()
+                    self.assertEqual(
+                        calls, [(hid_id, 'generic'), (hid_id, 'playstation')])
+                finally:
+                    b.stop()
+            self.helper.assert_not_called()
+
+
+class HidDriverHelperInvocationTests(unittest.TestCase):
+    HID_ID = '0005:054C:0CE6.0001'
+
+    def test_runs_sudo_n_helper_with_strict_arguments(self):
+        proc = SimpleNamespace(returncode=0, stdout='', stderr='')
+        with mock.patch('ds5.bridge.subprocess.run',
+                        return_value=proc) as run:
+            bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
+        args, kwargs = run.call_args
+        self.assertEqual(
+            args[0],
+            ['sudo', '-n', '/usr/local/libexec/dualsense-linux-hid-driver',
+             'switch', self.HID_ID, 'generic'])
+        self.assertTrue(kwargs['text'])
+        self.assertEqual(kwargs['timeout'], bridge_module.HID_DRIVER_TIMEOUT)
+
+    def test_nonzero_exit_reports_stderr_and_setup_root_hint(self):
+        proc = SimpleNamespace(
+            returncode=1, stdout='',
+            stderr='dualsense-linux-hid-driver: must be run as root\n')
+        with mock.patch('ds5.bridge.subprocess.run', return_value=proc):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
+        msg = str(ctx.exception)
+        self.assertIn('must be run as root', msg)
+        self.assertIn('setup_root', msg)
+
+    def test_sudo_missing_and_timeout_report_setup_root_hint(self):
+        with mock.patch('ds5.bridge.subprocess.run',
+                        side_effect=FileNotFoundError('sudo')):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
+        self.assertIn('setup_root', str(ctx.exception))
+        with mock.patch('ds5.bridge.subprocess.run',
+                        side_effect=bridge_module.subprocess.TimeoutExpired(
+                            'sudo', 1)):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
+        self.assertIn('超时', str(ctx.exception))
+        self.assertIn('setup_root', str(ctx.exception))
+
+    def test_invalid_id_or_mode_rejected_without_running_sudo(self):
+        with mock.patch('ds5.bridge.subprocess.run') as run:
+            for hid_id, mode in (
+                    ('0005:054C:0CE6.zz', 'generic'),
+                    ('0005:054C:0CE6.0001', 'other'),
+                    ('0003:054C:0CE6.0001', 'generic'),
+                    ('0005:054C:0CE6.0001;id', 'generic')):
+                with self.assertRaises(RuntimeError):
+                    bridge_module._run_hid_driver_helper(hid_id, mode)
+            run.assert_not_called()
+
+    def test_valid_edge_id_is_accepted(self):
+        proc = SimpleNamespace(returncode=0, stdout='', stderr='')
+        with mock.patch('ds5.bridge.subprocess.run', return_value=proc):
+            bridge_module._run_hid_driver_helper(
+                '0005:054C:0DF2.00AF', 'playstation')
 
 
 class BridgePortTests(unittest.TestCase):
@@ -502,7 +576,8 @@ class BridgePortTests(unittest.TestCase):
                 with mock.patch('ds5.bridge.find_device', return_value=dev), \
                         mock.patch('ds5.bridge.vhci.attach', return_value=None) as attach, \
                         mock.patch('ds5.bridge.vhci.detach'):
-                    b = Bridge(port=busy_port, sysfs_root=str(root), dev_root=str(devroot))
+                    b = Bridge(port=busy_port, sysfs_root=str(root), dev_root=str(devroot),
+                               helper_runner=lambda *args: None)
                     try:
                         self.assertTrue(b.start(), b.error)
                         self.assertNotEqual(b.port, busy_port)

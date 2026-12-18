@@ -15,6 +15,7 @@ import logging
 import os
 import pathlib
 import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -32,18 +33,19 @@ from .usbip.server import DeviceBackend, UsbipServer
 STREAM_PERIOD = 480 / 45000.0
 FEATURE_CACHE = pathlib.Path(__file__).parent / 'usbip' / 'feature_cache.json'
 SYSFS_ROOT = pathlib.Path('/sys')
-HID_DRIVERS_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'drivers'
 HID_DEVICES_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'devices'
 HIDRAW_CLASS_ROOT = SYSFS_ROOT / 'class' / 'hidraw'
 INPUT_CLASS_ROOT = SYSFS_ROOT / 'class' / 'input'
 DEV_ROOT = pathlib.Path('/dev')
-UNBIND_PATH = HID_DRIVERS_ROOT / 'playstation' / 'unbind'
-BIND_PATH = HID_DRIVERS_ROOT / 'playstation' / 'bind'
-GENERIC_BIND = HID_DRIVERS_ROOT / 'hid-generic' / 'bind'
-GENERIC_UNBIND = HID_DRIVERS_ROOT / 'hid-generic' / 'unbind'
+HID_DRIVER_HELPER = '/usr/local/libexec/dualsense-linux-hid-driver'
+HID_DRIVER_TIMEOUT = 10.0
 DRIVER_PLAYSTATION = 'playstation'
 DRIVER_HID_GENERIC = 'hid-generic'
+HELPER_MODE_GENERIC = 'generic'
+HELPER_MODE_PLAYSTATION = 'playstation'
 BT_DUALSENSE_PIDS = ('0CE6', '0DF2')
+BT_DUALSENSE_HID_ID_RE = re.compile(
+    r'^0005:054C:(?:0CE6|0DF2)\.[0-9A-Fa-f]+$')
 EVIOCGRAB = 0x40044590
 UAC_MUTE = 0x01
 UAC_VOLUME = 0x02
@@ -52,20 +54,6 @@ UAC_MIC_UNIT = 5
 DEFAULT_LOCAL_MAC = bytes((0x01, 0x00, 0x00, 0x00, 0x00, 0x00))
 
 log = logging.getLogger(__name__)
-
-
-def _write_sysfs(path, text):
-    with open(path, 'w') as f:
-        f.write(text)
-
-
-def _driver_file(driver, action, sysfs_root=None):
-    if sysfs_root is None:
-        if driver == DRIVER_PLAYSTATION:
-            return pathlib.Path(UNBIND_PATH if action == 'unbind' else BIND_PATH)
-        return pathlib.Path(GENERIC_UNBIND if action == 'unbind' else GENERIC_BIND)
-    return (pathlib.Path(sysfs_root) / 'bus' / 'hid' / 'drivers'
-            / driver / action)
 
 
 def _devices_root(sysfs_root=None):
@@ -107,25 +95,53 @@ def _is_bt_dualsense_hid_id(hid_id) -> bool:
             and parts[1] == '054C' and parts[2] in BT_DUALSENSE_PIDS)
 
 
-def _driver_bound(driver, hid_id, sysfs_root=None) -> bool:
-    driver_dir = _driver_file(driver, 'unbind', sysfs_root).parent
-    if os.path.lexists(driver_dir / hid_id):
-        return True
-    dev_link = _devices_root(sysfs_root) / hid_id / 'driver'
-    if os.path.lexists(dev_link):
-        try:
-            return os.path.basename(os.path.realpath(dev_link)) == driver
-        except OSError:
-            return False
-    return False
+def _output_text(value):
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', errors='replace')
+    return str(value)
 
 
-def _driver_error(action, driver, hid_id, path, exc):
-    if isinstance(exc, PermissionError):
-        return (f'无法{action} {driver} 驱动 ({path}): 权限不足；'
-                f'请运行 sudo tools/setup_root.sh '
-                f'(或 echo {hid_id} | sudo tee {path})')
-    return f'无法{action} {driver} 驱动 ({path}): {exc}'
+def _helper_hint(msg):
+    return (f'{msg}；请重新运行 sudo tools/setup_root.sh')
+
+
+def _run_hid_driver_helper(hid_id, mode, *, helper_path=None,
+                           timeout=HID_DRIVER_TIMEOUT):
+    """Switch the BT DualSense HID driver through the strict root helper.
+
+    The helper is installed by tools/setup_root.sh with a matching sudoers
+    rule; no global HID sysfs attribute is ever written directly from Python.
+    """
+    mode = str(mode)
+    if mode not in (HELPER_MODE_GENERIC, HELPER_MODE_PLAYSTATION):
+        raise RuntimeError(f'无效的 HID 驱动切换模式: {mode!r}')
+    if not BT_DUALSENSE_HID_ID_RE.fullmatch(str(hid_id or '')):
+        raise RuntimeError(f'无效的 DualSense HID 设备 ID: {hid_id!r}')
+    helper = helper_path or HID_DRIVER_HELPER
+    command = ['sudo', '-n', helper, 'switch', hid_id, mode]
+    try:
+        proc = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=timeout, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError(_helper_hint(
+            f'无法切换 HID 驱动 ({hid_id} -> {mode}): 未找到 sudo')) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(_helper_hint(
+            f'切换 HID 驱动超时 ({hid_id} -> {mode})')) from exc
+    except OSError as exc:
+        raise RuntimeError(_helper_hint(
+            f'无法执行 HID 驱动切换 helper ({helper}): {exc}')) from exc
+    if proc.returncode != 0:
+        output = _output_text(
+            getattr(proc, 'stderr', '') or getattr(proc, 'stdout', '')).strip()
+        if len(output) > 300:
+            output = output[-300:]
+        detail = output or f'退出码 {proc.returncode}'
+        raise RuntimeError(_helper_hint(
+            f'无法切换 HID 驱动 ({hid_id} -> {mode}): {detail}'))
 
 
 def wait_hidraw(uniq, timeout=3.0, *, hid_id=None, sysfs_root=None, dev_root=None):
@@ -754,13 +770,14 @@ class Bridge:
     """Owns the Bluetooth hidraw side, the USB/IP server and the vhci attach."""
 
     def __init__(self, port=3240, busid='1-1', *, sysfs_root=None, dev_root=None,
-                 vhci_root=None):
+                 vhci_root=None, helper_runner=None):
         self._requested_port = int(port)
         self.port = int(port)
         self.busid = busid
         self.sysfs_root = sysfs_root
         self.dev_root = dev_root
         self.vhci_root = vhci_root
+        self.helper_runner = helper_runner
         self.lock = threading.Lock()
         self.dev = None
         self.backend = None
@@ -832,100 +849,74 @@ class Bridge:
         if self._error is None:
             self._error = msg
 
-    def _prepare_driver_binding(self, hid_id):
-        """Detach playstation and bind hid-generic for raw BT transport.
+    def _run_driver_helper(self, hid_id, mode):
+        mode = str(mode)
+        if mode not in (HELPER_MODE_GENERIC, HELPER_MODE_PLAYSTATION):
+            raise RuntimeError(f'无效的 HID 驱动切换模式: {mode!r}')
+        if not BT_DUALSENSE_HID_ID_RE.fullmatch(str(hid_id or '')):
+            raise RuntimeError(f'无效的 DualSense HID 设备 ID: {hid_id!r}')
+        if self.helper_runner is not None:
+            try:
+                result = self.helper_runner(hid_id, mode)
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(_helper_hint(
+                    f'无法切换 HID 驱动 ({hid_id} -> {mode}): {exc}')) from exc
+            rc = getattr(result, 'returncode', result)
+            if isinstance(rc, int) and rc != 0:
+                raise RuntimeError(_helper_hint(
+                    f'无法切换 HID 驱动 ({hid_id} -> {mode}): 退出码 {rc}'))
+            return
+        _run_hid_driver_helper(hid_id, mode)
 
-        Only the physical Bluetooth DualSense/Edge HID device is switched; a
-        device left on hid-generic by a previous crash is adopted and still
+    def _prepare_driver_binding(self, hid_id):
+        """Switch the physical BT DualSense to hid-generic via the root helper.
+
+        The helper validates the device and handles ``ignore_special_drivers``
+        internally (setting and restoring it around the bind).  A device left
+        on hid-generic by a previous crash is adopted idempotently and is still
         restored to playstation on stop.
         """
+        raw_hid_id = str(hid_id or '')
         if not _is_bt_dualsense_hid_id(hid_id):
+            if raw_hid_id.upper().startswith(
+                    ('0005:054C:0CE6', '0005:054C:0DF2')):
+                raise RuntimeError(
+                    f'无效的 DualSense HID 设备 ID: {hid_id!r}')
             return
-        sysfs_root = self.sysfs_root
-        originals = [d for d in (DRIVER_PLAYSTATION, DRIVER_HID_GENERIC)
-                     if _driver_bound(d, hid_id, sysfs_root)]
-        self._original_drivers = originals
+        if not BT_DUALSENSE_HID_ID_RE.fullmatch(raw_hid_id):
+            raise RuntimeError(f'无效的 DualSense HID 设备 ID: {hid_id!r}')
+        self.hid_id = hid_id
+        self._original_drivers = [DRIVER_PLAYSTATION, DRIVER_HID_GENERIC]
         self._driver_prepared = True
-        self._needs_generic_unbind = False
-        self._needs_playstation_bind = False
-        self._generic_bound_by_us = False
+        self._needs_generic_unbind = True
+        self._needs_playstation_bind = True
+        self._generic_bound_by_us = True
         self.unbound_drivers = []
-        ps_bound = DRIVER_PLAYSTATION in originals
-        generic_bound = DRIVER_HID_GENERIC in originals
-        if ps_bound:
-            path = _driver_file(DRIVER_PLAYSTATION, 'unbind', sysfs_root)
-            try:
-                _write_sysfs(path, hid_id)
-            except (PermissionError, OSError) as exc:
-                self._driver_prepared = False
-                self._original_drivers = []
-                raise RuntimeError(_driver_error(
-                    '解绑', DRIVER_PLAYSTATION, hid_id, path, exc)) from exc
-            self.unbound_drivers.append(DRIVER_PLAYSTATION)
-            self.driver_state = 'detached'
-            if generic_bound:
-                self._needs_generic_unbind = True
-                self._needs_playstation_bind = True
-            else:
-                path = _driver_file(DRIVER_HID_GENERIC, 'bind', sysfs_root)
-                try:
-                    _write_sysfs(path, hid_id)
-                except (PermissionError, OSError) as exc:
-                    # Roll back the successful playstation unbind.
-                    self._needs_playstation_bind = True
-                    self._needs_generic_unbind = False
-                    rollback_ok = self._restore_driver_binding()
-                    msg = _driver_error(
-                        '绑定', DRIVER_HID_GENERIC, hid_id, path, exc)
-                    if not rollback_ok and self.driver_error:
-                        msg = f'{msg}; 回滚失败: {self.driver_error}'
-                        self._error = msg
-                    raise RuntimeError(msg) from exc
-                self._generic_bound_by_us = True
-                self._needs_generic_unbind = True
-                self._needs_playstation_bind = True
-        elif generic_bound:
-            # Crash residue: bridge via hid-generic, then restore playstation.
-            self.driver_state = 'detached'
-            self._needs_generic_unbind = True
-            self._needs_playstation_bind = True
-        else:
-            path = _driver_file(DRIVER_HID_GENERIC, 'bind', sysfs_root)
-            try:
-                _write_sysfs(path, hid_id)
-            except (PermissionError, OSError) as exc:
-                self._driver_prepared = False
-                self._original_drivers = []
-                raise RuntimeError(_driver_error(
-                    '绑定', DRIVER_HID_GENERIC, hid_id, path, exc)) from exc
-            self._generic_bound_by_us = True
-            self._needs_generic_unbind = True
-            self._needs_playstation_bind = True
-            self.driver_state = 'detached'
+        self.driver_state = 'detached'
+        try:
+            self._run_driver_helper(hid_id, HELPER_MODE_GENERIC)
+        except RuntimeError as exc:
+            # The helper restores ignore_special_drivers on failure; also roll
+            # back to playstation in case the device was already unbound.
+            rollback_ok = self._restore_driver_binding()
+            msg = f'切换到 {DRIVER_HID_GENERIC} 驱动失败: {exc}'
+            if not rollback_ok and self.driver_error:
+                msg = f'{msg}; 回滚失败: {self.driver_error}'
+                self._error = msg
+            raise RuntimeError(msg) from exc
 
     def _restore_driver_binding(self):
         if not self._driver_prepared:
             return True
         hid_id = self.hid_id or ''
-        sysfs_root = self.sysfs_root
         errors = []
-        if hid_id and os.path.lexists(_devices_root(sysfs_root) / hid_id):
-            generic_unbound = True
-            if self._needs_generic_unbind:
-                path = _driver_file(DRIVER_HID_GENERIC, 'unbind', sysfs_root)
-                try:
-                    _write_sysfs(path, hid_id)
-                except (PermissionError, OSError) as exc:
-                    errors.append(_driver_error(
-                        '解绑', DRIVER_HID_GENERIC, hid_id, path, exc))
-                    generic_unbound = False
-            if self._needs_playstation_bind and generic_unbound:
-                path = _driver_file(DRIVER_PLAYSTATION, 'bind', sysfs_root)
-                try:
-                    _write_sysfs(path, hid_id)
-                except (PermissionError, OSError) as exc:
-                    errors.append(_driver_error(
-                        '绑定', DRIVER_PLAYSTATION, hid_id, path, exc))
+        if hid_id and os.path.lexists(_devices_root(self.sysfs_root) / hid_id):
+            try:
+                self._run_driver_helper(hid_id, HELPER_MODE_PLAYSTATION)
+            except RuntimeError as exc:
+                errors.append(f'恢复 {DRIVER_PLAYSTATION} 驱动失败: {exc}')
         self._needs_generic_unbind = False
         self._needs_playstation_bind = False
         self._driver_prepared = False

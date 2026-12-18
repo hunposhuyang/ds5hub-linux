@@ -19,11 +19,11 @@ from pathlib import Path
 
 DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
 PROMPT_MARKER_NAME = '.appimage-system-setup-prompted'
-PROMPT_MARKER_VERSION = 2
+PROMPT_MARKER_VERSION = 3
 PROMPT_MARKER_CONTENT = f'prompted v{PROMPT_MARKER_VERSION}\n'.encode()
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
-UDEV_RULE_VERSION = 2
+UDEV_RULE_VERSION = 3
 UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
@@ -369,16 +369,14 @@ def should_offer_setup_prompt(env=None):
 # Permission setup detection and one-time prompt marker
 # ---------------------------------------------------------------------------
 def udev_rule_is_current(path):
-    """Whether the installed udev rule includes the current permissions."""
+    """Whether the installed udev rule has the exact current version line."""
     try:
         with open(path, encoding='utf-8', errors='replace') as f:
             text = f.read()
     except OSError:
         return False
-    # Accept either the version marker or current rule content so manually
-    # authored/updated rules with the libinput ignore property count too.
-    return (UDEV_RULE_VERSION_MARKER in text
-            or 'LIBINPUT_IGNORE_DEVICE' in text)
+    return any(line.strip() == UDEV_RULE_VERSION_MARKER
+               for line in text.splitlines())
 
 
 def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
@@ -399,8 +397,8 @@ def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
     if not os.path.isfile(rule) or not os.path.isfile(helper_file):
         return True
     if not udev_rule_is_current(rule):
-        # Older installs lack the hid driver attribute permissions and the
-        # libinput-ignore rules; prompt to rerun setup_root.
+        # Older installs lack the current permissions/helper setup; prompt to
+        # rerun setup_root.
         return True
     if vhci_attrs is None:
         attrs = sorted(set(
