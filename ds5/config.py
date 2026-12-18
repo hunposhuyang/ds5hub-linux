@@ -82,6 +82,19 @@ class Config:
         if save:
             self.save()
 
+    def reset(self):
+        """Restore all defaults and persist them atomically."""
+        with self.lock:
+            previous = copy.deepcopy(self.data)
+            self.data.clear()
+            self.data.update(copy.deepcopy(DEFAULTS))
+            try:
+                self.save()
+            except BaseException:
+                self.data.clear()
+                self.data.update(previous)
+                raise
+
     def subscribe(self, fn):
         self._subs = getattr(self, '_subs', [])
         self._subs.append(fn)

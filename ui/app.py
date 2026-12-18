@@ -1,7 +1,9 @@
 """GTK4 / libadwaita control panel for the DualSense toolkit."""
 import logging
 import math
+import os
 import signal
+import sys
 import threading
 
 import gi
@@ -10,7 +12,7 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
-from ds5 import __version__, appimage  # noqa: E402
+from ds5 import __version__, appimage, diagnostics  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
 from ui.tray import TrayIcon  # noqa: E402
@@ -88,6 +90,59 @@ def _bridge_status_subtitle(state, bridge=None):
     if warning:
         return warning
     return '关闭'
+
+
+def _diag_status_texts(summary=None, error=None):
+    """Short subtitles for the three configuration status rows."""
+    if error:
+        lines = str(error).splitlines()
+        detail = lines[0] if lines else str(error)
+        text = _clip_text('检测失败: ' + detail, MAX_DESC_CHARS)
+        return {'driver': text, 'dependencies': text, 'permission': text}
+    if not summary:
+        return {
+            'driver': '检测中…',
+            'dependencies': '检测中…',
+            'permission': '检测中…',
+        }
+    driver = summary.get('driver') or {}
+    if driver.get('ok'):
+        driver_text = '正常：内核模块与加载配置就绪'
+    else:
+        missing = '、'.join(driver.get('missing') or []) or '未知'
+        driver_text = _clip_text('缺少: ' + missing)
+
+    deps = summary.get('dependencies') or {}
+    if deps.get('ok'):
+        deps_text = '正常：必需依赖完整'
+    else:
+        missing = deps.get('missing') or []
+        deps_text = _clip_text(
+            f'缺少 {len(missing)} 项: ' + '、'.join(str(m) for m in missing))
+
+    perm = summary.get('permission') or {}
+    if perm.get('ok'):
+        unverified = perm.get('unverified') or []
+        if unverified:
+            perm_text = _clip_text(
+                '已配置（' + '、'.join(unverified) + ' 未确认）')
+        else:
+            perm_text = '已配置'
+    else:
+        parts = []
+        if perm.get('missing'):
+            parts.append('缺少 ' + '、'.join(perm['missing']))
+        if perm.get('outdated'):
+            parts.append('过旧 ' + '、'.join(perm['outdated']))
+        if perm.get('unverified'):
+            parts.append('未确认 ' + '、'.join(perm['unverified']))
+        perm_text = _clip_text(
+            '未配置: ' + '；'.join(parts) if parts else '未配置')
+    return {
+        'driver': driver_text,
+        'dependencies': deps_text,
+        'permission': perm_text,
+    }
 
 
 def _format_number(value, decimals):
@@ -283,6 +338,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.config = config
         self.engine = engine
         self.tray = tray
+        self._diag_report = None
+        self._diag_summary = None
+        self._diag_error = None
+        self._diag_loading = False
+        self._diag_refresh_pending = False
+        self._diag_dialog = None
+        self._confirm_dialog = None
         self.set_default_size(980, 780)
         self.connect('close-request', self._on_close_request)
 
@@ -302,9 +364,11 @@ class MainWindow(Adw.ApplicationWindow):
         for page, name, title, icon in (
                 (self._page_overview(), 'overview', '总览', 'audio-speakers-symbolic'),
                 (self._page_speaker(), 'speaker', '扬声器', 'audio-volume-high-symbolic'),
-                (self._page_mic(), 'mic', '麦克风', 'audio-input-microphone-symbolic')):
+                (self._page_mic(), 'mic', '麦克风', 'audio-input-microphone-symbolic'),
+                (self._page_config(), 'config', '配置', 'emblem-system-symbolic')):
             child = stack.add_titled(page, name, title)
             child.set_icon_name(icon)
+        self._refresh_diagnostics()
 
     # ---------- helpers ----------
     def _on_close_request(self, *_args):
@@ -520,6 +584,243 @@ class MainWindow(Adw.ApplicationWindow):
             decimals=1, unit='dBFS', on_change=self._apply))
         return page
 
+    def _page_config(self):
+        page = self._page()
+
+        g_status = self._group(
+            page, '状态检查', '检测本机驱动、依赖与系统权限。')
+        self.row_diag_driver = Adw.ActionRow(
+            title='驱动配置', subtitle='检测中…')
+        g_status.add(self.row_diag_driver)
+        self.row_diag_deps = Adw.ActionRow(
+            title='运行依赖', subtitle='检测中…')
+        g_status.add(self.row_diag_deps)
+        self.row_diag_perm = Adw.ActionRow(
+            title='系统权限', subtitle='检测中…')
+        g_status.add(self.row_diag_perm)
+
+        row_detail = Adw.ActionRow(
+            title='检测详情', subtitle=_desc('查看完整检测报告与修复命令。'))
+        self.btn_diag_detail = Gtk.Button(label='查看')
+        self.btn_diag_detail.set_valign(Gtk.Align.CENTER)
+        self.btn_diag_detail.set_sensitive(False)
+        self.btn_diag_detail.set_tooltip_text('打开完整环境检查报告')
+        self.btn_diag_detail.connect('clicked', self._on_show_diag_details)
+        row_detail.add_suffix(self.btn_diag_detail)
+        g_status.add(row_detail)
+
+        row_refresh = Adw.ActionRow(
+            title='重新检测', subtitle=_desc('重新检测驱动、依赖与权限状态。'))
+        self.btn_diag_refresh = Gtk.Button(label='检测')
+        self.btn_diag_refresh.set_valign(Gtk.Align.CENTER)
+        self.btn_diag_refresh.set_tooltip_text('重新扫描本机状态')
+        self.btn_diag_refresh.connect(
+            'clicked', self._on_refresh_diag_clicked)
+        row_refresh.add_suffix(self.btn_diag_refresh)
+        g_status.add(row_refresh)
+
+        g_perm = self._group(
+            page, '系统权限', '重装或移除 udev 规则、helper 与 sudoers。')
+        row_setup = Adw.ActionRow(
+            title='重新配置权限',
+            subtitle=_desc('通过管理员授权重装 udev 规则与 helper。'))
+        btn_setup = Gtk.Button(label='配置')
+        btn_setup.set_valign(Gtk.Align.CENTER)
+        btn_setup.set_tooltip_text('重新执行系统权限配置')
+        btn_setup.connect('clicked', self._on_setup_permissions)
+        row_setup.add_suffix(btn_setup)
+        g_perm.add(row_setup)
+
+        row_uninstall = Adw.ActionRow(
+            title='卸载系统权限',
+            subtitle=_desc('移除 udev 规则、helper 与 sudoers。'))
+        btn_uninstall = Gtk.Button(label='卸载')
+        btn_uninstall.set_valign(Gtk.Align.CENTER)
+        btn_uninstall.set_tooltip_text('移除系统级权限配置')
+        btn_uninstall.connect('clicked', self._on_uninstall_permissions)
+        row_uninstall.add_suffix(btn_uninstall)
+        g_perm.add(row_uninstall)
+
+        g_app = self._group(
+            page, '应用配置', '恢复默认设置；本地配置位于用户目录。')
+        row_reset = Adw.ActionRow(
+            title='重置应用配置', subtitle=_desc('恢复默认设置并重启应用。'))
+        btn_reset = Gtk.Button(label='重置')
+        btn_reset.set_valign(Gtk.Align.CENTER)
+        btn_reset.set_tooltip_text('恢复全部设置为默认值')
+        btn_reset.connect('clicked', self._on_reset_config)
+        row_reset.add_suffix(btn_reset)
+        g_app.add(row_reset)
+
+        g_help = self._group(page, '说明', '各项检测与操作的简短说明。')
+        g_help.add(Adw.ActionRow(
+            title='驱动配置',
+            subtitle=_desc('检查 vhci-hcd、hid-playstation 等内核模块。')))
+        g_help.add(Adw.ActionRow(
+            title='运行依赖',
+            subtitle=_desc('列出缺失组件与对应发行版安装命令。')))
+        g_help.add(Adw.ActionRow(
+            title='系统权限',
+            subtitle=_desc('udev 规则、helper 与 sudoers 供设备访问。')))
+        g_help.add(Adw.ActionRow(
+            title='应用配置',
+            subtitle=_desc('保存界面与音频触觉设置，可随时重置。')))
+        return page
+
+    def _refresh_diagnostics(self):
+        if self._diag_loading:
+            self._diag_refresh_pending = True
+            return
+        self._diag_loading = True
+        self._diag_error = None
+        self._update_diag_rows()
+
+        def worker():
+            report = summary = None
+            error = None
+            try:
+                report, summary = diagnostics.collect_diagnostics()
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+            GLib.idle_add(self._on_diagnostics_done, report, summary, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_diagnostics_done(self, report, summary, error):
+        self._diag_loading = False
+        if report is not None and summary is not None:
+            self._diag_report = report
+            self._diag_summary = summary
+            self._diag_error = None
+        else:
+            self._diag_report = None
+            self._diag_summary = None
+            self._diag_error = error or '未知错误'
+        self._update_diag_rows()
+        if self._diag_refresh_pending:
+            self._diag_refresh_pending = False
+            self._refresh_diagnostics()
+        return False
+
+    def _update_diag_rows(self):
+        if self._diag_loading:
+            texts = {
+                'driver': '检测中…',
+                'dependencies': '检测中…',
+                'permission': '检测中…',
+            }
+        else:
+            texts = _diag_status_texts(self._diag_summary, self._diag_error)
+        self.row_diag_driver.set_subtitle(texts['driver'])
+        self.row_diag_deps.set_subtitle(texts['dependencies'])
+        self.row_diag_perm.set_subtitle(texts['permission'])
+        self.btn_diag_detail.set_sensitive(
+            self._diag_report is not None and not self._diag_loading)
+        self.btn_diag_refresh.set_sensitive(not self._diag_loading)
+
+    def _on_refresh_diag_clicked(self, *_args):
+        self._refresh_diagnostics()
+
+    def _on_show_diag_details(self, *_args):
+        if self._diag_report is None:
+            return
+        text = diagnostics.format_details(
+            self._diag_report, self._diag_summary)
+        if self._diag_dialog is not None:
+            try:
+                self._diag_dialog.close()
+            except Exception:
+                pass
+        dialog = Adw.Window()
+        dialog.set_transient_for(self)
+        dialog.set_modal(True)
+        dialog.set_title('检测详情')
+        dialog.set_default_size(760, 560)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        header = Adw.HeaderBar()
+        box.append(header)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        view = Gtk.TextView()
+        view.set_editable(False)
+        view.set_cursor_visible(False)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.set_left_margin(12)
+        view.set_right_margin(12)
+        view.set_top_margin(12)
+        view.set_bottom_margin(12)
+        view.get_buffer().set_text(text)
+        scrolled.set_child(view)
+        box.append(scrolled)
+        dialog.set_content(box)
+        dialog.connect('close-request', self._on_diag_dialog_close)
+        self._diag_dialog = dialog
+        dialog.present()
+
+    def _on_diag_dialog_close(self, dialog):
+        if dialog is self._diag_dialog:
+            self._diag_dialog = None
+        return False
+
+    def _on_setup_permissions(self, *_args):
+        app = self.get_application()
+        if app is not None:
+            app._start_setup_root()
+
+    def _on_uninstall_permissions(self, *_args):
+        dialog = Adw.MessageDialog(
+            transient_for=self,
+            heading='卸载系统权限？',
+            body='将停止桥接并移除 udev 规则、helper 与 sudoers。')
+        dialog.add_response('cancel', '取消')
+        dialog.add_response('uninstall', '卸载')
+        dialog.set_response_appearance(
+            'uninstall', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response('cancel')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', self._on_uninstall_response)
+        self._confirm_dialog = dialog
+        dialog.present()
+
+    def _on_uninstall_response(self, dialog, response):
+        if dialog is self._confirm_dialog:
+            self._confirm_dialog = None
+        try:
+            dialog.close()
+        except Exception:
+            pass
+        if response == 'uninstall':
+            app = self.get_application()
+            if app is not None:
+                app._start_uninstall_system()
+
+    def _on_reset_config(self, *_args):
+        dialog = Adw.MessageDialog(
+            transient_for=self,
+            heading='重置应用配置？',
+            body='将恢复所有默认设置并重启应用。')
+        dialog.add_response('cancel', '取消')
+        dialog.add_response('reset', '重置')
+        dialog.set_response_appearance(
+            'reset', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response('cancel')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', self._on_reset_response)
+        self._confirm_dialog = dialog
+        dialog.present()
+
+    def _on_reset_response(self, dialog, response):
+        if dialog is self._confirm_dialog:
+            self._confirm_dialog = None
+        try:
+            dialog.close()
+        except Exception:
+            pass
+        if response == 'reset':
+            app = self.get_application()
+            if app is not None:
+                app._reset_config_and_restart()
+
 
 class App(Adw.Application):
     def __init__(self):
@@ -534,6 +835,7 @@ class App(Adw.Application):
         self._setup_dialog = None
         self._setup_result_dialog = None
         self._setup_in_progress = False
+        self._uninstall_in_progress = False
         self._signals_installed = False
         self._signal_sources = []
         self._pending_quit_signal = None
@@ -562,7 +864,8 @@ class App(Adw.Application):
         return appimage.manual_setup_hint()
 
     def _maybe_prompt_system_setup(self):
-        if self._setup_dialog is not None or self._setup_in_progress:
+        if (self._setup_dialog is not None or self._setup_in_progress
+                or self._uninstall_in_progress):
             return False
         # Headless/SSH sessions and non-AppImage launches must not prompt.
         if not appimage.should_offer_setup_prompt():
@@ -600,7 +903,7 @@ class App(Adw.Application):
                 log.debug('无法写入权限提示标记', exc_info=True)
 
     def _start_setup_root(self):
-        if self._setup_in_progress:
+        if self._setup_in_progress or self._uninstall_in_progress:
             return
         self._setup_in_progress = True
 
@@ -625,20 +928,64 @@ class App(Adw.Application):
             self._show_setup_result(bool(ok), str(message))
         except Exception:
             log.debug('无法显示权限配置结果', exc_info=True)
+        self._refresh_diagnostics_ui()
         return False
 
-    def _show_setup_result(self, ok, message):
-        if self.win is None:
+    def _start_uninstall_system(self):
+        if self._setup_in_progress or self._uninstall_in_progress:
             return
+        self._uninstall_in_progress = True
+
+        def worker():
+            try:
+                # Restore the Bluetooth HID driver and unhide nodes while the
+                # privileges and helpers are still installed.
+                self.engine.stop()
+            except Exception:
+                log.debug('卸载前停止引擎失败', exc_info=True)
+            try:
+                ok, message = appimage.run_uninstall_system()
+            except Exception as exc:
+                ok, message = False, str(exc)
+            GLib.idle_add(
+                self._on_uninstall_finished, bool(ok), str(message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_uninstall_finished(self, ok, message):
+        self._uninstall_in_progress = False
         if ok:
-            heading = '系统权限配置完成'
-            body = message or '系统权限配置完成。'
-        else:
-            heading = '系统权限配置失败'
-            body = message or '系统权限配置失败。'
-            hint = self._manual_setup_hint()
-            if hint and hint not in body:
-                body = f'{body}\n\n可在终端运行: {hint}'
+            try:
+                # Do not nag for permission setup again after an explicit
+                # uninstall on the next AppImage launch.
+                appimage.mark_prompted()
+            except Exception:
+                log.debug('无法写入权限提示标记', exc_info=True)
+        try:
+            self._show_privileged_result('卸载', bool(ok), str(message))
+        except Exception:
+            log.debug('无法显示权限卸载结果', exc_info=True)
+        if not self._quitting:
+            try:
+                self.engine.start()
+            except Exception:
+                log.exception('卸载后重启引擎失败')
+        self._refresh_diagnostics_ui()
+        return False
+
+    def _refresh_diagnostics_ui(self):
+        if self.win is not None:
+            try:
+                self.win._refresh_diagnostics()
+            except Exception:
+                log.debug('刷新诊断状态失败', exc_info=True)
+
+    def _show_setup_result(self, ok, message):
+        self._show_privileged_result('配置', ok, message, hint_on_failure=True)
+
+    def _present_result_dialog(self, heading, body):
+        if self.win is None:
+            return None
         dialog = Adw.MessageDialog(
             transient_for=self.win, heading=heading, body=body)
         dialog.add_response('ok', '好的')
@@ -647,6 +994,69 @@ class App(Adw.Application):
         dialog.connect('response', self._on_result_dialog_response)
         self._setup_result_dialog = dialog
         dialog.present()
+        return dialog
+
+    def _show_privileged_result(self, action, ok, message,
+                                hint_on_failure=False):
+        if self.win is None:
+            return
+        if ok:
+            heading = f'系统权限{action}完成'
+            if action == '卸载':
+                body = '系统级权限配置已移除。'
+            else:
+                body = message or f'系统权限{action}完成。'
+        else:
+            heading = f'系统权限{action}失败'
+            body = message or f'系统权限{action}失败。'
+            if hint_on_failure:
+                hint = self._manual_setup_hint()
+                if hint and hint not in body:
+                    body = f'{body}\n\n可在终端运行: {hint}'
+        self._present_result_dialog(heading, body)
+
+    def _reset_config_and_restart(self):
+        if self._quitting:
+            return
+        if self._setup_in_progress or self._uninstall_in_progress:
+            self._present_result_dialog(
+                '操作进行中', '请等待系统权限操作完成后再重置配置。')
+            return
+        try:
+            self.config.reset()
+        except Exception as exc:
+            log.exception('重置配置失败')
+            self._present_result_dialog(
+                '重置配置失败', str(exc) or '无法保存默认配置。')
+            return
+        self._restart_application()
+
+    def _restart_application(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        try:
+            self.engine.stop()
+        except Exception:
+            log.exception('停止引擎失败')
+        try:
+            if self.tray is not None:
+                self.tray.close()
+        except Exception:
+            log.debug('关闭托盘失败', exc_info=True)
+        try:
+            self._remove_signal_sources()
+        except Exception:
+            log.debug('清理退出信号源失败', exc_info=True)
+        argv = [sys.executable]
+        if getattr(getattr(sys, 'flags', None), 'no_user_site', 0):
+            argv.append('-s')
+        argv.extend(['-m', 'ui.app'])
+        try:
+            os.execv(sys.executable, argv)
+        except Exception:
+            log.exception('重启应用失败')
+            self.quit()
 
     def _on_result_dialog_response(self, dialog, _response):
         if dialog is self._setup_result_dialog:

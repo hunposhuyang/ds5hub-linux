@@ -463,6 +463,37 @@ class AppSignalTests(unittest.TestCase):
             def __init__(self, *args, **kwargs):
                 pass
 
+        self.message_dialogs = []
+
+        class FakeMessageDialog:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.responses = []
+                self.presented = False
+                self.closed = False
+                outer.message_dialogs.append(self)
+
+            def add_response(self, *args):
+                self.responses.append(args)
+
+            def set_response_appearance(self, *args):
+                pass
+
+            def set_default_response(self, *args):
+                pass
+
+            def set_close_response(self, *args):
+                pass
+
+            def connect(self, *args):
+                pass
+
+            def present(self):
+                self.presented = True
+
+            def close(self):
+                self.closed = True
+
         def unix_signal_add(priority, signum, callback):
             outer.signal_calls.append((priority, signum, callback))
             return len(outer.signal_calls)
@@ -488,7 +519,8 @@ class AppSignalTests(unittest.TestCase):
         )
         fake_repo = types.ModuleType('gi.repository')
         fake_repo.Adw = types.SimpleNamespace(
-            Application=FakeApplication, ApplicationWindow=FakeWindow)
+            Application=FakeApplication, ApplicationWindow=FakeWindow,
+            MessageDialog=FakeMessageDialog)
         fake_repo.Gtk = types.SimpleNamespace()
         fake_repo.GdkPixbuf = types.SimpleNamespace()
         fake_repo.Gio = types.SimpleNamespace()
@@ -631,6 +663,146 @@ class AppSignalTests(unittest.TestCase):
         app.do_shutdown()
         self.assertEqual(sorted(self.removed_sources), sorted(sources))
         self.assertEqual(app._signal_sources, [])
+
+    def test_diag_status_texts_are_short_for_all_states(self):
+        texts = self.app_mod._diag_status_texts()
+        self.assertTrue(all(len(v) <= MAX_DESC_CHARS
+                            for v in texts.values()))
+        summary = {
+            'driver': {'ok': True, 'missing': []},
+            'dependencies': {'ok': True, 'missing': []},
+            'permission': {'ok': True, 'missing': [], 'outdated': []},
+        }
+        texts = self.app_mod._diag_status_texts(summary)
+        self.assertIn('正常', texts['driver'])
+        self.assertIn('正常', texts['dependencies'])
+        self.assertEqual(texts['permission'], '已配置')
+        summary = {
+            'driver': {'ok': False, 'missing': ['hid-playstation']},
+            'dependencies': {'ok': False,
+                             'missing': ['numpy', 'scipy', 'gi', 'pactl']},
+            'permission': {'ok': False,
+                           'missing': ['udev 规则', '权限 helper', 'sudoers'],
+                           'outdated': ['vhci 权限']},
+        }
+        texts = self.app_mod._diag_status_texts(summary)
+        self.assertTrue(all(len(v) <= MAX_DESC_CHARS
+                            for v in texts.values()))
+        summary['permission'] = {
+            'ok': True, 'missing': [], 'outdated': [],
+            'unverified': ['sudoers'],
+        }
+        texts = self.app_mod._diag_status_texts(summary)
+        self.assertIn('未确认', texts['permission'])
+        self.assertLessEqual(len(texts['permission']), MAX_DESC_CHARS)
+        texts = self.app_mod._diag_status_texts(error='line1\nline2' + 'x' * 200)
+        self.assertTrue(all(len(v) <= MAX_DESC_CHARS
+                            for v in texts.values()))
+        self.assertIn('检测失败', texts['driver'])
+        self.assertNotIn('\n', texts['driver'])
+
+    def test_setup_finished_marks_prompted_and_refreshes(self):
+        app = self.app
+        app.win = mock.Mock()
+        app._setup_in_progress = True
+        with mock.patch.object(
+                self.app_mod.appimage, 'mark_prompted') as mark:
+            app._on_setup_finished(True, 'done')
+        mark.assert_called_once_with()
+        self.assertFalse(app._setup_in_progress)
+        self.assertTrue(app.win._refresh_diagnostics.called)
+        dialog = app._setup_result_dialog
+        self.assertEqual(dialog.kwargs.get('heading'), '系统权限配置完成')
+        self.assertTrue(dialog.presented)
+        self.assertEqual(
+            dialog.responses, [('ok', '好的')])
+
+    def test_uninstall_system_worker_reports_and_refreshes(self):
+        app = self.app
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'run_uninstall_system',
+                return_value=(True, 'ok')) as run, \
+                mock.patch.object(
+                    self.app_mod.appimage, 'mark_prompted') as mark, \
+                mock.patch.object(self.app_mod.threading, 'Thread') as thread_cls:
+            app._start_uninstall_system()
+            self.assertTrue(app._uninstall_in_progress)
+            thread_cls.return_value.start.assert_called_once()
+            target = thread_cls.call_args.kwargs['target']
+            target()
+            run.assert_called_once_with()
+            self.assertTrue(self.idle_calls)
+            callback, args = self.idle_calls[-1]
+            callback(*args)
+        self.assertTrue(app.engine.stop.called)
+        self.assertFalse(app._uninstall_in_progress)
+        self.assertTrue(app.engine.start.called)
+        mark.assert_called_once_with()
+        self.assertTrue(app.win._refresh_diagnostics.called)
+        dialog = app._setup_result_dialog
+        self.assertEqual(dialog.kwargs.get('heading'), '系统权限卸载完成')
+        self.assertEqual(dialog.kwargs.get('body'), '系统级权限配置已移除。')
+
+    def test_reset_config_and_restart_reexecs_ui(self):
+        app = self.app
+        with mock.patch.object(self.app_mod.os, 'execv') as execv:
+            app._reset_config_and_restart()
+        app.config.reset.assert_called_once_with()
+        self.assertTrue(app.engine.stop.called)
+        execv.assert_called_once()
+        _filename, argv = execv.call_args[0]
+        self.assertEqual(argv[-2:], ['-m', 'ui.app'])
+        self.assertTrue(app._quitting)
+
+    def test_reset_config_blocked_during_privileged_operation(self):
+        app = self.app
+        app.win = mock.Mock()
+        app._uninstall_in_progress = True
+        with mock.patch.object(self.app_mod.os, 'execv') as execv:
+            app._reset_config_and_restart()
+        app.config.reset.assert_not_called()
+        execv.assert_not_called()
+        self.assertEqual(
+            app._setup_result_dialog.kwargs.get('heading'), '操作进行中')
+
+    def test_reset_config_failure_shows_dialog_without_restart(self):
+        app = self.app
+        app.win = mock.Mock()
+        app.config.reset.side_effect = OSError('readonly')
+        with mock.patch.object(self.app_mod.os, 'execv') as execv:
+            app._reset_config_and_restart()
+        execv.assert_not_called()
+        self.assertEqual(
+            app._setup_result_dialog.kwargs.get('heading'), '重置配置失败')
+        self.assertIn('readonly',
+                      app._setup_result_dialog.kwargs.get('body', ''))
+
+    def test_restart_exec_failure_falls_back_to_quit(self):
+        app = self.app
+        with mock.patch.object(
+                self.app_mod.os, 'execv', side_effect=OSError('nope')):
+            app._restart_application()
+        self.assertEqual(app.quit_calls, 1)
+
+    def test_diagnostics_refresh_while_loading_is_queued(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win._diag_loading = True
+        win._diag_refresh_pending = False
+        win._refresh_diagnostics()
+        self.assertTrue(win._diag_refresh_pending)
+        win._diag_loading = False
+        win._diag_report = {'stale': True}
+        win._diag_summary = {'stale': True}
+        win._diag_error = None
+        with mock.patch.object(win, '_update_diag_rows'), \
+                mock.patch.object(win, '_refresh_diagnostics') as again:
+            win._on_diagnostics_done(None, None, 'boom')
+        again.assert_called_once_with()
+        self.assertFalse(win._diag_refresh_pending)
+        self.assertIsNone(win._diag_report)
+        self.assertIsNone(win._diag_summary)
+        self.assertEqual(win._diag_error, 'boom')
 
 
 @unittest.skipUnless(_has_gi(), 'PyGObject not available')
