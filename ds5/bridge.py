@@ -204,6 +204,8 @@ def _input_entries_for_hid(hid_id, sysfs_root=None, dev_root=None):
         if hid_id not in rp:
             continue
         name = os.path.basename(node)
+        if not name.startswith(('event', 'js', 'mouse')):
+            continue
         entries.append((node, rp, name, dev_root_path / 'input' / name))
     return entries
 
