@@ -350,9 +350,9 @@ def manual_setup_hint(env=None):
     return './install.sh --setup-root'
 
 
-def should_offer_setup_prompt(env=None):
+def should_offer_setup_prompt():
     """Whether the UI should show the one-time system setup prompt."""
-    env = _env(env)
+    env = _env(None)
     if not is_appimage(env):
         return False
     if not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
