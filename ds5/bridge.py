@@ -232,6 +232,8 @@ def _parse_local_mac_bytes(uniq):
 
 
 class BridgeBackend(DeviceBackend):
+    # Audio queue depths stay conservative; lower them only if real-device
+    # drop statistics (iso_out_drops / opus_drops / haptic_drops) justify it.
     ISO_OUT_QUEUE_MAX = 4
     HID_IN_QUEUE_MAX = 4
     MAX_PENDING_PACKETS = 3

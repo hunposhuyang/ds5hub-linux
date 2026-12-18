@@ -174,8 +174,10 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(report[1], 0x00)
 
         # Block 0x91 (config): bytes 2..11 (9 bytes: 2 header + 7 payload).
+        # Bytes 5..8 stay 0x40; byte 9 is the audio buffer depth.
         self.assertEqual(report[2:5], b'\x91\x07\xfe')
-        self.assertEqual(bytes(report[5:10]), bytes([0x60]) * 5)
+        self.assertEqual(bytes(report[5:9]), bytes([0x40]) * 4)
+        self.assertEqual(report[9], 0x60)
         self.assertEqual(report[10], 0)
 
         # Block 0x90 (state): bytes 11..76 (65 bytes: 2 header + 63 payload).
@@ -194,6 +196,29 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(bytes(report[344:394]), bytes(50))
         self.assertEqual(bytes(report[394:398]), hp.crc32_for(0xA2, report))
         self.assertEqual(bytes(report[394:398]), ref_crc32(0xA2, report))
+
+    def test_config_buffer_depth_default_mic_and_overrides(self):
+        default = hp.StreamReport().build(common47=self.common)
+        self.assertEqual(default[2:5], b'\x91\x07\xfe')
+        self.assertEqual(bytes(default[5:9]), bytes([0x40]) * 4)
+        self.assertEqual(default[9], 0x20)
+        self.assertEqual(default[10], 0)
+
+        # Constructor override supports A/B tests (e.g. 0x10 / 0x40).
+        low = hp.StreamReport(latency=0x10).build(common47=self.common)
+        self.assertEqual(bytes(low[5:9]), bytes([0x40]) * 4)
+        self.assertEqual(low[9], 0x10)
+        low2 = hp.StreamReport(latency=0x10).build(
+            common47=self.common, latency=0x40)
+        self.assertEqual(low2[9], 0x40)
+
+        # Per-build override and mic mask: only mask and byte 9 change.
+        mic = hp.StreamReport().build(
+            common47=self.common, latency=0x08, mic=True)
+        self.assertEqual(mic[4], 0xFF)
+        self.assertEqual(bytes(mic[5:9]), bytes([0x40]) * 4)
+        self.assertEqual(mic[9], 0x08)
+        self.assertEqual(bytes(mic[394:398]), ref_crc32(0xA2, mic))
 
     def test_omit_opus_and_haptics(self):
         builder = hp.StreamReport()
@@ -229,7 +254,8 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual([p[1] for p in (p1, p2, p3)], [0x00, 0x10, 0x20])
         self.assertEqual([p[10] for p in (p1, p2, p3)], [5, 6, 7])
         for p in (p1, p2, p3):
-            self.assertEqual(bytes(p[5:10]), bytes([0x70]) * 5)
+            self.assertEqual(bytes(p[5:9]), bytes([0x40]) * 4)
+            self.assertEqual(p[9], 0x70)
             self.assertEqual(bytes(p[394:398]), ref_crc32(0xA2, p))
 
         explicit = builder.build(audio_seq=200, seq=15)

@@ -148,24 +148,32 @@ def bt_output(seq: int, **fields) -> bytearray:
 
 _UNSET = object()
 
+# Stream config block layout: bytes 5..8 keep their historical fill value;
+# byte 9 is the controller audio buffer depth (upstream ds5-native
+# BufferDepth), roughly 50-75 ms at 0x40, 40 ms at 0x20 and 28 ms at 0x10.
+STREAM_CONFIG_FILL = 0x40
+STREAM_DEFAULT_LATENCY = 0x20
+
 
 class StreamReport:
     """Builder for 398-byte Bluetooth 0x36 audio/haptics stream packets.
 
     Layout verified against SAxense / DS5_Bridge / DS5Dongle captures:
       [2:11]    config block 0x91 len 7: mask (0xFE, or 0xFF with mic),
-                5x buffer depth, audio packet counter
+                4x fill (0x40), buffer depth at byte 9, audio packet counter
       [11:76]   state block 0x90 len 63: 47-byte common state + 16 zero bytes
       [76:142]  haptics block 0x92 len 64: 64-byte S8 stereo 3 kHz PCM
       [142:344] speaker block 0x93 len 200: 200-byte Opus frame
       [394:398] CRC32 (seed 0xA2)
 
-    The instance keeps packet and audio sequence counters; each build advances
-    them unless an explicit value is supplied.
+    ``latency`` (and the per-build override) sets only config payload byte 9,
+    the controller audio buffer depth. The instance keeps packet and audio
+    sequence counters; each build advances them unless an explicit value is
+    supplied.
     """
 
-    def __init__(self, common47=None, latency=0x40, audio_seq=0,
-                 haptics64=None, opus200=None, seq=0):
+    def __init__(self, common47=None, latency=STREAM_DEFAULT_LATENCY,
+                 audio_seq=0, haptics64=None, opus200=None, seq=0):
         self.common47 = common47
         self.latency = latency
         self.audio_seq = audio_seq
@@ -217,10 +225,13 @@ class StreamReport:
         out[1] = packet_seq << 4
 
         # Config block 0x91 at bytes 2..10 (9 bytes: id, len, 7 payload).
+        # Only byte 9 is the controller audio buffer depth; bytes 5..8 keep
+        # their historical 0x40 fill so the depth change stays isolated.
         out[2] = 0x91
         out[3] = 0x07
         out[4] = 0xFE | (1 if mic else 0)
-        out[5:10] = bytes((lat,)) * 5
+        out[5:9] = bytes((STREAM_CONFIG_FILL,)) * 4
+        out[9] = lat
         out[10] = audio
 
         # State block 0x90 at bytes 11..75 (65 bytes: id, len, 63 payload).
