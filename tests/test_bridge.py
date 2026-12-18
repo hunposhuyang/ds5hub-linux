@@ -724,6 +724,33 @@ class BridgeMicTest(unittest.TestCase):
         finally:
             backend.stop_all()
 
+    def test_enabling_mic_resends_hardware_unmute_report(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        backend.on_alt_setting(2, 1)
+        with bt.lock:
+            writes = [bytes(w) for w in bt.writes]
+        controls = [w for w in writes if len(w) == 142 and w[0] == 0x32]
+        unmute = [w for w in writes
+                  if len(w) == 78 and w[0] == 0x31
+                  and (w[4] & 0x03) == 0x03
+                  and w[11] == 0
+                  and (w[12] & 0x10) == 0]
+        self.assertEqual(len(controls), 1)
+        self.assertEqual(controls[0][4] & 0x01, 0x01)
+        self.assertEqual(len(unmute), 1, 'mic enable did not resend unmute report')
+        self.assertEqual(controls[0][1] >> 4, 0)
+        self.assertEqual(unmute[0][1] >> 4, 1)
+        # Disabling the mic must not send an extra unmute report.
+        with bt.lock:
+            bt.writes.clear()
+        backend.on_alt_setting(2, 0)
+        with bt.lock:
+            off_writes = [bytes(w) for w in bt.writes]
+        self.assertEqual(len(off_writes), 1)
+        self.assertEqual(off_writes[0][0], 0x32)
+        self.assertEqual(off_writes[0][4] & 0x01, 0)
+
     def test_mic_control_report(self):
         from ds5 import btmic, hidproto
         rep = btmic.mic_control_report(3, True)

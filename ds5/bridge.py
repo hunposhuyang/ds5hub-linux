@@ -280,6 +280,7 @@ class BridgeBackend(DeviceBackend):
         self.mic_packets = 0
         self.mic_denoise = None
         self._mic_control_lock = threading.Lock()
+        self._mic_toggle_lock = threading.Lock()
         self.mic_level = 0.0
         self._mic_in_sumsq = 0.0
         self._mic_out_sumsq = 0.0
@@ -495,12 +496,18 @@ class BridgeBackend(DeviceBackend):
 
     def set_mic(self, enable: bool) -> None:
         enable = bool(enable)
-        if enable == self.mic_enabled:
-            return
-        seq = self.next_seq()
-        self.mic_enabled = enable
-        self.mic.reset()
-        self._bt_write(mic_control_report(seq, enable))
+        with self._mic_toggle_lock:
+            if enable == self.mic_enabled:
+                return
+            seq = self.next_seq()
+            self.mic_enabled = enable
+            self.mic.reset()
+            self._bt_write(mic_control_report(seq, enable))
+            if enable:
+                # Enabling the stream can leave the controller's hardware mute
+                # latched (e.g. after the host switched away and back), so send
+                # the unmute LED report again in the same ordered sequence.
+                self._send_unmute_mic_report()
 
     def on_audio_control(self, unit, selector, channel, value):
         with self.audio_lock:
@@ -719,19 +726,20 @@ class BridgeBackend(DeviceBackend):
         if self._cleanup_done:
             return
         self._cleanup_done = True
-        seq = self.next_seq()
-        with self.lock:
-            self.mic_enabled = False
-            self.iso_out_queue.clear()
-            self.opus_pending.clear()
-            self.haptic_pending.clear()
-            self.hid_in = None
-            self.hid_in_queue.clear()
-        try:
-            self.mic.reset()
-        except Exception:
-            pass
-        self._bt_write(mic_control_report(seq, False))
+        with self._mic_toggle_lock:
+            seq = self.next_seq()
+            with self.lock:
+                self.mic_enabled = False
+                self.iso_out_queue.clear()
+                self.opus_pending.clear()
+                self.haptic_pending.clear()
+                self.hid_in = None
+                self.hid_in_queue.clear()
+            try:
+                self.mic.reset()
+            except Exception:
+                pass
+            self._bt_write(mic_control_report(seq, False))
         try:
             off = triggers.effect_off()
             rep = hidproto.bt_output(self.next_seq(), right_effect=off, left_effect=off)
