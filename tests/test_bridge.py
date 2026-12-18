@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
 
 from ds5 import bridge as bridge_mod  # noqa: E402
 from ds5 import hidproto  # noqa: E402
-from ds5.bridge import BridgeBackend  # noqa: E402
+from ds5.bridge import BridgeBackend, MIC_INPUT_GAIN  # noqa: E402
 from ds5.usbip import protocol as proto  # noqa: E402
 from ds5.usbip.server import UsbipServer  # noqa: E402
 
@@ -948,9 +948,12 @@ class BridgeMicTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(processed)))
         # Spectral denoise alone reaches roughly -9 dB on this noise; the
         # optional RNNoise stage reduces it further when available.  Keep a
-        # version-independent threshold for both configurations.
+        # version-independent threshold for both configurations.  The denoise
+        # path applies MIC_INPUT_GAIN before the processor, so compare against
+        # the boosted input to measure attenuation independently of the gain.
         limit = 0.3 if rn else 0.5
-        self.assertLess(rms(processed[4800:]), rms(raw[4800:]) * limit)
+        boosted_raw = raw[4800:] * MIC_INPUT_GAIN
+        self.assertLess(rms(processed[4800:]), rms(boosted_raw) * limit)
         status = backend.mic_status()
         self.assertTrue(status['active'])
         self.assertTrue(status['denoise_enabled'])
