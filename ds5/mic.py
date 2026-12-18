@@ -23,8 +23,11 @@ from .audio import (
     destroy_pw_node,
     find_dualsense_source,
     host_env,
+    is_virtual_mic_sink,
+    list_pulse_sinks,
     pactl_default_sink,
     pw_cat_supports_raw,
+    select_restore_default_sink,
     set_pulse_default_sink,
 )
 from .rnnoise import (
@@ -463,6 +466,9 @@ class MicBridge:
         self._in_count = 0
         self._out_count = 0
         self._error = None
+        self._default_sink_target = ''
+        self._default_sink_error = None
+        self._default_sink_retry_at = 0.0
 
     def set_threshold_db(self, threshold_db):
         with self._lock:
@@ -545,12 +551,85 @@ class MicBridge:
         except Exception:
             return False
 
-    def _restore_default_sink(self, previous):
-        if not previous or previous == self.sink_name:
+    def _list_sinks(self):
+        backend = self._backend
+        if backend is not None:
+            fn = getattr(backend, 'list_sinks', None)
+            if not callable(fn):
+                return []
+            try:
+                return list(fn() or [])
+            except Exception:
+                return []
+        try:
+            return list(list_pulse_sinks() or [])
+        except Exception:
+            return []
+
+    def _choose_default_sink_target(self, previous):
+        prev = str(previous or '').strip()
+        if prev and prev != self.sink_name and not is_virtual_mic_sink(prev):
+            return prev
+        return select_restore_default_sink('', self.sink_name,
+                                           self._list_sinks())
+
+    def _set_default_sink_error(self, message):
+        with self._lock:
+            self._default_sink_error = str(message) if message else None
+
+    def _restore_default_sink(self, previous=None):
+        target = self._choose_default_sink_target(previous)
+        if target:
+            self._default_sink_target = target
+        try:
+            current = self._default_sink()
+        except Exception:
+            current = ''
+        if current != self.sink_name:
+            if current and not is_virtual_mic_sink(current):
+                self._set_default_sink_error(None)
             return False
-        if self._default_sink() != self.sink_name:
+        target = target or self._default_sink_target
+        if not target:
+            self._set_default_sink_error(
+                '无法恢复默认输出：没有可用的输出设备')
             return False
-        return self._set_default_sink(previous)
+        backend = self._backend
+        restore_backend = getattr(
+            backend, 'restore_default_sink_after_virtual', None)
+        if callable(restore_backend):
+            try:
+                ok = bool(restore_backend(self.sink_name, target))
+            except Exception as exc:
+                self._set_default_sink_error(
+                    f'恢复默认输出失败: {exc}')
+                return False
+            if ok:
+                self._default_sink_target = target
+                self._set_default_sink_error(None)
+                return True
+            err = getattr(backend, 'default_sink_restore_error', None)
+            self._set_default_sink_error(
+                err or f'恢复默认输出失败: {target}')
+            return False
+        if self._set_default_sink(target):
+            self._default_sink_target = target
+            self._set_default_sink_error(None)
+            return True
+        self._set_default_sink_error(f'恢复默认输出失败: {target}')
+        return False
+
+    def ensure_default_sink(self, force=False):
+        """Retry restoring the default sink if the virtual mic took over."""
+        now = time.monotonic()
+        if not force and now < self._default_sink_retry_at:
+            return False
+        self._default_sink_retry_at = now + 1.0
+        try:
+            return self._restore_default_sink(self._default_sink_target)
+        except Exception as exc:
+            self._set_default_sink_error(f'恢复默认输出失败: {exc}')
+            return False
 
     def _spawn_capture(self, source, env=None):
         mode = self.capture_backend
@@ -686,12 +765,15 @@ class MicBridge:
                         description='DualSense denoised microphone',
                         channels=2)
                     self._sink_node_id = node_id
+                self._default_sink_target = self._choose_default_sink_target(
+                    previous_default)
                 try:
                     # module-switch-on-connect may make the new null sink
                     # the default; restore the user's previous default.
                     self._restore_default_sink(previous_default)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._set_default_sink_error(
+                        f'恢复默认输出失败: {exc}')
                 play = self._spawn_playback(self.sink_name)
                 self._play = play
                 cap, backend = self._spawn_capture(source)
@@ -989,7 +1071,8 @@ class MicBridge:
                 'level': float(self._level),
                 'input_rms': in_rms,
                 'output_rms': out_rms,
-                'error': self._error,
+                'error': self._error or self._default_sink_error,
+                'default_sink_error': self._default_sink_error,
                 'denoise_enabled': bool(self.denoise.enabled),
                 'strength': float(self.denoise.strength),
                 'gate_enabled': bool(self.denoise.gate_enabled),

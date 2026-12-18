@@ -576,6 +576,30 @@ def _looks_like_dualsense(text):
     return False
 
 
+def is_virtual_mic_sink(name):
+    """Return True for the runtime virtual microphone sink name."""
+    return str(name or '').startswith('ds5-mic-dn')
+
+
+def select_restore_default_sink(previous, virtual_name, available=()):
+    """Pick a non-virtual sink to restore as default.
+
+    Prefer *previous* when it is valid; otherwise return the first available
+    sink that is neither the virtual sink nor another virtual mic sink.
+    """
+    prev = str(previous or '').strip()
+    virtual_name = str(virtual_name or '').strip()
+    if prev and prev != virtual_name and not is_virtual_mic_sink(prev):
+        return prev
+    for name in available or ():
+        name = str(name or '').strip()
+        if (not name or name == virtual_name
+                or is_virtual_mic_sink(name)):
+            continue
+        return name
+    return ''
+
+
 def _endpoint_text(item):
     props = item.get('properties') or {}
     bits = [str(item.get('name', '')), str(item.get('description', ''))]
@@ -1004,7 +1028,7 @@ def _pactl_json_items(kind, timeout=3.0, env=None):
 
 
 def _is_our_virtual_sink_name(name):
-    return str(name).startswith('ds5-mic-dn')
+    return is_virtual_mic_sink(name)
 
 
 def _pulse_endpoint_is_source_monitor(name, props):

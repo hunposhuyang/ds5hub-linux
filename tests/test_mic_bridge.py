@@ -201,6 +201,7 @@ class _FakeMicBridge:
         self.active = False
         self.stopped = 0
         self.started = 0
+        self.ensure_calls = []
         self.metrics = {'level': 0.25, 'input_rms': 0.5, 'output_rms': 0.1}
         self.error = None
         _FakeMicBridge.instances.append(self)
@@ -231,6 +232,10 @@ class _FakeMicBridge:
     def set_rnnoise_enabled(self, enabled):
         self.denoise.set_rnnoise_enabled(enabled)
         return self
+
+    def ensure_default_sink(self, force=False):
+        self.ensure_calls.append(bool(force))
+        return False
 
     def status(self):
         return {
@@ -502,6 +507,18 @@ class EngineMicWiringTests(unittest.TestCase):
         self.assertTrue(eng._mic.active)
         self.assertIsNone(eng.status['mic_error'])
 
+    def test_engine_tick_retries_mic_bridge_default_sink_restore(self):
+        eng = self._engine({'mic_denoise': False})
+        eng._sync_mic()
+        bridge = eng._mic
+        self.assertEqual(bridge.ensure_calls, [])
+        eng._mic_default_sink_check_at = 0.0
+        eng._sync_mic()
+        self.assertEqual(bridge.ensure_calls, [True])
+        # Throttled on the next tick (one pactl probe per second).
+        eng._sync_mic()
+        self.assertEqual(bridge.ensure_calls, [True])
+
     def test_expose_mic_status_gate_fallback_uses_minus_80_boundary(self):
         eng = self._engine({'mic_denoise': True})
         for threshold, expected in ((-80.0, False), (-79.0, True),
@@ -546,14 +563,21 @@ class MicBridgeDefaultSinkTests(unittest.TestCase):
             self.name = 'pulse'
             self.current_default = 'builtin-sink'
             self.set_calls = []
+            self.set_result = True
+            self.sinks = ['builtin-sink', 'ds5-mic-dn']
             self.handle = types.SimpleNamespace(close=lambda: None,
                                                 node_id=None)
 
         def default_sink(self):
             return self.current_default
 
+        def list_sinks(self):
+            return list(self.sinks)
+
         def set_default_sink(self, name):
             self.set_calls.append(name)
+            if not self.set_result:
+                return False
             self.current_default = name
             return True
 
@@ -613,6 +637,95 @@ class MicBridgeDefaultSinkTests(unittest.TestCase):
             b.start()
             b.stop()
         setdef.assert_called_once_with('builtin-sink')
+
+    def test_start_records_restore_failure_and_ensure_retries(self):
+        backend = self._Backend()
+        backend.set_result = False
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      backend=backend)
+        with mock.patch.object(b, '_spawn_playback',
+                               return_value=_FakeProc()), \
+                mock.patch.object(b, '_spawn_capture',
+                                  return_value=(_FakeProc(), 'parec')), \
+                mock.patch.object(mic_mod.threading, 'Thread',
+                                  self._FakeThread):
+            b.start()
+            st = b.status()
+            self.assertTrue(st['active'])
+            self.assertIsNotNone(st['default_sink_error'])
+            self.assertIn('恢复默认输出失败', st['error'] or '')
+            self.assertEqual(backend.set_calls, ['builtin-sink'])
+            self.assertEqual(backend.current_default, 'ds5-mic-dn')
+
+            backend.set_result = True
+            self.assertTrue(b.ensure_default_sink(force=True))
+            self.assertEqual(backend.set_calls,
+                             ['builtin-sink', 'builtin-sink'])
+            self.assertEqual(backend.current_default, 'builtin-sink')
+            st = b.status()
+            self.assertIsNone(st['default_sink_error'])
+            self.assertIsNone(st['error'])
+            b.stop()
+
+    def test_late_switch_on_connect_after_start_is_restored_by_retry(self):
+        class NoSwitchBackend(MicBridgeDefaultSinkTests._Backend):
+            def create_virtual_sink(self, name, description=None, channels=2):
+                return self.handle
+
+        backend = NoSwitchBackend()
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      backend=backend)
+        with mock.patch.object(b, '_spawn_playback',
+                               return_value=_FakeProc()), \
+                mock.patch.object(b, '_spawn_capture',
+                                  return_value=(_FakeProc(), 'parec')), \
+                mock.patch.object(mic_mod.threading, 'Thread',
+                                  self._FakeThread):
+            b.start()
+            self.assertEqual(backend.set_calls, [])
+            # switch-on-connect runs only after the immediate check.
+            backend.current_default = 'ds5-mic-dn'
+            self.assertTrue(b.ensure_default_sink(force=True))
+            self.assertEqual(backend.set_calls, ['builtin-sink'])
+            self.assertEqual(backend.current_default, 'builtin-sink')
+            b.stop()
+
+    def test_start_when_virtual_sink_already_default_chooses_other_sink(self):
+        backend = self._Backend()
+        backend.current_default = 'ds5-mic-dn'
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      backend=backend)
+        with mock.patch.object(b, '_spawn_playback',
+                               return_value=_FakeProc()), \
+                mock.patch.object(b, '_spawn_capture',
+                                  return_value=(_FakeProc(), 'parec')), \
+                mock.patch.object(mic_mod.threading, 'Thread',
+                                  self._FakeThread):
+            b.start()
+        self.assertEqual(backend.set_calls, ['builtin-sink'])
+        self.assertEqual(backend.current_default, 'builtin-sink')
+        self.assertIsNone(b.status()['default_sink_error'])
+        b.stop()
+
+    def test_start_without_other_sink_records_error(self):
+        backend = self._Backend()
+        backend.current_default = 'ds5-mic-dn'
+        backend.sinks = ['ds5-mic-dn']
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      backend=backend)
+        with mock.patch.object(b, '_spawn_playback',
+                               return_value=_FakeProc()), \
+                mock.patch.object(b, '_spawn_capture',
+                                  return_value=(_FakeProc(), 'parec')), \
+                mock.patch.object(mic_mod.threading, 'Thread',
+                                  self._FakeThread):
+            b.start()
+        self.assertEqual(backend.set_calls, [])
+        st = b.status()
+        self.assertTrue(st['active'])
+        self.assertIsNotNone(st['default_sink_error'])
+        self.assertIn('没有可用的输出设备', st['error'] or '')
+        b.stop()
 
 
 class MicBridgeGenerationTests(unittest.TestCase):

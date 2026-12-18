@@ -1035,6 +1035,24 @@ class MonitorPlanTests(unittest.TestCase):
             audio.resolve_monitor_plan('ds-sink', None, lambda _n: 4)
 
 
+class RestoreSinkHelperTests(unittest.TestCase):
+    def test_is_virtual_mic_sink_matches_runtime_name(self):
+        self.assertTrue(audio.is_virtual_mic_sink('ds5-mic-dn'))
+        self.assertTrue(audio.is_virtual_mic_sink('ds5-mic-dn-extra'))
+        self.assertFalse(audio.is_virtual_mic_sink('builtin-sink'))
+        self.assertFalse(audio.is_virtual_mic_sink(None))
+
+    def test_select_restore_default_sink_prefers_previous_or_available(self):
+        self.assertEqual(audio.select_restore_default_sink(
+            'builtin', 'ds5-mic-dn', ['ds5-mic-dn', 'hdmi']), 'builtin')
+        self.assertEqual(audio.select_restore_default_sink(
+            'ds5-mic-dn', 'ds5-mic-dn', ['ds5-mic-dn', 'builtin']), 'builtin')
+        self.assertEqual(audio.select_restore_default_sink(
+            '', 'ds5-mic-dn', ['ds5-mic-dn']), '')
+        self.assertEqual(audio.select_restore_default_sink(
+            'ds5-mic-dn', 'ds5-mic-dn', ['ds5-mic-dn-x', 'other']), 'other')
+
+
 @unittest.skipUnless(PIPEWIRE_PULSE_AVAILABLE and shutil.which('pw-cli'),
                      'PipeWire pulse-compatible session not available')
 class VirtualSinkTests(unittest.TestCase):

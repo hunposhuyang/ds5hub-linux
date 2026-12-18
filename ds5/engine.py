@@ -128,6 +128,7 @@ class Engine:
         self._restore_deadline = 0.0
         self._restore_prior = ''
         self._restore_armed_key = None
+        self._mic_default_sink_check_at = 0.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
         self._monitor_retry_at = 0.0
@@ -502,9 +503,15 @@ class Engine:
         self._sync_mic()
 
     # ---------- default sink isolation ----------
-    @staticmethod
-    def _is_virtual_mic_sink(name):
-        return str(name or '').startswith('ds5-mic-dn')
+    def _is_virtual_mic_sink(self, name):
+        name = str(name or '')
+        if not name:
+            return False
+        if name.startswith('ds5-mic-dn'):
+            return True
+        mic = getattr(self, '_mic', None)
+        sink_name = getattr(mic, 'sink_name', None)
+        return bool(sink_name and name == sink_name)
 
     def _default_sink_is_dualsense(self, name):
         name = str(name or '')
@@ -559,21 +566,37 @@ class Engine:
         except Exception:
             return False
 
-    def _pick_switch_default_sink(self, backend):
-        sinks = [name for name in self._list_available_sinks(backend)
-                 if name != self._sink
-                 and not self._is_virtual_mic_sink(name)
-                 and not self._default_sink_is_dualsense(name)]
-        if not sinks:
-            return None
+    def _pick_switch_default_sink(self, backend, allow_dualsense=False):
+        names = self._list_available_sinks(backend)
+        primary = []
+        fallback = []
+        for name in names:
+            if not name or self._is_virtual_mic_sink(name):
+                continue
+            if self._default_sink_is_dualsense(name):
+                if allow_dualsense:
+                    fallback.append(name)
+            else:
+                primary.append(name)
         prior = self._prior_default_sink
-        if prior and prior in sinks:
-            return prior
-        for name in sinks:
+        if prior and not self._is_virtual_mic_sink(prior):
+            if prior in primary:
+                return prior
+            if allow_dualsense and prior in fallback:
+                return prior
+        for name in primary:
             low = name.lower()
             if 'pci' in low or 'builtin' in low:
                 return name
-        return sinks[0]
+        if primary:
+            return primary[0]
+        if allow_dualsense:
+            if fallback:
+                return fallback[0]
+            sink = self._sink
+            if sink and not self._is_virtual_mic_sink(sink):
+                return sink
+        return None
 
     def _arm_default_sink_restore(self, dev):
         key = (getattr(dev, 'path', None), getattr(dev, 'bus', None),
@@ -595,6 +618,35 @@ class Engine:
         self._restore_deadline = 0.0
         self._restore_prior = ''
 
+    def _handle_virtual_mic_default(self, current, backend):
+        self.status['default_sink_is_dualsense'] = False
+        prior = self._prior_default_sink
+        if (not prior or prior == current
+                or self._is_virtual_mic_sink(prior)):
+            prior = ''
+        target = prior
+        if target:
+            available = self._list_available_sinks(backend)
+            if available and target not in available:
+                target = ''
+        if target and self._set_backend_default_sink(backend, target):
+            is_dualsense = self._default_sink_is_dualsense(target)
+            if not is_dualsense:
+                self._prior_default_sink = target
+            self.status['default_sink'] = target
+            self.status['default_sink_is_dualsense'] = is_dualsense
+            self.status['default_sink_warning'] = None
+            self.status['default_sink_restored'] = True
+            self.status['can_switch_default_sink'] = False
+            return target
+        self.status['default_sink_restored'] = False
+        switch_target = self._pick_switch_default_sink(
+            backend, allow_dualsense=True)
+        self.status['can_switch_default_sink'] = bool(switch_target)
+        self.status['default_sink_warning'] = (
+            '默认输出是虚拟麦克风，系统声音会无声')
+        return current
+
     def _observe_default_sink(self, allow_restore=False, backend=None):
         backend = backend or getattr(self, '_backend', None)
         if backend is None:
@@ -615,11 +667,7 @@ class Engine:
             return ''
         self.status['default_sink'] = current
         if self._is_virtual_mic_sink(current):
-            self.status['default_sink_is_dualsense'] = False
-            self.status['default_sink_warning'] = None
-            self.status['default_sink_restored'] = False
-            self.status['can_switch_default_sink'] = False
-            return current
+            return self._handle_virtual_mic_default(current, backend)
         if not self._default_sink_is_dualsense(current):
             self._prior_default_sink = current
             self.status['default_sink_is_dualsense'] = False
@@ -662,14 +710,21 @@ class Engine:
         backend = getattr(self, '_backend', None)
         if backend is None:
             return None
-        target = self._pick_switch_default_sink(backend)
+        try:
+            current = backend.default_sink() or ''
+        except Exception:
+            current = ''
+        target = self._pick_switch_default_sink(
+            backend, allow_dualsense=self._is_virtual_mic_sink(current))
         if not target or not self._set_backend_default_sink(backend, target):
             return None
         self._clear_restore_pending()
         self._prior_default_sink = target
+        is_dualsense = self._default_sink_is_dualsense(target)
         self.status['default_sink'] = target
-        self.status['default_sink_is_dualsense'] = False
-        self.status['default_sink_warning'] = None
+        self.status['default_sink_is_dualsense'] = is_dualsense
+        self.status['default_sink_warning'] = (
+            '系统立体声会上混到后声道并与触觉叠加' if is_dualsense else None)
         self.status['default_sink_restored'] = False
         self.status['can_switch_default_sink'] = False
         return target
@@ -1060,6 +1115,16 @@ class Engine:
         self.status['mic_gate_threshold_db'] = threshold
         self.status['mic_strength'] = strength
         now = time.monotonic()
+        active_mic = self._mic
+        if active_mic is not None:
+            ensure = getattr(active_mic, 'ensure_default_sink', None)
+            if (callable(ensure)
+                    and now >= getattr(self, '_mic_default_sink_check_at', 0.0)):
+                self._mic_default_sink_check_at = now + 1.0
+                try:
+                    ensure(force=True)
+                except Exception:
+                    pass
         link = self.link
         link_stop = getattr(link, 'stop', None) if link is not None else None
         link_ready = (link is not None and

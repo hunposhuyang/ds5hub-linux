@@ -20,6 +20,7 @@ class AudioBackend:
 
     def __init__(self, probe):
         self.probe = probe
+        self.default_sink_restore_error = None
 
     @property
     def capabilities(self):
@@ -59,6 +60,50 @@ class AudioBackend:
         return 1.0, False
 
     def set_sink_volume(self, sink_name, percent=100):
+        return False
+
+    def restore_default_sink_after_virtual(self, name, previous=''):
+        """If *name* is the default sink, restore a non-virtual sink.
+
+        Records failure in ``default_sink_restore_error`` so callers can keep
+        retrying on later ticks.  Returns True only when this call restored
+        the default sink.
+        """
+        if not name:
+            return False
+        try:
+            current = self.default_sink() or ''
+        except Exception:
+            current = ''
+        if current != name:
+            if current and not audio_mod.is_virtual_mic_sink(current):
+                self.default_sink_restore_error = None
+            return False
+        prev = str(previous or '').strip()
+        target = ''
+        if (prev and prev != name
+                and not audio_mod.is_virtual_mic_sink(prev)):
+            target = prev
+        else:
+            try:
+                sinks = self.list_sinks() or []
+            except Exception:
+                sinks = []
+            target = audio_mod.select_restore_default_sink('', name, sinks)
+        if not target:
+            self.default_sink_restore_error = (
+                '无法恢复默认输出：没有可用的输出设备')
+            return False
+        try:
+            ok = bool(self.set_default_sink(target))
+        except Exception as exc:
+            self.default_sink_restore_error = (
+                f'恢复默认输出失败: {target}: {exc}')
+            return False
+        if ok:
+            self.default_sink_restore_error = None
+            return True
+        self.default_sink_restore_error = f'恢复默认输出失败: {target}'
         return False
 
 
@@ -141,14 +186,7 @@ class PulseBackend(AudioBackend):
         return tap
 
     def _restore_default_sink_after_null_sink(self, previous, name):
-        if not previous or not name or previous == name:
-            return False
-        try:
-            if (self.default_sink() or '') != name:
-                return False
-        except Exception:
-            return False
-        return self.set_default_sink(previous)
+        return self.restore_default_sink_after_virtual(name, previous)
 
     def create_virtual_sink(self, name, description=None, channels=2):
         cap = self.probe.capability('virtual_mic')
@@ -178,8 +216,8 @@ class PulseBackend(AudioBackend):
                 raise
         try:
             self._restore_default_sink_after_null_sink(previous, name)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.default_sink_restore_error = str(exc)
         return handle
 
     def sink_volume(self, sink_name):
@@ -283,11 +321,9 @@ class PipeWireBackend(AudioBackend):
             name, description=description, channels=channels,
             confirm_sink=False)
         try:
-            if (previous and previous != name
-                    and (self.default_sink() or '') == name):
-                self.set_default_sink(previous)
-        except Exception:
-            pass
+            self.restore_default_sink_after_virtual(name, previous)
+        except Exception as exc:
+            self.default_sink_restore_error = str(exc)
         return audio_mod.PipeWireVirtualSink(name, node_id)
 
     def sink_volume(self, sink_name):

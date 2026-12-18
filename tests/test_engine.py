@@ -1092,6 +1092,116 @@ class EngineDefaultSinkTests(unittest.TestCase):
         self.assertEqual(eng.switch_default_sink(), 'hdmi-sink')
         self.assertEqual(backend.default_sink_value, 'hdmi-sink')
 
+    def test_virtual_mic_default_restores_prior_non_virtual_sink(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds5-mic-dn',
+            sinks=['builtin-sink', 'ds5-mic-dn', 'ds-sink'])
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertEqual(eng.status['default_sink'], 'builtin-sink')
+        self.assertTrue(eng.status['default_sink_restored'])
+        self.assertIsNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['default_sink_is_dualsense'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+
+    def test_virtual_mic_default_ignores_virtual_prior_and_warns(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'ds5-mic-dn'
+        backend = _FakeAudioBackend(
+            default_sink='ds5-mic-dn',
+            sinks=['builtin-sink', 'ds5-mic-dn', 'ds-sink'])
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'ds5-mic-dn')
+        self.assertFalse(any(c[0] == 'set_default_sink'
+                             for c in backend.calls))
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertLessEqual(len(eng.status['default_sink_warning']), 40)
+        self.assertTrue(eng.status['can_switch_default_sink'])
+        self.assertFalse(eng.status['default_sink_restored'])
+        self.assertEqual(eng.switch_default_sink(), 'builtin-sink')
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+
+    def test_virtual_mic_default_restore_failure_warns_with_switch(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'gone-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds5-mic-dn',
+            sinks=['builtin-sink', 'ds5-mic-dn'],
+            set_default_result=False)
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'ds5-mic-dn')
+        self.assertFalse(any(c[0] == 'set_default_sink'
+                             for c in backend.calls))
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertLessEqual(len(eng.status['default_sink_warning']), 40)
+        self.assertTrue(eng.status['can_switch_default_sink'])
+        self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_virtual_mic_default_restore_set_failure_warns_with_switch(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds5-mic-dn',
+            sinks=['builtin-sink', 'ds5-mic-dn', 'ds-sink'],
+            set_default_result=False)
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'ds5-mic-dn')
+        self.assertIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertEqual(len(eng.status['default_sink_warning']) <= 40, True)
+        self.assertTrue(eng.status['can_switch_default_sink'])
+        self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_virtual_mic_default_only_sink_warns_without_switch(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(
+            default_sink='ds5-mic-dn', sinks=['ds5-mic-dn'])
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertLessEqual(len(eng.status['default_sink_warning']), 40)
+        self.assertFalse(eng.status['can_switch_default_sink'])
+        self.assertIsNone(eng.switch_default_sink())
+
+    def test_virtual_mic_default_falls_back_to_known_controller_sink(self):
+        class AnySinkBackend(_FakeAudioBackend):
+            def set_default_sink(self, name):
+                self.calls.append(('set_default_sink', name))
+                if not self.set_default_result:
+                    return False
+                self.default_sink_value = name
+                return True
+
+        eng = self._engine()
+        eng._sink = 'ds-sink'
+        backend = AnySinkBackend(
+            default_sink='ds5-mic-dn', sinks=['ds5-mic-dn'])
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertTrue(eng.status['can_switch_default_sink'])
+        self.assertEqual(eng.switch_default_sink(), 'ds-sink')
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+
+    def test_virtual_mic_default_detects_known_micbridge_sink_name(self):
+        eng = self._engine()
+        eng._mic = types.SimpleNamespace(sink_name='custom-mic-sink')
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='custom-mic-sink',
+            sinks=['builtin-sink', 'custom-mic-sink'])
+        eng._backend = backend
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertTrue(eng.status['default_sink_restored'])
+
     def test_audio_loop_runs_fixed_clock_without_monitor_tap(self):
         eng = self._engine()
         eng._engine = _FakeDsp()
