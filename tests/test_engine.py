@@ -273,6 +273,83 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         for t in threads:
             self.assertFalse(t.is_alive())
 
+    def test_stop_waits_for_inflight_bridge_start_and_tears_it_down(self):
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        eng.running.set()
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingBridge:
+            def __init__(self):
+                self.running = False
+                self.error = None
+                self.stop_calls = 0
+
+            def start(self):
+                self.started_at = time.monotonic()
+                started.set()
+                release.wait(2.0)
+                self.running = True
+                return True
+
+            def stop(self):
+                self.stop_calls += 1
+                self.running = False
+
+        bridge_ = BlockingBridge()
+        with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device', return_value=raw), \
+                mock.patch('ds5.bridge.Bridge', return_value=bridge_):
+            step_thread = threading.Thread(target=eng._bridge_step, daemon=True)
+            step_thread.start()
+            self.assertTrue(started.wait(1.0))
+            stop_thread = threading.Thread(target=eng.stop, daemon=True)
+            stop_thread.start()
+            time.sleep(0.05)
+            self.assertTrue(stop_thread.is_alive(),
+                            'stop returned while bridge start was in flight')
+            release.set()
+            step_thread.join(2.0)
+            stop_thread.join(2.0)
+        self.assertFalse(step_thread.is_alive())
+        self.assertFalse(stop_thread.is_alive())
+        self.assertGreaterEqual(bridge_.stop_calls, 1)
+        self.assertFalse(bridge_.running)
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'off')
+
+    def test_bridge_step_after_stop_does_not_start_bridge(self):
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device', return_value=raw), \
+                mock.patch('ds5.bridge.Bridge') as bridge_cls:
+            eng._bridge_step()
+        bridge_cls.assert_not_called()
+        self.assertIsNone(eng._bridge)
+
+    def test_stop_reports_bridge_error_from_stop_failure(self):
+        eng = Engine(self._config({'mic_denoise': False}), manage_bridge=True)
+        eng.running.set()
+        order = []
+
+        class ErrorBridge:
+            error = None
+
+            def stop(self):
+                order.append('stop')
+                raise RuntimeError('bridge stop boom')
+
+        eng._bridge = ErrorBridge()
+        eng.stop()
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'off')
+        self.assertIn('bridge stop boom', eng.status['bridge_error'] or '')
+        self.assertEqual(order, ['stop'])
+
     def test_pick_device_bt_uses_virtual_usb_when_bridge_running(self):
         eng = Engine(self._config({'connection': 'bt'}), manage_bridge=True)
         eng.running.set()

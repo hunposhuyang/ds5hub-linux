@@ -872,9 +872,13 @@ class Bridge:
                     # Roll back the successful playstation unbind.
                     self._needs_playstation_bind = True
                     self._needs_generic_unbind = False
-                    self._restore_driver_binding()
-                    raise RuntimeError(_driver_error(
-                        '绑定', DRIVER_HID_GENERIC, hid_id, path, exc)) from exc
+                    rollback_ok = self._restore_driver_binding()
+                    msg = _driver_error(
+                        '绑定', DRIVER_HID_GENERIC, hid_id, path, exc)
+                    if not rollback_ok and self.driver_error:
+                        msg = f'{msg}; 回滚失败: {self.driver_error}'
+                        self._error = msg
+                    raise RuntimeError(msg) from exc
                 self._generic_bound_by_us = True
                 self._needs_generic_unbind = True
                 self._needs_playstation_bind = True
@@ -983,12 +987,20 @@ class Bridge:
         self.hidden_modes[path] = mode
 
     def _restore_hidden_nodes(self):
+        failures = []
+        remaining = {}
         for path, mode in list(self.hidden_modes.items()):
             try:
                 os.chmod(path, mode)
-            except OSError:
-                pass
-        self.hidden_modes.clear()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                msg = f'恢复原始蓝牙输入节点权限失败 ({path}): {exc}'
+                failures.append(msg)
+                remaining[path] = mode
+                self._record_cleanup_error(msg)
+        self.hidden_modes = remaining
+        return failures
 
     def start(self):
         with self.lock:
@@ -1081,33 +1093,43 @@ class Bridge:
             except Exception as exc:
                 if not self.error:
                     self.error = str(exc)
-                if server is not None:
-                    try:
-                        server.stop()
-                    except Exception:
-                        pass
-                if backend is not None:
-                    try:
-                        backend.stop_all()
-                    except Exception:
-                        pass
-                if opened:
-                    try:
-                        dev.close()
-                    except Exception:
-                        pass
-                for fd in grabbed:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
                 try:
-                    self._restore_hidden_nodes()
+                    if server is not None:
+                        try:
+                            server.stop()
+                        except Exception as cleanup_exc:
+                            self._record_cleanup_error(
+                                f'停止 USB/IP 服务失败: {cleanup_exc}')
+                    if backend is not None:
+                        try:
+                            backend.stop_all()
+                        except Exception as cleanup_exc:
+                            self._record_cleanup_error(
+                                f'停止桥接后端失败: {cleanup_exc}')
                 finally:
                     try:
-                        self._restore_driver_binding()
+                        if opened:
+                            try:
+                                dev.close()
+                            except Exception as cleanup_exc:
+                                self._record_cleanup_error(
+                                    f'关闭蓝牙设备失败: {cleanup_exc}')
                     finally:
-                        self._running = False
+                        try:
+                            for fd in grabbed:
+                                try:
+                                    os.close(fd)
+                                except OSError as cleanup_exc:
+                                    self._record_cleanup_error(
+                                        f'关闭输入抓取失败: {cleanup_exc}')
+                        finally:
+                            try:
+                                self._restore_hidden_nodes()
+                            finally:
+                                try:
+                                    self._restore_driver_binding()
+                                finally:
+                                    self._running = False
                 return False
             self.dev = dev
             self.backend = backend
@@ -1118,57 +1140,81 @@ class Bridge:
             self._running = True
             return True
 
-    def _detach_vhci(self):
+    def _detach_vhci(self, attempts=2):
         if not self._attached and self.attached_port is None:
             return True
         target = (self.attached_port if self.attached_port is not None
                   else self.busid)
-        try:
-            if self.vhci_root is not None:
-                vhci.detach(target, vhci_root=self.vhci_root)
-            else:
-                vhci.detach(target)
-        except Exception as exc:
-            msg = f'vhci detach failed ({target}): {exc}'
-            log.warning('%s', msg)
-            if not self.error:
-                self.error = msg
-            return False
-        self._attached = False
-        self.attached_port = None
-        return True
+        last_exc = None
+        for attempt in range(max(1, int(attempts))):
+            try:
+                if self.vhci_root is not None:
+                    vhci.detach(target, vhci_root=self.vhci_root)
+                else:
+                    vhci.detach(target)
+            except Exception as exc:
+                last_exc = exc
+                log.warning('vhci detach failed (%s) attempt %d/%d: %s',
+                            target, attempt + 1, attempts, exc)
+                continue
+            self._attached = False
+            self.attached_port = None
+            self.detach_error = None
+            return True
+        msg = f'vhci detach failed ({target}): {last_exc}'
+        self.detach_error = msg
+        self._record_cleanup_error(msg)
+        return False
 
     def stop(self):
         with self.lock:
-            self._detach_vhci()
-            if self.server is not None:
-                try:
-                    self.server.stop()
-                except Exception:
-                    pass
-                self.server = None
-            if self.backend is not None:
-                try:
-                    self.backend.stop_all()
-                except Exception:
-                    pass
-                self.backend = None
-            if self.dev is not None:
-                try:
-                    self.dev.close()
-                except Exception:
-                    pass
-                self.dev = None
-            for fd in self.grabbed:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self.grabbed = []
             try:
-                self._restore_hidden_nodes()
+                try:
+                    detached = self._detach_vhci()
+                except Exception as exc:
+                    self.detach_error = f'vhci detach failed: {exc}'
+                    self._record_cleanup_error(self.detach_error)
+                else:
+                    if not detached and not self.detach_error:
+                        self.detach_error = 'vhci detach failed'
+                        self._record_cleanup_error(self.detach_error)
+                server, self.server = self.server, None
+                if server is not None:
+                    try:
+                        server.stop()
+                    except Exception as exc:
+                        self._record_cleanup_error(
+                            f'停止 USB/IP 服务失败: {exc}')
+                backend, self.backend = self.backend, None
+                if backend is not None:
+                    try:
+                        backend.stop_all()
+                    except Exception as exc:
+                        self._record_cleanup_error(
+                            f'停止桥接后端失败: {exc}')
             finally:
+                dev, self.dev = self.dev, None
+                if dev is not None:
+                    try:
+                        dev.close()
+                    except Exception as exc:
+                        self._record_cleanup_error(
+                            f'关闭蓝牙设备失败: {exc}')
+                grabbed, self.grabbed = self.grabbed, []
+                for fd in grabbed:
+                    try:
+                        os.close(fd)
+                    except OSError as exc:
+                        self._record_cleanup_error(
+                            f'关闭输入抓取失败: {exc}')
+                try:
+                    self._restore_hidden_nodes()
+                except Exception as exc:
+                    self._record_cleanup_error(
+                        f'恢复输入节点权限失败: {exc}')
                 try:
                     self._restore_driver_binding()
-                finally:
-                    self._running = False
+                except Exception as exc:
+                    self._record_cleanup_error(
+                        f'恢复 HID 驱动绑定失败: {exc}')
+                self._running = False

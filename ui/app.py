@@ -1,6 +1,7 @@
 """GTK4 / libadwaita control panel for the DualSense toolkit."""
 import logging
 import math
+import signal
 import threading
 
 import gi
@@ -457,8 +458,11 @@ class App(Adw.Application):
         self._setup_dialog = None
         self._setup_result_dialog = None
         self._setup_in_progress = False
+        self._signals_installed = False
+        self._signal_sources = []
 
     def do_activate(self):
+        self._install_signal_handlers()
         if not self._desktop_integrated:
             self._desktop_integrated = True
             if appimage.is_appimage():
@@ -581,20 +585,55 @@ class App(Adw.Application):
         self.win.set_visible(True)
         self.win.present()
 
-    def _quit_from_tray(self):
+    def _request_quit(self):
         self._quitting = True
         if self.win is not None:
             self.win.close()
         else:
             self.quit()
 
+    def _quit_from_tray(self):
+        self._request_quit()
+
+    def _on_quit_signal(self, *_args):
+        log.info('收到退出信号，正在清理并退出')
+        self._request_quit()
+        return False
+
+    def _signal_handler(self, _signum, _frame):
+        try:
+            GLib.idle_add(self._on_quit_signal)
+        except Exception:
+            self._on_quit_signal()
+
+    def _install_signal_handlers(self):
+        if self._signals_installed:
+            return
+        self._signals_installed = True
+        signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        unix_signal_add = getattr(GLib, 'unix_signal_add', None)
+        for sig in signals:
+            try:
+                if unix_signal_add is not None:
+                    source_id = unix_signal_add(
+                        GLib.PRIORITY_DEFAULT, int(sig), self._on_quit_signal)
+                    self._signal_sources.append(source_id)
+                else:
+                    signal.signal(sig, self._signal_handler)
+            except Exception:
+                log.debug('注册退出信号处理失败: %s', sig, exc_info=True)
+
     def do_shutdown(self):
         try:
             self.engine.stop()
+        except Exception:
+            log.exception('停止引擎失败')
         finally:
-            if self.tray is not None:
-                self.tray.close()
-            Adw.Application.do_shutdown(self)
+            try:
+                if self.tray is not None:
+                    self.tray.close()
+            finally:
+                Adw.Application.do_shutdown(self)
 
 
 def main():

@@ -94,6 +94,7 @@ class Engine:
                        'mic_strength': _finite_float(
                            config.get('mic_denoise_strength'), 0.6)}
         self._bridge = None
+        self._bridge_lock = threading.Lock()
         self._bridge_retry_at = 0.0
         self._lock_fd = None
         self._run_thread = None
@@ -231,6 +232,22 @@ class Engine:
         except Exception:
             pass
 
+    def _stop_bridge_locked(self):
+        b = self._bridge
+        self._bridge = None
+        if b is not None:
+            try:
+                b.stop()
+            except Exception as exc:
+                err = f'{type(exc).__name__}: {exc}'
+                if not self.status.get('bridge_error'):
+                    self.status['bridge_error'] = err
+            else:
+                err = getattr(b, 'error', None)
+                if err and not self.status.get('bridge_error'):
+                    self.status['bridge_error'] = err
+        self.status['bridge'] = 'off'
+
     def stop(self):
         self.running.clear()
         run_thread = getattr(self, '_run_thread', None)
@@ -253,25 +270,18 @@ class Engine:
                 pass
             if self.link is link:
                 self.link = None
-        if self._bridge is not None:
-            try:
-                self._bridge.stop()
-            except Exception:
-                pass
-            self._bridge = None
-            self.status['bridge'] = 'off'
+        # Acquire the bridge lock so an in-flight _bridge_step() finishes and
+        # cannot start a new bridge after stop() returns.
+        with self._bridge_lock:
+            self._stop_bridge_locked()
         bridge_thread = getattr(self, '_bridge_thread', None)
         self._join_thread(bridge_thread, 2.0)
         if (getattr(self, '_bridge_thread', None) is bridge_thread
                 and (bridge_thread is None or not bridge_thread.is_alive())):
             self._bridge_thread = None
-        if self._bridge is not None:
-            try:
-                self._bridge.stop()
-            except Exception:
-                pass
-            self._bridge = None
-            self.status['bridge'] = 'off'
+        with self._bridge_lock:
+            if self._bridge is not None:
+                self._stop_bridge_locked()
         self._stop_event_server()
         self._release_lock()
 
@@ -292,58 +302,75 @@ class Engine:
 
     def _bridge_step(self):
         from .bridge import Bridge
-        if not self.running.is_set():
-            return
-        want = self._bridge_auto_on()
-        usb_phys = any(d.bus == 'usb' and not d.virtual for d in enumerate_devices())
-        b = self._bridge
-        if b is not None and b.running:
-            if not want or usb_phys:
+        with self._bridge_lock:
+            if not self.running.is_set():
+                return
+            want = self._bridge_auto_on()
+            usb_phys = any(d.bus == 'usb' and not d.virtual
+                           for d in enumerate_devices())
+            b = self._bridge
+            if b is not None and b.running:
+                if not want or usb_phys:
+                    self._stop_bridge_locked()
+                    self.status['bridge'] = 'usb' if usb_phys else 'off'
+                return
+            if b is not None and not b.running:
+                err = getattr(b, 'error', None)
+                if not err:
+                    err = getattr(getattr(b, 'backend', None), 'error', None)
                 try:
                     b.stop()
                 except Exception:
                     pass
                 self._bridge = None
-                self.status['bridge'] = 'usb' if usb_phys else 'off'
-            return
-        if b is not None and not b.running:
-            err = getattr(b, 'error', None)
-            if not err:
-                err = getattr(getattr(b, 'backend', None), 'error', None)
-            try:
-                b.stop()
-            except Exception:
-                pass
-            self._bridge = None
-            b = None
-            if want and not usb_phys:
-                self.status['bridge'] = 'error'
-                if err:
-                    self.status['bridge_error'] = err
-                self._bridge_retry_at = 0.0
-        if want and not usb_phys and self._bridge is None \
-                and time.monotonic() >= self._bridge_retry_at:
-            bt = find_device('bt')
-            if bt is not None:
-                b = Bridge()
-                if hasattr(b, 'set_mic_controls'):
-                    b.set_mic_controls(*self._mic_controls())
-                self._bridge = b
-                if b.start():
-                    self.status['bridge'] = 'running'
-                    self.status['bridge_error'] = None
-                else:
-                    err = b.error
-                    try:
-                        b.stop()
-                    except Exception:
-                        pass
-                    self._bridge = None
+                b = None
+                if want and not usb_phys:
                     self.status['bridge'] = 'error'
-                    self.status['bridge_error'] = err
-                    self._bridge_retry_at = time.monotonic() + 5.0
-        elif not want or usb_phys:
-            self.status['bridge'] = 'usb' if usb_phys else 'off'
+                    if err:
+                        self.status['bridge_error'] = err
+                    self._bridge_retry_at = 0.0
+            if want and not usb_phys and self._bridge is None \
+                    and time.monotonic() >= self._bridge_retry_at:
+                bt = find_device('bt')
+                if bt is not None and not self.running.is_set():
+                    return
+                if bt is not None:
+                    b = Bridge()
+                    if hasattr(b, 'set_mic_controls'):
+                        b.set_mic_controls(*self._mic_controls())
+                    self._bridge = b
+                    started = b.start()
+                    if started and self.running.is_set():
+                        self.status['bridge'] = 'running'
+                        self.status['bridge_error'] = None
+                    elif started:
+                        # stop() cleared running while start() was in flight;
+                        # tear the just-started bridge down before returning.
+                        try:
+                            b.stop()
+                        except Exception as exc:
+                            if not self.status.get('bridge_error'):
+                                self.status['bridge_error'] = (
+                                    f'{type(exc).__name__}: {exc}')
+                        if self._bridge is b:
+                            self._bridge = None
+                        err = getattr(b, 'error', None)
+                        if err and not self.status.get('bridge_error'):
+                            self.status['bridge_error'] = err
+                        self.status['bridge'] = 'off'
+                        return
+                    else:
+                        err = b.error
+                        try:
+                            b.stop()
+                        except Exception:
+                            pass
+                        self._bridge = None
+                        self.status['bridge'] = 'error'
+                        self.status['bridge_error'] = err
+                        self._bridge_retry_at = time.monotonic() + 5.0
+            elif not want or usb_phys:
+                self.status['bridge'] = 'usb' if usb_phys else 'off'
 
     def _bridge_loop(self):
         while self.running.is_set():

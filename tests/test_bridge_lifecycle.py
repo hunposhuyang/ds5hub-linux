@@ -360,10 +360,133 @@ class DriverBindingTests(unittest.TestCase):
                     self.assertTrue(b.start(), b.error)
                     self.assertEqual(b.attached_port, 4)
                     b.stop()
-                    detach.assert_called_once_with(4)
+                    self.assertEqual(detach.call_count, 2)
+                    detach.assert_any_call(4)
                     self.assertIn('detach failed', b.error or '')
+                    self.assertIn('detach failed', b.detach_error or '')
+                    self.assertEqual(b.detach_error, b.cleanup_errors[0])
                 finally:
                     b.stop()
+
+    def test_stop_retries_detach_and_clears_error_on_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            dev = FakeBtDev()
+            calls = []
+
+            def flaky_detach(target):
+                calls.append(target)
+                if len(calls) == 1:
+                    raise RuntimeError('detach busy')
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=4), \
+                    mock.patch('ds5.bridge.vhci.detach',
+                               side_effect=flaky_detach):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    b.stop()
+                    self.assertEqual(calls, [4, 4])
+                    self.assertIsNone(b.detach_error)
+                    self.assertFalse(b.cleanup_errors)
+                    self.assertIsNone(b.error)
+                finally:
+                    b.stop()
+
+    def test_stop_cleanup_is_complete_when_backend_stop_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            dev = FakeBtDev()
+            evdir = root / 'devices' / '0005:054C:0CE6.0001' / 'input/input0'
+            evdir.mkdir(parents=True)
+            (evdir / 'event0').write_text('')
+            (root / 'class/input/event0').symlink_to(evdir / 'event0')
+            (devroot / 'input').mkdir()
+            evfile = devroot / 'input/event0'
+            evfile.write_text('')
+            os.chmod(evfile, 0o644)
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0o600)
+            dev.path = str(hidraw_file)
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge.fcntl.ioctl', return_value=0):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                self.assertTrue(b.start(), b.error)
+                orig_stop_all = b.backend.stop_all
+
+                def stop_boom():
+                    orig_stop_all()
+                    raise RuntimeError('backend stop boom')
+
+                b.backend.stop_all = stop_boom
+                b.stop()
+                self.assertTrue(dev.closed)
+                self.assertEqual(b.grabbed, [])
+                self.assertEqual(os.stat(evfile).st_mode & 0o777, 0o644)
+                self.assertEqual(os.stat(hidraw_file).st_mode & 0o777, 0o600)
+                self.assertEqual(b.hidden_modes, {})
+                self.assertIn('backend stop boom', ' '.join(b.cleanup_errors))
+                self.assertEqual(b.driver_state, 'restored')
+                self.assertFalse(b.running)
+
+    def test_hidden_node_restore_failure_is_reported_not_silent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            dev = FakeBtDev()
+            node = devroot / 'input'
+            node.mkdir()
+            evfile = node / 'event0'
+            evfile.write_text('')
+            os.chmod(evfile, 0o644)
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                self.assertTrue(b.start(), b.error)
+                os.chmod(evfile, 0)
+                b.hidden_modes = {str(evfile): 0o644}
+                with mock.patch('ds5.bridge.os.chmod',
+                                side_effect=PermissionError(13, 'denied')):
+                    b.stop()
+                self.assertIn(str(evfile), b.hidden_modes)
+                self.assertTrue(any('恢复原始蓝牙输入节点权限失败' in e
+                                    for e in b.cleanup_errors))
+                self.assertIn('恢复原始蓝牙输入节点权限失败', b.error or '')
+                self.assertEqual(b.driver_state, 'restored')
+
+    def test_driver_restore_failure_is_reported_and_cleanup_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            dev = FakeBtDev()
+            playstation_bind = root / 'bus/hid/drivers/playstation/bind'
+            real_write = __import__('ds5.bridge', fromlist=['_write_sysfs'])._write_sysfs
+            failing = {'enabled': False}
+
+            def fake_write(path, text):
+                if failing['enabled'] and Path(path) == playstation_bind:
+                    raise PermissionError('denied')
+                real_write(path, text)
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge._write_sysfs', side_effect=fake_write):
+                b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
+                self.assertTrue(b.start(), b.error)
+                failing['enabled'] = True
+                b.stop()
+                self.assertTrue(dev.closed)
+                self.assertEqual(b.driver_state, 'restore_failed')
+                self.assertIn('playstation', b.driver_error or '')
+                self.assertIn('setup_root', b.driver_error or '')
+                self.assertIn('setup_root', b.error or '')
+                self.assertTrue(any('playstation' in e
+                                    for e in b.cleanup_errors))
+                self.assertFalse(b.running)
 
 
 class BridgePortTests(unittest.TestCase):

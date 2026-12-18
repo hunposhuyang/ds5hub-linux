@@ -5,8 +5,10 @@ import ast
 import contextlib
 import io
 import os
+import signal
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -432,6 +434,137 @@ class TrayAvailableTests(unittest.TestCase):
             self.assertEqual(len(bus.unsubscribed), len(signal_ids))
             self.assertEqual(len(bus.unregistered), len(object_ids))
             self.assertEqual(len(unown_calls), 1)
+
+
+class AppSignalTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = {name: sys.modules.get(name)
+                       for name in ('gi', 'gi.repository', 'ui.app', 'ui.tray')}
+        self.signal_calls = []
+        self.idle_calls = []
+        outer = self
+
+        class FakeApplication:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.quit_calls = 0
+                self.base_shutdown_calls = 0
+
+            def quit(self):
+                self.quit_calls += 1
+
+            @classmethod
+            def do_shutdown(cls, app):
+                app.base_shutdown_calls += 1
+
+        class FakeWindow:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        def unix_signal_add(priority, signum, callback):
+            outer.signal_calls.append((priority, signum, callback))
+            return len(outer.signal_calls)
+
+        def idle_add(callback, *args):
+            outer.idle_calls.append((callback, args))
+            return len(outer.idle_calls)
+
+        fake_glib = types.SimpleNamespace(
+            PRIORITY_DEFAULT=0,
+            unix_signal_add=unix_signal_add,
+            idle_add=idle_add,
+            timeout_add=lambda *a: 1,
+        )
+        fake_repo = types.ModuleType('gi.repository')
+        fake_repo.Adw = types.SimpleNamespace(
+            Application=FakeApplication, ApplicationWindow=FakeWindow)
+        fake_repo.Gtk = types.SimpleNamespace()
+        fake_repo.GdkPixbuf = types.SimpleNamespace()
+        fake_repo.Gio = types.SimpleNamespace()
+        fake_repo.GLib = fake_glib
+        fake_gi = types.ModuleType('gi')
+        fake_gi.require_version = lambda *a, **kw: None
+        fake_gi.repository = fake_repo
+        for name in ('gi', 'gi.repository', 'ui.app', 'ui.tray'):
+            sys.modules.pop(name, None)
+        sys.modules['gi'] = fake_gi
+        sys.modules['gi.repository'] = fake_repo
+        import ui.app as app_mod
+        self.app_mod = app_mod
+        self.fake_glib = fake_glib
+        self.FakeWindow = FakeWindow
+        self.engine = mock.Mock()
+        self.app = self._new_app(self.engine)
+
+    def _new_app(self, engine=None):
+        with mock.patch.object(self.app_mod, 'Config',
+                               return_value=mock.Mock()), \
+                mock.patch.object(self.app_mod, 'Engine',
+                                  return_value=engine or mock.Mock()):
+            return self.app_mod.App()
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if value is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = value
+
+    def test_registers_sigterm_sigint_sighup_and_quits_normally(self):
+        app = self.app
+        app._install_signal_handlers()
+        self.assertEqual([s for _p, s, _cb in self.signal_calls],
+                         [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+        self.assertEqual(len(app._signal_sources), 3)
+        # Installing twice must not register duplicate sources.
+        app._install_signal_handlers()
+        self.assertEqual(len(self.signal_calls), 3)
+        win = mock.Mock()
+        app.win = win
+        callback = self.signal_calls[0][2]
+        self.assertFalse(callback())
+        self.assertTrue(app._quitting)
+        self.assertTrue(win.close.called)
+        # With no window the app quits directly.
+        app2 = self._new_app()
+        app2.win = None
+        app2._on_quit_signal()
+        self.assertTrue(app2._quitting)
+        self.assertEqual(app2.quit_calls, 1)
+
+    def test_fallback_signal_handler_schedules_quit_via_idle_add(self):
+        app = self.app
+        self.fake_glib.unix_signal_add = None
+        installed = {}
+        with mock.patch.object(
+                self.app_mod.signal, 'signal',
+                side_effect=lambda sig, handler: installed.setdefault(sig, handler)):
+            app._install_signal_handlers()
+        self.assertEqual(set(installed), {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+        app.win = mock.Mock()
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+        self.assertEqual(len(self.idle_calls), 1)
+        callback, args = self.idle_calls[0]
+        self.assertFalse(callback(*args))
+        self.assertTrue(app._quitting)
+        self.assertTrue(app.win.close.called)
+
+    def test_shutdown_stops_engine_and_closes_tray_even_on_error(self):
+        app = self.app
+        app.tray = mock.Mock()
+        app.do_shutdown()
+        self.assertTrue(self.engine.stop.called)
+        self.assertTrue(app.tray.close.called)
+        self.assertEqual(app.base_shutdown_calls, 1)
+        # Engine stop errors must not skip tray/base shutdown.
+        engine2 = mock.Mock()
+        engine2.stop.side_effect = RuntimeError('stop boom')
+        app2 = self._new_app(engine2)
+        app2.tray = mock.Mock()
+        app2.do_shutdown()
+        self.assertTrue(app2.engine.stop.called)
+        self.assertTrue(app2.tray.close.called)
+        self.assertEqual(app2.base_shutdown_calls, 1)
 
 
 @unittest.skipUnless(_has_gi(), 'PyGObject not available')
