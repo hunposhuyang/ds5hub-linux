@@ -132,37 +132,37 @@ if [ "$TARGET_UID" -lt 1000 ]; then
     exit 1
 fi
 # Reject system accounts that use a non-login shell.  getent is preferred;
-# fall back to /etc/passwd (or DS5_PASSWD_FILE for tests/containers).
-TARGET_PASSWD=""
+# fall back to the local account database (or DS5_ACCOUNT_DB for tests).
+TARGET_ACCOUNT_LINE=""
 if command -v getent >/dev/null 2>&1; then
-    TARGET_PASSWD="$(getent passwd "$TARGET_USER" 2>/dev/null | head -n 1 || true)"
+    TARGET_ACCOUNT_LINE="$(getent passwd "$TARGET_USER" 2>/dev/null | head -n 1 || true)"
 fi
-if [ -z "$TARGET_PASSWD" ]; then
-    passwd_file="${DS5_PASSWD_FILE:-/etc/passwd}"
-    if [ -r "$passwd_file" ]; then
-        TARGET_PASSWD="$(awk -F: -v u="$TARGET_USER" \
-            '$1 == u { print; exit }' "$passwd_file" 2>/dev/null || true)"
+if [ -z "$TARGET_ACCOUNT_LINE" ]; then
+    account_db="${DS5_ACCOUNT_DB:-${DS5_PASSWD_FILE:-/etc/passwd}}"
+    if [ -r "$account_db" ]; then
+        TARGET_ACCOUNT_LINE="$(awk -F: -v u="$TARGET_USER" \
+            '$1 == u { print; exit }' "$account_db" 2>/dev/null || true)"
     fi
 fi
-if [ -n "$TARGET_PASSWD" ]; then
-    TARGET_PASSWD_UID=""
-    IFS=: read -r _pw_name _pw_passwd TARGET_PASSWD_UID _pw_rest <<EOF
-$TARGET_PASSWD
+if [ -n "$TARGET_ACCOUNT_LINE" ]; then
+    TARGET_ACCOUNT_UID=""
+    IFS=: read -r _acct_name _acct_field2 TARGET_ACCOUNT_UID _acct_rest <<EOF
+$TARGET_ACCOUNT_LINE
 EOF
-    case "$TARGET_PASSWD_UID" in
+    case "$TARGET_ACCOUNT_UID" in
         ''|*[!0-9]*) ;;
         *)
-            if [ "$TARGET_PASSWD_UID" != "$TARGET_UID" ]; then
-                echo "setup_root.sh: passwd UID mismatch for user $TARGET_USER (id=$TARGET_UID, passwd=$TARGET_PASSWD_UID)" >&2
+            if [ "$TARGET_ACCOUNT_UID" != "$TARGET_UID" ]; then
+                echo "setup_root.sh: account database UID mismatch for user $TARGET_USER (id=$TARGET_UID, db=$TARGET_ACCOUNT_UID)" >&2
                 exit 1
             fi
-            if [ "$TARGET_PASSWD_UID" -lt 1000 ]; then
-                echo "setup_root.sh: refusing system account with UID < 1000: $TARGET_USER ($TARGET_PASSWD_UID)" >&2
+            if [ "$TARGET_ACCOUNT_UID" -lt 1000 ]; then
+                echo "setup_root.sh: refusing system account with UID < 1000: $TARGET_USER ($TARGET_ACCOUNT_UID)" >&2
                 exit 1
             fi
             ;;
     esac
-    TARGET_SHELL="${TARGET_PASSWD##*:}"
+    TARGET_SHELL="${TARGET_ACCOUNT_LINE##*:}"
     TARGET_SHELL_NAME="${TARGET_SHELL##*/}"
     case "$TARGET_SHELL_NAME" in
         nologin|false)

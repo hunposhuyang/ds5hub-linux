@@ -360,7 +360,7 @@ def should_offer_setup_prompt(env=None):
     try:
         if not permission_setup_needed():
             return False
-        return bool(should_prompt_setup(env))
+        return bool(should_prompt_setup())
     except Exception:
         return False
 
@@ -436,14 +436,13 @@ def mark_prompted(env=None):
         return False
 
 
-def should_prompt_setup(env=None):
+def should_prompt_setup():
     """True when the one-time setup prompt has not been shown/dismissed.
 
     Callers are responsible for checking AppImage mode (the App UI checks
     ``is_appimage()`` and ``permission_setup_needed()`` separately).
     """
-    env = _env(env)
-    marker = prompt_marker_path(env)
+    marker = prompt_marker_path()
     if os.path.exists(marker) and _prompt_marker_current(marker):
         return False
     try:
