@@ -880,6 +880,34 @@ class BridgeMicTest(unittest.TestCase):
         self.assertGreater(peak, 15000)
         self.assertLess(peak, 25000)
 
+    def test_virtual_mic_denoise_path_applies_input_gain(self):
+        class ConstantMic:
+            def read(self, n):
+                return np.full(n, 1000, dtype=np.int16)
+
+            def reset(self):
+                pass
+
+        class PassProc:
+            enabled = True
+
+            def __init__(self):
+                self.inputs = []
+
+            def process(self, x):
+                self.inputs.append(x.copy())
+                return x
+
+        backend = BridgeBackend(FakeBt())
+        backend.mic = ConstantMic()
+        proc = PassProc()
+        backend.mic_denoise = proc
+        out = backend.fill_iso_in_packets([192])[0]
+        mono = np.frombuffer(out, dtype='<i2')[0::2]
+        self.assertEqual(int(np.max(np.abs(mono.astype(np.int32)))), 4000)
+        self.assertAlmostEqual(float(proc.inputs[0][0]), 4000.0 / 32768.0,
+                               places=5)
+
     def test_virtual_mic_denoise_and_gate_process_iso_in_audio(self):
         from ds5 import rnnoise as rnnoise_mod
 

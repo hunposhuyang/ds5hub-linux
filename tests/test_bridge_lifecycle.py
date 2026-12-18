@@ -189,12 +189,14 @@ class DriverBindingTests(unittest.TestCase):
                 self.assertIn('setup_root', b.error)
                 self.assertFalse(dev.opened)
                 self.assertFalse(b.running)
+                # The helper rolled back internally; Bridge must not schedule
+                # an extra playstation restore on a failed switch.
                 self.assertEqual(
-                    self._helper_calls(),
-                    [(hid_id, 'generic'), (hid_id, 'playstation')])
-                self.assertEqual(b.driver_state, 'restored')
+                    self._helper_calls(), [(hid_id, 'generic')])
+                self.assertEqual(b.driver_state, 'bound')
+                self.assertFalse(b._driver_prepared)
 
-    def test_generic_bind_failure_rolls_back_playstation(self):
+    def test_generic_bind_failure_aborts_without_double_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
             dev = FakeBtDev()
@@ -209,9 +211,9 @@ class DriverBindingTests(unittest.TestCase):
                 self.assertIn('hid-generic bind failed', b.error)
                 self.assertFalse(dev.opened)
                 self.assertEqual(
-                    self._helper_calls(),
-                    [(hid_id, 'generic'), (hid_id, 'playstation')])
-                self.assertEqual(b.driver_state, 'restored')
+                    self._helper_calls(), [(hid_id, 'generic')])
+                self.assertEqual(b.driver_state, 'bound')
+                self.assertFalse(b._driver_prepared)
 
     def test_grab_failure_is_reported_and_aborts_start(self):
         with tempfile.TemporaryDirectory() as tmp:

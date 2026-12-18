@@ -52,6 +52,10 @@ BT_DUALSENSE_PIDS = ('0CE6', '0DF2')
 BT_DUALSENSE_HID_ID_RE = re.compile(
     r'^0005:054C:(?:0CE6|0DF2)\.[0-9A-Fa-f]+$')
 EVIOCGRAB = 0x40044590
+# The DualSense Bluetooth microphone is quite quiet on the wire; apply a
+# modest +12 dB software boost before denoise/gate so normal speech clears the
+# default gate threshold and reaches recording applications at a usable level.
+MIC_INPUT_GAIN = 4.0
 # Input key ranges used to recognise a gamepad/joystick event node.  Motion
 # sensor and touchpad event nodes have no buttons in these ranges and are
 # optional duplicate nodes.
@@ -694,7 +698,9 @@ class BridgeBackend(DeviceBackend):
         mono = self._scale_s16(self.mic.read(frames), gain)
         proc = self.mic_denoise
         if proc is not None and mono.size:
-            x = mono.astype(np.float32) * (1.0 / 32768.0)
+            boost = MIC_INPUT_GAIN if getattr(proc, 'enabled', True) else 1.0
+            x = mono.astype(np.float32) * (boost / 32768.0)
+            np.clip(x, -1.0, 1.0, out=x)
             y = proc.process(x)
             if y.size:
                 x64 = x.astype(np.float64)
@@ -1138,6 +1144,22 @@ class Bridge:
         if not BT_DUALSENSE_HID_ID_RE.fullmatch(raw_hid_id):
             raise RuntimeError(f'无效的 DualSense HID 设备 ID: {hid_id!r}')
         self.hid_id = hid_id
+        try:
+            self._run_driver_helper(hid_id, HELPER_MODE_GENERIC)
+        except RuntimeError as exc:
+            # The root helper performs its own rollback (and restores
+            # ignore_special_drivers).  Do not mark a restore as pending when
+            # the switch itself failed before changing anything; otherwise a
+            # missing setup_root would make Engine retry the helper forever.
+            self._original_drivers = []
+            self._driver_prepared = False
+            self._needs_generic_unbind = False
+            self._needs_playstation_bind = False
+            self._generic_bound_by_us = False
+            self.unbound_drivers = []
+            self.driver_state = 'bound'
+            raise RuntimeError(
+                f'切换到 {DRIVER_HID_GENERIC} 驱动失败: {exc}') from exc
         self._original_drivers = [DRIVER_PLAYSTATION, DRIVER_HID_GENERIC]
         self._driver_prepared = True
         self._needs_generic_unbind = True
@@ -1145,17 +1167,6 @@ class Bridge:
         self._generic_bound_by_us = True
         self.unbound_drivers = []
         self.driver_state = 'detached'
-        try:
-            self._run_driver_helper(hid_id, HELPER_MODE_GENERIC)
-        except RuntimeError as exc:
-            # The helper restores ignore_special_drivers on failure; also roll
-            # back to playstation in case the device was already unbound.
-            rollback_ok = self._restore_driver_binding()
-            msg = f'切换到 {DRIVER_HID_GENERIC} 驱动失败: {exc}'
-            if not rollback_ok and self.driver_error:
-                msg = f'{msg}; 回滚失败: {self.driver_error}'
-                self._error = msg
-            raise RuntimeError(msg) from exc
 
     def _restore_driver_binding(self):
         if not self._driver_prepared:
