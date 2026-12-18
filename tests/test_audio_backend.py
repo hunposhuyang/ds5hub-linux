@@ -398,6 +398,28 @@ class PulseBackendTests(unittest.TestCase):
             source='desk-sink.monitor', channels=2, backend='parec',
             fallback=False)
 
+    def test_list_sinks_and_set_default_sink_use_pactl(self):
+        calls = []
+
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            calls.append(list(cmd))
+            if cmd == ['pactl', 'list', 'short', 'sinks']:
+                return 0, ('1\tbuiltin-sink\tPipeWire\ts16le 2ch\tRUNNING\n'
+                           '2\tds-sink\tPipeWire\ts16le 4ch\tSUSPENDED\n'), ''
+            if cmd[:2] == ['pactl', 'set-default-sink']:
+                return 0, '', ''
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            self.assertEqual(self.backend.list_sinks(),
+                             ['builtin-sink', 'ds-sink'])
+            self.assertTrue(self.backend.set_default_sink('builtin-sink'))
+            self.assertTrue(audio.set_pulse_default_sink('builtin-sink'))
+            self.assertFalse(audio.set_pulse_default_sink(''))
+        self.assertIn(['pactl', 'set-default-sink', 'builtin-sink'], calls)
+        self.assertEqual(calls.count(['pactl', 'set-default-sink',
+                                      'builtin-sink']), 2)
+
     def test_open_monitor_without_default_sink_raises(self):
         with mock.patch.object(self.backend, 'default_sink', return_value=None):
             with self.assertRaises(AudioError):
@@ -515,6 +537,8 @@ class PipeWireBackendTests(unittest.TestCase):
             self.assertFalse(backend.set_sink_volume('ds-sink', 100))
             self.assertEqual(backend.sink_volume('ds-sink'), (1.0, False))
             self.assertEqual(backend.sink_channels('ds-sink'), 2)
+            self.assertEqual(backend.list_sinks(), [])
+            self.assertFalse(backend.set_default_sink('builtin-sink'))
         run.assert_not_called()
 
 

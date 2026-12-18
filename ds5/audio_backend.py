@@ -37,6 +37,12 @@ class AudioBackend:
     def default_sink(self):
         return None
 
+    def list_sinks(self):
+        return []
+
+    def set_default_sink(self, sink_name):
+        return False
+
     def sink_channels(self, sink_name):
         return 2
 
@@ -69,6 +75,12 @@ class PulseBackend(AudioBackend):
 
     def default_sink(self):
         return audio_mod.pactl_default_sink()
+
+    def list_sinks(self):
+        return audio_mod.list_pulse_sinks()
+
+    def set_default_sink(self, sink_name):
+        return audio_mod.set_pulse_default_sink(sink_name)
 
     def sink_channels(self, sink_name):
         return audio_mod.pulse_sink_channels(sink_name)
@@ -171,6 +183,18 @@ class PipeWireBackend(AudioBackend):
             except Exception:
                 return None
         return None
+
+    def list_sinks(self):
+        if (self.probe.pulse_connected and self.probe.pulse_local
+                and self.probe.has_tool('pactl')):
+            return audio_mod.list_pulse_sinks()
+        return []
+
+    def set_default_sink(self, sink_name):
+        if not (self.probe.pulse_connected and self.probe.pulse_local
+                and self.probe.has_tool('pactl')):
+            return False
+        return audio_mod.set_pulse_default_sink(sink_name)
 
     def sink_channels(self, sink_name):
         if (self.probe.pulse_local and self.probe.has_tool('pactl')):

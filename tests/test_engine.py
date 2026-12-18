@@ -530,10 +530,18 @@ class _FakeAudioBackend:
 
     def __init__(self, sink='ds-sink', out=None, monitor=None,
                  monitor_cap=True, monitor_reason='', open_error=None,
-                 monitor_error=None, sink_volume=(1.0, False)):
+                 monitor_error=None, sink_volume=(1.0, False),
+                 default_sink=None, sinks=None, set_default_result=True):
         self.sink = sink
         self.out = out
         self.sink_volume_result = sink_volume
+        self.default_sink_value = (sink if default_sink is None
+                                   else default_sink)
+        if sinks is None:
+            sinks = ([self.default_sink_value]
+                     if self.default_sink_value else [])
+        self.sinks = list(sinks)
+        self.set_default_result = set_default_result
         self.monitor = monitor or mock.Mock(channels=2, active=True)
         self.monitor_cap = monitor_cap
         self.monitor_reason = monitor_reason
@@ -565,7 +573,19 @@ class _FakeAudioBackend:
         return self.monitor
 
     def default_sink(self):
-        return self.sink
+        self.calls.append(('default_sink',))
+        return self.default_sink_value
+
+    def list_sinks(self):
+        self.calls.append(('list_sinks',))
+        return list(self.sinks)
+
+    def set_default_sink(self, name):
+        self.calls.append(('set_default_sink', name))
+        if not self.set_default_result or name not in self.sinks:
+            return False
+        self.default_sink_value = name
+        return True
 
     def sink_channels(self, sink):
         return 4
@@ -729,6 +749,136 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         eng._refresh_sink_volume()
         eng._process_block(np.full((HOP, 2), 0.5, dtype=np.float32))
         self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
+
+class EngineDefaultSinkTests(unittest.TestCase):
+    def _engine(self):
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        try:
+            json.dump({'mic_denoise': False}, tmp)
+            tmp.close()
+            cfg = Config(tmp.name)
+        finally:
+            os.unlink(tmp.name)
+        eng = Engine(cfg, manage_bridge=False)
+        eng.running.set()
+        return eng
+
+    def _open(self, eng, backend):
+        out = _FakeOut()
+        out.sink = 'ds-sink'
+        backend.out = out
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/vhci/card4'}
+        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                    virtual=True)
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[card]),                 mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            return eng._open_audio(dev)
+
+    def test_baseline_default_sink_is_captured_before_device(self):
+        eng = self._engine()
+        with mock.patch('ds5.audio.pactl_default_sink',
+                        return_value='builtin-sink'):
+            eng._capture_default_sink_baseline()
+        self.assertEqual(eng._prior_default_sink, 'builtin-sink')
+        self.assertEqual(eng.status['default_sink'], 'builtin-sink')
+
+    def test_auto_restores_previous_default_after_card_switch(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertTrue(eng.status['default_sink_restored'])
+        self.assertEqual(eng.status['default_sink'], 'builtin-sink')
+        self.assertFalse(eng.status['default_sink_is_dualsense'])
+        self.assertIsNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+        calls = len(backend.calls)
+        eng._observe_default_sink()
+        self.assertEqual(len(backend.calls), calls + 1)  # only default_sink
+
+    def test_late_auto_switch_after_open_is_restored_once(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(
+            default_sink='builtin-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertNotIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertFalse(eng.status['default_sink_is_dualsense'])
+        # PulseAudio's switch-on-connect can lag slightly behind audio open.
+        backend.default_sink_value = 'ds-sink'
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertTrue(eng.status['default_sink_restored'])
+        self.assertIsNone(eng.status['default_sink_warning'])
+
+    def test_existing_dualsense_default_warns_and_user_can_switch(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(
+            default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertFalse(any(c[0] == 'set_default_sink'
+                             for c in backend.calls))
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        self.assertTrue(eng.status['default_sink_is_dualsense'])
+        self.assertIn('触觉', eng.status['default_sink_warning'] or '')
+        self.assertLessEqual(len(eng.status['default_sink_warning']), 40)
+        self.assertTrue(eng.status['can_switch_default_sink'])
+
+        target = eng.switch_default_sink()
+        self.assertEqual(target, 'builtin-sink')
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertIn(('set_default_sink', 'builtin-sink'), backend.calls)
+        self.assertIsNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['default_sink_is_dualsense'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+
+    def test_unavailable_previous_sink_keeps_dualsense_default_with_warning(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'gone-sink'
+        backend = _FakeAudioBackend(default_sink='ds-sink', sinks=['ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        self.assertFalse(any(c[0] == 'set_default_sink'
+                             for c in backend.calls))
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+
+    def test_manual_dualsense_selection_after_restore_is_not_overridden(self):
+        eng = self._engine()
+        eng._prior_default_sink = 'builtin-sink'
+        backend = _FakeAudioBackend(
+            default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        set_calls = [c for c in backend.calls if c[0] == 'set_default_sink']
+        self.assertEqual(set_calls, [('set_default_sink', 'builtin-sink')])
+        # User manually selects the DualSense sink later.
+        backend.default_sink_value = 'ds-sink'
+        eng._observe_default_sink()
+        set_calls = [c for c in backend.calls if c[0] == 'set_default_sink']
+        self.assertEqual(set_calls, [('set_default_sink', 'builtin-sink')])
+        self.assertEqual(backend.default_sink_value, 'ds-sink')
+        self.assertTrue(eng.status['default_sink_is_dualsense'])
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_user_selected_other_sink_is_updated_as_restore_target(self):
+        eng = self._engine()
+        backend = _FakeAudioBackend(
+            default_sink='builtin-sink',
+            sinks=['builtin-sink', 'hdmi-sink', 'ds-sink'])
+        self.assertTrue(self._open(eng, backend))
+        backend.default_sink_value = 'hdmi-sink'
+        eng._observe_default_sink()
+        backend.default_sink_value = 'ds-sink'
+        eng._observe_default_sink()
+        self.assertEqual(backend.default_sink_value, 'hdmi-sink')
+        self.assertTrue(eng.status['default_sink_restored'])
+        self.assertEqual(eng.status['default_sink'], 'hdmi-sink')
 
     def test_audio_loop_runs_fixed_clock_without_monitor_tap(self):
         eng = self._engine()

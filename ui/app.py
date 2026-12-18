@@ -285,6 +285,13 @@ class MainWindow(Adw.ApplicationWindow):
         g.add(self.lbl_batt)
         self.lbl_audio = Adw.ActionRow(title='音频链路', subtitle='-')
         g.add(self.lbl_audio)
+        self.lbl_sink = Adw.ActionRow(title='默认输出', subtitle='-')
+        self.btn_sink = Gtk.Button(label='切换输出')
+        self.btn_sink.set_valign(Gtk.Align.CENTER)
+        self.btn_sink.set_tooltip_text('切换到内置声卡或其他输出')
+        self.btn_sink.connect('clicked', self._on_switch_default_sink)
+        self.lbl_sink.add_suffix(self.btn_sink)
+        g.add(self.lbl_sink)
         self.lbl_bridge = Adw.ActionRow(title='蓝牙桥接', subtitle='-')
         g.add(self.lbl_bridge)
         self.lbl_mic = Adw.ActionRow(title='麦克风', subtitle='-')
@@ -356,6 +363,17 @@ class MainWindow(Adw.ApplicationWindow):
         if st.get('error'):
             parts.append('错误: ' + str(st['error']))
         self.lbl_audio.set_subtitle(' · '.join(parts))
+        warning = st.get('default_sink_warning')
+        if warning:
+            sink_text = str(warning)
+        elif st.get('default_sink_restored'):
+            sink_text = '已恢复原默认输出'
+        else:
+            default_sink = st.get('default_sink') or ''
+            sink_text = ('当前: ' + default_sink[:26]) if default_sink else '-'
+        self.lbl_sink.set_subtitle(sink_text)
+        self.btn_sink.set_visible(
+            bool(warning and st.get('can_switch_default_sink')))
         br = st.get('bridge')
         if br == 'running':
             b = self.engine._bridge
@@ -393,6 +411,13 @@ class MainWindow(Adw.ApplicationWindow):
             self.lbl_mic.set_subtitle(
                 '停止' + (' · 错误: ' + str(err) if err else ''))
         return True
+
+    def _on_switch_default_sink(self, *_args):
+        try:
+            self.engine.switch_default_sink()
+        except Exception:
+            log.debug('切换默认输出失败', exc_info=True)
+        self._update_status()
 
     def _page_speaker(self):
         page = self._page()

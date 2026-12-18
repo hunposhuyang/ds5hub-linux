@@ -93,7 +93,11 @@ class Engine:
                            config.get('mic_gate_threshold_db'), -38.0),
                        'mic_strength': _finite_float(
                            config.get('mic_denoise_strength'), 0.6),
-                       'sink_volume': 1.0, 'sink_muted': False}
+                       'sink_volume': 1.0, 'sink_muted': False,
+                       'default_sink': '', 'default_sink_is_dualsense': False,
+                       'default_sink_warning': None,
+                       'default_sink_restored': False,
+                       'can_switch_default_sink': False}
         self._bridge = None
         self._bridge_lock = threading.Lock()
         self._bridge_retry_at = 0.0
@@ -118,6 +122,9 @@ class Engine:
         # Kept at 1.0: the user's sink volume is respected as-is (no
         # inverse-cubic boost / saturation).
         self._haptic_comp = 1.0
+        self._prior_default_sink = ''
+        self._auto_restore_default_sink = False
+        self._auto_restore_deadline = 0.0
         self._vol_check_at = 0.0
         self._tap_check_at = 0.0
         self._monitor_retry_at = 0.0
@@ -204,6 +211,7 @@ class Engine:
             self.status['error'] = f'无法获取引擎锁: {exc}'
             return False
         self.running.set()
+        self._capture_default_sink_baseline()
         self._start_event_server()
         self._run_thread = threading.Thread(target=self._run, daemon=True,
                                             name='ds5-engine')
@@ -490,6 +498,162 @@ class Engine:
             return
         self._sync_mic()
 
+    # ---------- default sink isolation ----------
+    @staticmethod
+    def _is_virtual_mic_sink(name):
+        return str(name or '').startswith('ds5-mic-dn')
+
+    def _default_sink_is_dualsense(self, name):
+        name = str(name or '')
+        if not name or self._is_virtual_mic_sink(name):
+            return False
+        if self._sink and name == self._sink:
+            return True
+        low = name.lower()
+        return ('dualsense' in low
+                or ('054c' in low and ('0ce6' in low or '0df2' in low)))
+
+    def _capture_default_sink_baseline(self):
+        default = ''
+        backend = getattr(self, '_backend', None)
+        try:
+            if backend is not None:
+                default = backend.default_sink() or ''
+            else:
+                from . import audio as audio_mod
+                default = audio_mod.pactl_default_sink() or ''
+        except Exception:
+            default = ''
+        if not default:
+            return
+        self.status['default_sink'] = default
+        if (not self._default_sink_is_dualsense(default)
+                and not self._is_virtual_mic_sink(default)):
+            self._prior_default_sink = default
+
+    def _list_available_sinks(self, backend):
+        fn = getattr(backend, 'list_sinks', None)
+        if not callable(fn):
+            return []
+        try:
+            names = fn() or []
+        except Exception:
+            return []
+        out = []
+        for name in names:
+            name = str(name or '').strip()
+            if name and name not in out:
+                out.append(name)
+        return out
+
+    @staticmethod
+    def _set_backend_default_sink(backend, name):
+        fn = getattr(backend, 'set_default_sink', None)
+        if not callable(fn) or not name:
+            return False
+        try:
+            return bool(fn(name))
+        except Exception:
+            return False
+
+    def _pick_switch_default_sink(self, backend):
+        sinks = [name for name in self._list_available_sinks(backend)
+                 if name != self._sink
+                 and not self._is_virtual_mic_sink(name)
+                 and not self._default_sink_is_dualsense(name)]
+        if not sinks:
+            return None
+        prior = self._prior_default_sink
+        if prior and prior in sinks:
+            return prior
+        for name in sinks:
+            low = name.lower()
+            if 'pci' in low or 'builtin' in low:
+                return name
+        return sinks[0]
+
+    def _observe_default_sink(self, allow_restore=False, backend=None):
+        backend = backend or getattr(self, '_backend', None)
+        if backend is None:
+            return ''
+        try:
+            current = backend.default_sink() or ''
+        except Exception:
+            current = ''
+        if not current:
+            self.status['default_sink'] = ''
+            self.status['default_sink_is_dualsense'] = False
+            self.status['default_sink_warning'] = None
+            self.status['can_switch_default_sink'] = False
+            return ''
+        self.status['default_sink'] = current
+        if self._is_virtual_mic_sink(current):
+            self.status['default_sink_is_dualsense'] = False
+            self.status['default_sink_warning'] = None
+            self.status['can_switch_default_sink'] = False
+            return current
+        if not self._default_sink_is_dualsense(current):
+            self._prior_default_sink = current
+            if allow_restore and self._prior_default_sink:
+                self._auto_restore_default_sink = True
+                self._auto_restore_deadline = time.monotonic() + 3.0
+            self.status['default_sink_is_dualsense'] = False
+            self.status['default_sink_warning'] = None
+            self.status['can_switch_default_sink'] = False
+            return current
+        self.status['default_sink_is_dualsense'] = True
+        prior = self._prior_default_sink
+        if allow_restore and prior and prior != current:
+            self._auto_restore_default_sink = True
+            self._auto_restore_deadline = time.monotonic() + 3.0
+        can_auto = (self._auto_restore_default_sink
+                    and time.monotonic() <= self._auto_restore_deadline)
+        if can_auto and prior and prior != current:
+            available = self._list_available_sinks(backend)
+            if not available or prior in available:
+                if self._set_backend_default_sink(backend, prior):
+                    self._auto_restore_default_sink = False
+                    self.status['default_sink'] = prior
+                    self.status['default_sink_is_dualsense'] = False
+                    self.status['default_sink_warning'] = None
+                    self.status['default_sink_restored'] = True
+                    self.status['can_switch_default_sink'] = False
+                    return prior
+        self._auto_restore_default_sink = False
+        self.status['default_sink_restored'] = False
+        target = self._pick_switch_default_sink(backend)
+        self.status['can_switch_default_sink'] = bool(target)
+        self.status['default_sink_warning'] = (
+            '系统立体声会上混到后声道并与触觉叠加')
+        return current
+
+    def switch_default_sink(self):
+        """User action: switch default output away from the DualSense sink."""
+        backend = getattr(self, '_backend', None)
+        if backend is None:
+            return None
+        target = self._pick_switch_default_sink(backend)
+        if not target or not self._set_backend_default_sink(backend, target):
+            return None
+        self._prior_default_sink = target
+        self._auto_restore_default_sink = False
+        self._auto_restore_deadline = 0.0
+        self.status['default_sink'] = target
+        self.status['default_sink_is_dualsense'] = False
+        self.status['default_sink_warning'] = None
+        self.status['default_sink_restored'] = False
+        self.status['can_switch_default_sink'] = False
+        return target
+
+    def _reset_default_sink_state(self):
+        self._auto_restore_default_sink = False
+        self._auto_restore_deadline = 0.0
+        self.status['default_sink'] = ''
+        self.status['default_sink_is_dualsense'] = False
+        self.status['default_sink_warning'] = None
+        self.status['default_sink_restored'] = False
+        self.status['can_switch_default_sink'] = False
+
     def _open_audio(self, dev):
         if not self.running.is_set():
             return False
@@ -524,6 +688,8 @@ class Engine:
             self._sink = getattr(out, 'sink', None)
             self._using_pw = bool(self._sink)
             self._refresh_sink_volume()
+            if self._sink:
+                self._observe_default_sink(allow_restore=True, backend=backend)
             self.status['audio'] = True
             self._audio_retry_at = 0.0
             self._vol_check_at = 0.0
@@ -629,15 +795,12 @@ class Engine:
         audio_thread = getattr(self, '_audio_thread', None)
         if audio_thread is not None and not audio_thread.is_alive():
             return
+        default = self._observe_default_sink(backend=backend)
         cap = backend.capability('monitor')
         if not cap.ok:
             if self.status.get('monitor') or self._tap is not None:
                 self._try_open_monitor(force=True)
             return
-        try:
-            default = backend.default_sink() or ''
-        except Exception:
-            default = ''
         with self._tap_lock:
             tap = self._tap
         tap_alive = (tap is not None
@@ -710,6 +873,7 @@ class Engine:
         self._sink_mute = False
         self._haptic_comp = 1.0
         self._expose_sink_status()
+        self._reset_default_sink_state()
         self._backend = None
         self._tap_channels = 2
         self.status['monitor'] = False
@@ -1165,6 +1329,7 @@ class Engine:
         self._sink_mute = False
         self._haptic_comp = 1.0
         self._expose_sink_status()
+        self._reset_default_sink_state()
         self._tap_channels = 2
         self._default_sink = ''
         self._audio_retry_at = time.monotonic() + 1.0

@@ -517,6 +517,41 @@ def pactl_default_sink():
     return None
 
 
+def list_pulse_sinks():
+    """Return available Pulse/PipeWire sink names in server order."""
+    rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'], timeout=2.0)
+    if rc == 0:
+        names = []
+        for line in out.splitlines():
+            parts = line.split('\t')
+            if len(parts) < 2:
+                parts = line.split()
+            if len(parts) >= 2:
+                name = parts[1].strip()
+                if name and name not in names:
+                    names.append(name)
+        return names
+    try:
+        items = _pactl_json_items('sinks')
+    except AudioError:
+        return []
+    names = []
+    for item in items:
+        name = str(item.get('name', '')).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def set_pulse_default_sink(sink_name):
+    """Set the Pulse/PipeWire default sink explicitly (returns success)."""
+    if not isinstance(sink_name, str) or not sink_name.strip():
+        return False
+    rc, _, _ = _run_cmd(
+        ['pactl', 'set-default-sink', sink_name.strip()], timeout=2.0)
+    return rc == 0
+
+
 def resolve_monitor_source(sink=None, source=None):
     if source:
         return source
