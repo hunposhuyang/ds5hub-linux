@@ -494,6 +494,8 @@ class ProbeAndHelperTests(unittest.TestCase):
         self.assertIn("require_version", args[2])
         self.assertIn("'Gtk', '4.0'", args[2])
         self.assertIn("'Adw', '1'", args[2])
+        self.assertIn("scipy.signal", args[2])
+        self.assertIn("scipy.ndimage", args[2])
 
     def test_probe_imports_handles_failure(self):
         with mock.patch.object(envcheck, 'run_command',
@@ -523,6 +525,43 @@ class ProbeAndHelperTests(unittest.TestCase):
             result = envcheck.probe_imports()
         self.assertFalse(result['gtk4']['ok'])
         self.assertIn('import probe failed', result['gtk4']['error'])
+
+    def _run_fake_scipy_probe(self, signal_src='', ndimage_src=''):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / 'site'
+            scipy_dir = site / 'scipy'
+            scipy_dir.mkdir(parents=True)
+            (scipy_dir / '__init__.py').write_text(
+                '__version__ = "1.8.0"\n')
+            (scipy_dir / '_lib').mkdir()
+            (scipy_dir / '_lib' / '__init__.py').write_text('')
+            (scipy_dir / 'signal.py').write_text(signal_src)
+            (scipy_dir / 'ndimage.py').write_text(ndimage_src)
+            env = {
+                'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                'PYTHONPATH': str(site),
+                'PYTHONNOUSERSITE': '1',
+            }
+            return envcheck.probe_imports(
+                python=sys.executable, env=env)
+
+    def test_import_probe_accepts_working_scipy_submodules(self):
+        result = self._run_fake_scipy_probe()
+        self.assertTrue(result['scipy']['ok'])
+        self.assertEqual(result['scipy']['version'], '1.8.0')
+
+    def test_import_probe_reports_broken_scipy_signal(self):
+        result = self._run_fake_scipy_probe(
+            signal_src='import scipy._lib.decorator\n')
+        self.assertFalse(result['scipy']['ok'])
+        self.assertIn('scipy._lib.decorator',
+                      result['scipy']['error'])
+
+    def test_import_probe_reports_broken_scipy_ndimage(self):
+        result = self._run_fake_scipy_probe(
+            ndimage_src='raise ImportError("broken ndimage")\n')
+        self.assertFalse(result['scipy']['ok'])
+        self.assertIn('broken ndimage', result['scipy']['error'])
 
     def test_mode_auto_detection_env_and_path(self):
         self.assertEqual(

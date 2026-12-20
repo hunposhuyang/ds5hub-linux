@@ -259,6 +259,12 @@ for key, name, version in (
 for key, name in (('numpy', 'numpy'), ('scipy', 'scipy')):
     try:
         module = __import__(name)
+        if key == 'scipy':
+            # The top-level import can succeed while runtime submodules fail
+            # (e.g. a dangling scipy/_lib/decorator.py link breaks
+            # scipy.signal).
+            __import__('scipy.signal')
+            __import__('scipy.ndimage')
         result[key] = {
             'ok': True,
             'version': str(getattr(module, '__version__', '') or ''),

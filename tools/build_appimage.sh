@@ -881,6 +881,48 @@ done
 
 DEST_SITE="$PYTHON_LIB_DST/site-packages"
 mkdir -p -- "$DEST_SITE"
+
+# Some distro Python packages ship internal symlinks pointing at files from
+# other packages (Ubuntu 22.04 python3-scipy: scipy/_lib/decorator.py ->
+# ../../decorator.py from python3-decorator).  Copying only the package
+# directory leaves those links dangling in the AppDir, so importing
+# scipy.signal fails with ModuleNotFoundError.  Replace each dangling link
+# whose source target exists with a real copy of the target.
+fix_dangling_symlinks() {
+    local src="$1" dst="$2"
+    local link rel target resolved site_real
+    src="$(readlink -f -- "$src" 2>/dev/null || printf '%s' "$src")"
+    [ -d "$src" ] && [ -d "$dst" ] || return 0
+    site_real="$(readlink -f -- "$DEST_SITE" 2>/dev/null || printf '%s' "$DEST_SITE")"
+    while IFS= read -r -d '' link; do
+        rel="${link#"$src"/}"
+        case "$rel" in
+            "$link"|''|/*|..|../*|*/..|*/../*) continue ;;
+        esac
+        if [ -L "$dst/$rel" ]; then
+            if [ -e "$dst/$rel" ]; then
+                resolved="$(readlink -f -- "$dst/$rel" 2>/dev/null || true)"
+                case "$resolved" in
+                    "$site_real"/*) continue ;;
+                esac
+            fi
+        elif [ -e "$dst/$rel" ]; then
+            continue
+        fi
+        target="$(readlink -f -- "$link" 2>/dev/null || true)"
+        [ -n "$target" ] && [ -e "$target" ] || continue
+        mkdir -p -- "$(dirname -- "$dst/$rel")"
+        rm -f -- "$dst/$rel"
+        if [ -d "$target" ]; then
+            cp -aL -- "$link" "$dst/$rel" || return 1
+        else
+            cp -L -- "$link" "$dst/$rel" || return 1
+        fi
+        info "修复悬空符号链接: $dst/$rel <- $link"
+    done < <(find "$src" \( -type d \( -name '__pycache__' -o -name 'tests' \) -prune \) \
+        -o -type l -print0)
+}
+
 copy_pkg() {
     local src="$1"
     local name
@@ -890,6 +932,7 @@ copy_pkg() {
         tar --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
             --exclude='tests' -cf - "$name"
     ) | tar -C "$DEST_SITE" -xf -
+    fix_dangling_symlinks "$src" "$DEST_SITE/$name"
 }
 
 copy_pkg "$GI_SRC"
@@ -1370,9 +1413,10 @@ gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import Gtk, Adw, GdkPixbuf
 import numpy
 import scipy
+import scipy.signal
 import ui
 from ui import app, tray
-from ds5 import rnnoise
+from ds5 import dsp, event_synth, haptic_mixer, rnnoise
 
 mods = {
     'ui': ui,
@@ -1381,6 +1425,10 @@ mods = {
     'gi': gi,
     'numpy': numpy,
     'scipy': scipy,
+    'scipy.signal': scipy.signal,
+    'ds5.dsp': dsp,
+    'ds5.event_synth': event_synth,
+    'ds5.haptic_mixer': haptic_mixer,
     'ds5.rnnoise': rnnoise,
 }
 bad = []
