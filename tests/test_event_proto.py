@@ -313,6 +313,19 @@ class WireBuilderTests(unittest.TestCase):
         })
         self.assertEqual(make_welcome(1, 500)['lease_ms'], 500)
 
+    def test_make_welcome_parameterized_limits(self):
+        welcome = make_welcome(9, lease_ms=250, max_clients=3, max_line=1024)
+        self.assertEqual(welcome, {
+            'type': 'welcome', 'v': 1, 'sid': 9, 'lease_ms': 250,
+            'limits': {'max_clients': 3, 'max_line': 1024},
+        })
+        self.assertEqual(make_welcome(2, max_clients=2)['limits'], {
+            'max_clients': 2, 'max_line': proto.MAX_LINE_BYTES,
+        })
+        self.assertEqual(make_welcome(2, max_line=8192)['limits'], {
+            'max_clients': proto.MAX_CLIENTS, 'max_line': 8192,
+        })
+
     def test_make_pong(self):
         self.assertEqual(make_pong(), {'type': 'pong'})
 

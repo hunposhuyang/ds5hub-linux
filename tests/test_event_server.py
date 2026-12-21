@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -24,7 +25,7 @@ from ds5.event_proto import (  # noqa: E402
     Ping,
     SessionClosed,
 )
-from ds5.event_server import EventInbox, EventServer  # noqa: E402
+from ds5.event_server import EventInbox, EventServer, _ClientConn  # noqa: E402
 
 
 class _Conn:
@@ -746,6 +747,226 @@ class EventServerTests(unittest.TestCase):
         try:
             with _Conn(server.port) as conn:
                 self._hello(conn)
+        finally:
+            server.stop()
+
+
+    def test_23_listen_socket_nonblocking_and_stop_reaps_accept_thread(self):
+        _, server = self._start()
+        listen = server._listen
+        accept_thread = server._accept_thread
+        try:
+            self.assertIsNotNone(listen)
+            self.assertEqual(listen.gettimeout(), 0.0)
+            self.assertFalse(listen.getblocking())
+            self.assertTrue(accept_thread.is_alive())
+        finally:
+            server.stop()
+        self.assertFalse(accept_thread.is_alive())
+        self.assertFalse(server.status()['running'])
+
+    def test_24_accept_loop_handles_blocking_io_without_errors(self):
+        server = EventServer(EventInbox(), port=0)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('127.0.0.1', 0))
+        sock.listen(5)
+        sock.setblocking(False)
+        stop_event = threading.Event()
+        selected = threading.Event()
+        calls = {'n': 0}
+
+        def fake_select(read, write, exc, timeout):
+            calls['n'] += 1
+            if calls['n'] >= 3:
+                selected.set()
+            return ([sock], [], [])
+
+        try:
+            with mock.patch('ds5.event_server.select.select',
+                            side_effect=fake_select):
+                thread = threading.Thread(
+                    target=server._accept_loop, args=(sock, stop_event),
+                    daemon=True)
+                thread.start()
+                self.assertTrue(selected.wait(1.5))
+                stop_event.set()
+                thread.join(1.5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(server.status()['errors'], 0)
+        finally:
+            sock.close()
+
+    def test_25_client_thread_start_failure_cleans_up_client(self):
+        server = EventServer(EventInbox(), port=0)
+        stop_event = threading.Event()
+
+        class FakeConn:
+            def __init__(self):
+                self.closed = False
+                self.sockopts = []
+
+            def setsockopt(self, *args):
+                self.sockopts.append(args)
+
+            def close(self):
+                self.closed = True
+
+        conn = FakeConn()
+
+        class FakeListen:
+            def accept(self):
+                return conn, ('127.0.0.1', 12345)
+
+            def close(self):
+                pass
+
+        listen = FakeListen()
+
+        class FakeThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                stop_event.set()
+                raise RuntimeError('cannot start client thread')
+
+        with mock.patch('ds5.event_server.select.select',
+                        return_value=([listen], [], [])), \
+                mock.patch('ds5.event_server.threading.Thread', FakeThread):
+            server._accept_loop(listen, stop_event)
+        self.assertTrue(conn.closed)
+        st = server.status()
+        self.assertEqual(st['clients'], 0)
+        self.assertGreaterEqual(st['errors'], 1)
+        self.assertIn('failed to start client thread', st['error'] or '')
+
+    def test_26_client_entry_handler_exception_cleans_up_and_records(self):
+        inbox = EventInbox()
+        server = EventServer(inbox, port=0)
+
+        class FakeConn:
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        sock = FakeConn()
+        client = _ClientConn(7, sock)
+        client.hello_done = True
+        server._clients[7] = client
+        with mock.patch.object(server, '_handle_client',
+                               side_effect=RuntimeError('handler boom')):
+            server._client_entry(client)
+        self.assertGreaterEqual(sock.closed, 1)
+        self.assertNotIn(7, server._clients)
+        st = server.status()
+        self.assertGreaterEqual(st['errors'], 1)
+        self.assertEqual(st['clients'], 0)
+        self.assertIn('handler boom', st['error'] or '')
+        items = inbox.drain(10)
+        self.assertTrue(any(
+            sid == 7 and isinstance(cmd, SessionClosed)
+            for sid, cmd in items))
+
+    def test_27_handle_client_settimeout_failure_cleans_up(self):
+        inbox = EventInbox()
+        server = EventServer(inbox, port=0)
+
+        class BadSock:
+            def __init__(self):
+                self.closed = 0
+
+            def settimeout(self, timeout):
+                raise OSError(9, 'bad fd')
+
+            def close(self):
+                self.closed += 1
+
+        sock = BadSock()
+        client = _ClientConn(3, sock)
+        server._clients[3] = client
+        server._client_entry(client)
+        self.assertGreaterEqual(sock.closed, 1)
+        self.assertNotIn(3, server._clients)
+        st = server.status()
+        self.assertEqual(st['clients'], 0)
+        self.assertEqual(st['errors'], 1)
+        self.assertIn('socket setup failed', st['error'] or '')
+
+    def test_28_welcome_limits_reflect_configured_max_clients(self):
+        _, server = self._start(max_clients=2)
+        try:
+            with _Conn(server.port) as conn:
+                conn.send_obj({'type': 'hello', 'v': PROTOCOL_VERSION,
+                               'client': 'configured'})
+                welcome = conn.recv_line()
+                self.assertEqual(welcome['limits'], {
+                    'max_clients': 2,
+                    'max_line': MAX_LINE_BYTES,
+                })
+                self.assertEqual(server.status()['clients'], 1)
+        finally:
+            server.stop()
+
+    def test_29_stop_timeout_validation_and_repeated_lifecycle(self):
+        _, server = self._start()
+        try:
+            for timeout in ('bad', None, float('nan'), float('inf'),
+                            -5.0, 0):
+                self.assertTrue(server.start(), server.status())
+                with _Conn(server.port) as conn:
+                    self._hello(conn)
+                    started = time.monotonic()
+                    server.stop(timeout=timeout)
+                    elapsed = time.monotonic() - started
+                    self.assertFalse(server.status()['running'])
+                    self.assertEqual(server.status()['clients'], 0)
+                    self.assertLess(elapsed, 2.0)
+                    conn.expect_eof(timeout=1.5)
+                # Repeated stop with the same invalid/edge timeout is safe.
+                server.stop(timeout=timeout)
+        finally:
+            server.stop()
+
+    def test_30_accept_thread_start_failure_cleans_up(self):
+        server = EventServer(EventInbox(), port=0)
+        real_socket = socket.socket
+        created = []
+
+        class TrackingSocket:
+            def __init__(self, *args, **kwargs):
+                self._sock = real_socket(*args, **kwargs)
+                self.closed = False
+                created.append(self)
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def close(self):
+                self.closed = True
+                return self._sock.close()
+
+        class BadThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError('accept thread boom')
+
+        try:
+            with mock.patch('ds5.event_server.socket.socket',
+                            TrackingSocket),                     mock.patch('ds5.event_server.threading.Thread',
+                               BadThread):
+                self.assertFalse(server.start())
+            st = server.status()
+            self.assertFalse(st['running'])
+            self.assertEqual(st['clients'], 0)
+            self.assertGreaterEqual(st['errors'], 1)
+            self.assertIn('failed to start accept thread', st['error'] or '')
+            self.assertTrue(created)
+            self.assertTrue(created[0].closed)
         finally:
             server.stop()
 

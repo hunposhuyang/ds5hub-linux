@@ -848,13 +848,25 @@ class HapticSynth:
                 return
 
             # Expire stale layers before capacity checks so a replacement at a
-            # lease boundary is not rejected behind fading slots.  Only active
-            # (on) layers count toward capacity; fading layers are harmless.
+            # lease boundary is not rejected behind fading slots.  Fading
+            # layers are still rendered until silence, so active + fading
+            # layers share both caps; evict the oldest fading layers first to
+            # make room, then reject only if active capacity is genuinely full.
             self._expire_layers(self._sample_pos)
-            active = [l for l in self._layers.values() if l.on]
-            per_session = sum(1 for l in active
-                              if l.session_id == int(session_id))
-            if per_session >= MAX_LAYERS_PER_SESSION or len(active) >= MAX_LAYERS:
+            sid = int(session_id)
+            total = len(self._layers)
+            if total >= MAX_LAYERS:
+                total -= self._evict_fading_layers(
+                    needed=total - MAX_LAYERS + 1)
+            per_session = sum(1 for l in self._layers.values()
+                              if l.session_id == sid)
+            if per_session >= MAX_LAYERS_PER_SESSION:
+                evicted = self._evict_fading_layers(
+                    needed=per_session - MAX_LAYERS_PER_SESSION + 1,
+                    session_id=sid)
+                per_session -= evicted
+                total -= evicted
+            if per_session >= MAX_LAYERS_PER_SESSION or total >= MAX_LAYERS:
                 self._dropped += 1
                 return
             self._layer_seed_counter += 1
@@ -884,6 +896,27 @@ class HapticSynth:
         for layer in self._layers.values():
             if layer.on and pos >= layer.expire_at:
                 layer.on = False
+
+    def _evict_fading_layers(self, needed: int = 1, session_id=None) -> int:
+        """Drop oldest fading layers to make capacity for new layers.
+
+        Fading layers still consume render time until their 150 ms fade
+        completes, so active and fading layers share the same bounded
+        capacity.  Active layers are never evicted.
+        """
+        if needed <= 0:
+            return 0
+        evicted = 0
+        for key, layer in list(self._layers.items()):
+            if evicted >= needed:
+                break
+            if layer.on:
+                continue
+            if session_id is not None and layer.session_id != int(session_id):
+                continue
+            del self._layers[key]
+            evicted += 1
+        return evicted
 
     # -- rendering -------------------------------------------------------
     def _render_layer_chunk(self, layer: _LayerState, n: int) -> Tuple[np.ndarray, np.ndarray]:

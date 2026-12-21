@@ -10,17 +10,22 @@ import ctypes
 import ctypes.util
 import os
 import threading
+import time
 
 import numpy as np
 
 FRAME_SIZE = 480
 SAMPLE_RATE = 48000
 _INT16_SCALE = 32768.0
+_LOAD_RETRY_MIN = 5.0
+_LOAD_RETRY_MAX = 60.0
 
 _lib_lock = threading.Lock()
 _lib = None
 _load_error = None
 _loaded = False
+_load_retry_at = 0.0
+_load_retry_delay = _LOAD_RETRY_MIN
 
 
 def _configure(lib):
@@ -41,12 +46,21 @@ def _configure(lib):
             raise RuntimeError(f'unsupported rnnoise frame size {size}')
 
 
-def _load():
-    global _lib, _load_error, _loaded
+def _load(refresh=False):
+    global _lib, _load_error, _loaded, _load_retry_at, _load_retry_delay
     with _lib_lock:
-        if _loaded:
+        if _loaded and _lib is not None:
             return _lib, _load_error
-        _loaded = True
+        # Treat a pristine legacy triple (_loaded=False, _lib=None,
+        # _load_error=None) as an explicit reset so tests/callers that only
+        # patch the old cache fields do not inherit stale backoff state.
+        if not _loaded and _lib is None and _load_error is None:
+            _load_retry_at = 0.0
+            _load_retry_delay = _LOAD_RETRY_MIN
+        now = time.monotonic()
+        if (not refresh and _load_error is not None
+                and now < _load_retry_at):
+            return None, _load_error
         candidates = []
 
         def _add(value):
@@ -77,20 +91,28 @@ def _load():
                 _configure(lib)
                 _lib = lib
                 _load_error = None
+                _loaded = True
+                _load_retry_at = 0.0
+                _load_retry_delay = _LOAD_RETRY_MIN
                 return _lib, _load_error
             except (OSError, AttributeError, RuntimeError) as exc:
                 errors.append(f'{name}: {exc}')
+        _lib = None
+        _loaded = False
         _load_error = '; '.join(errors) or 'librnnoise not found'
+        _load_retry_at = now + _load_retry_delay
+        _load_retry_delay = min(
+            _LOAD_RETRY_MAX, _load_retry_delay * 2.0)
         return None, _load_error
 
 
-def is_available():
-    lib, _ = _load()
+def is_available(refresh=False):
+    lib, _ = _load(refresh=refresh)
     return lib is not None
 
 
-def load_error():
-    _, error = _load()
+def load_error(refresh=False):
+    _, error = _load(refresh=refresh)
     return error
 
 

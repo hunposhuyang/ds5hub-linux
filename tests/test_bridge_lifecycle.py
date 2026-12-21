@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 
 from ds5 import bridge as bridge_module  # noqa: E402
 from ds5.bridge import Bridge, BridgeBackend  # noqa: E402
+from ds5.usbip import vhci as vhci_module  # noqa: E402
 
 
 class FakeBtDev:
@@ -128,6 +129,8 @@ class DriverBindingTests(unittest.TestCase):
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.resolve_attached_port',
+                               return_value=None), \
                     mock.patch('ds5.bridge.vhci.detach') as detach:
                 b = Bridge(port=0, sysfs_root=str(root), dev_root=str(devroot))
                 try:
@@ -362,12 +365,115 @@ class DriverBindingTests(unittest.TestCase):
             dev = FakeBtDev()
             with mock.patch('ds5.bridge.find_device', return_value=dev), \
                     mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.resolve_attached_port',
+                               return_value=None), \
                     mock.patch('ds5.bridge.vhci.detach') as detach:
                 b = Bridge(port=0, busid='1-1', sysfs_root=str(root), dev_root=str(devroot))
                 try:
                     self.assertTrue(b.start(), b.error)
                     b.stop()
                     detach.assert_called_once_with('1-1')
+                finally:
+                    b.stop()
+
+    def test_three_field_attach_and_stop_detach_resolves_status_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            vhci_root = Path(tmp) / 'vhci'
+            vhci_root.mkdir()
+            (vhci_root / 'attach').write_text('')
+            (vhci_root / 'detach').write_text('')
+            (vhci_root / 'status').write_text(
+                'hub port sta spd dev      sockfd local_busid\n'
+                'hs  0003 006 003 00010002 000005 8-1\n')
+            dev = FakeBtDev()
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.usbip.vhci._find_free_port',
+                               return_value=None):
+                b = Bridge(port=0, busid='1-1', sysfs_root=str(root),
+                           dev_root=str(devroot), vhci_root=vhci_root)
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    fields = (vhci_root / 'attach').read_text().split()
+                    self.assertEqual(len(fields), 3)
+                    self.assertEqual(b.attached_port, 3)
+                    b.stop()
+                    self.assertEqual(
+                        (vhci_root / 'detach').read_text().strip(), '3')
+                    self.assertFalse(b._attached)
+                    self.assertIsNone(b.attached_port)
+                    self.assertIsNone(b.detach_error)
+                    self.assertFalse(b.retryable_cleanup)
+                finally:
+                    b.stop()
+
+    def test_detach_resolution_failure_clears_pending_state_and_unblocks_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            vhci_root = Path(tmp) / 'vhci'
+            vhci_root.mkdir()
+            (vhci_root / 'attach').write_text('')
+            (vhci_root / 'detach').write_text('')
+            (vhci_root / 'status').write_text(
+                'hub port sta spd dev      sockfd local_busid\n'
+                'hs  0000 004 000 00000000 000000 0-0\n')
+            dev = FakeBtDev()
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach',
+                               return_value=None) as attach, \
+                    mock.patch('ds5.bridge.vhci.detach',
+                               wraps=vhci_module.detach) as detach:
+                b = Bridge(port=0, busid='1-1', sysfs_root=str(root),
+                           dev_root=str(devroot), vhci_root=vhci_root)
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    b.stop()
+                    self.assertEqual(detach.call_count, 1)
+                    self.assertFalse(b._attached)
+                    self.assertIsNone(b.attached_port)
+                    self.assertIn('cannot resolve', b.detach_error or '')
+                    self.assertIn('cannot resolve', b.error or '')
+                    self.assertEqual(b.cleanup_errors[0], b.detach_error)
+                    self.assertFalse(b.retryable_cleanup)
+                    # The same invalid detach target must not be retried.
+                    b.stop()
+                    self.assertEqual(detach.call_count, 1)
+                    self.assertIsNone(b.detach_error)
+                    self.assertFalse(b.retryable_cleanup)
+                    # State is no longer blocked for a fresh start.
+                    self.assertTrue(b.start(), b.error)
+                    self.assertEqual(attach.call_count, 2)
+                finally:
+                    b.stop()
+
+    def test_stop_one_shot_cleanup_error_is_not_retryable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, _hid_id = make_sysfs(tmp, bound='hid-generic')
+            dev = FakeBtDev()
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=4), \
+                    mock.patch('ds5.bridge.vhci.detach'):
+                b = Bridge(port=0, sysfs_root=str(root),
+                           dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    server = b.server
+                    real_stop = server.stop
+                    def stop_boom():
+                        real_stop()
+                        raise RuntimeError('server stop boom')
+                    server.stop = stop_boom
+                    b.stop()
+                    self.assertIsNone(b.server)
+                    self.assertIn('server stop boom',
+                                  ' '.join(b.cleanup_errors))
+                    self.assertFalse(b.retryable_cleanup)
+                    b.stop()
+                    self.assertEqual(
+                        sum('server stop boom' in str(e)
+                            for e in b.cleanup_errors), 1)
+                    self.assertFalse(b.retryable_cleanup)
+                    self.assertIsNone(b.detach_error)
                 finally:
                     b.stop()
 
@@ -721,6 +827,184 @@ class DriverBindingTests(unittest.TestCase):
             self.helper.assert_not_called()
 
 
+    def test_start_uses_injected_roots_for_find_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0o600)
+
+            def fake_read(self, size=64, timeout_ms=20):
+                time.sleep(0.005)
+                return None
+
+            with mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.device.HidDevice.read_report',
+                               side_effect=fake_read), \
+                    mock.patch('ds5.device.HidDevice.write_report',
+                               return_value=True):
+                b = Bridge(port=0, sysfs_root=str(root),
+                           dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    self.assertTrue(b.running)
+                    self.assertEqual(b.hid_id, hid_id)
+                    self.assertEqual(
+                        self._helper_calls(), [(hid_id, 'generic')])
+                    self.assertIn(str(hidraw_file), b.hidden_modes)
+                finally:
+                    b.stop()
+                self.assertEqual(
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
+                self.assertEqual(
+                    os.stat(hidraw_file).st_mode & 0o777, 0o600)
+
+    def test_hidraw_hide_failure_aborts_start_and_restores_everything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='playstation')
+            evfile, _evdir = add_input_node(
+                root, devroot, hid_id, 'event0', joystick=True)
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0o600)
+            dev = FakeBtDev(path=str(hidraw_file))
+            real_chmod = os.chmod
+
+            def deny_hidraw_chmod(path, mode, *args, **kwargs):
+                if str(path) == str(hidraw_file):
+                    raise PermissionError(13, 'denied', str(path))
+                return real_chmod(path, mode, *args, **kwargs)
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach') as attach, \
+                    mock.patch('ds5.bridge.vhci.detach'), \
+                    mock.patch('ds5.bridge.os.chmod',
+                               side_effect=deny_hidraw_chmod), \
+                    mock.patch('ds5.bridge.fcntl.ioctl', return_value=0):
+                b = Bridge(port=0, sysfs_root=str(root),
+                           dev_root=str(devroot))
+                self.assertFalse(b.start())
+                self.assertIn('hidraw', b.error or '')
+                self.assertIn(str(hidraw_file), b.error or '')
+                self.assertTrue(dev.opened and dev.closed)
+                self.assertEqual(b.hidden_modes, {})
+                self.assertEqual(b.grabbed, [])
+                self.assertFalse(b.running)
+                attach.assert_not_called()
+                self.assertEqual(
+                    self._helper_calls(),
+                    [(hid_id, 'generic'), (hid_id, 'playstation')])
+                # The event node hidden before the failure was restored.
+                self.assertEqual(
+                    os.stat(evfile).st_mode & 0o777, 0o644)
+
+    def test_start_refuses_reuse_while_detach_pending_and_preserves_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='hid-generic')
+            dev = FakeBtDev()
+            fail = {'flag': True}
+            detach_calls = []
+
+            def fake_detach(target):
+                detach_calls.append(target)
+                if fail['flag']:
+                    raise RuntimeError('detach busy')
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=4) as attach, \
+                    mock.patch('ds5.bridge.vhci.detach',
+                               side_effect=fake_detach):
+                b = Bridge(port=0, sysfs_root=str(root),
+                           dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    b.stop()
+                    self.assertTrue(b._attached)
+                    self.assertEqual(b.attached_port, 4)
+                    self.assertIn('detach busy', b.detach_error or '')
+                    self.assertEqual(attach.call_count, 1)
+                    helpers_before = self._helper_calls()
+                    self.assertEqual(
+                        helpers_before,
+                        [(hid_id, 'generic'), (hid_id, 'playstation')])
+
+                    # Reusing while detach is still pending must refuse and
+                    # keep every pending state field/error intact.
+                    self.assertFalse(b.start())
+                    self.assertTrue(b._attached)
+                    self.assertEqual(b.attached_port, 4)
+                    self.assertIn('detach busy', b.detach_error or '')
+                    self.assertIn('启动前清理', b.error or '')
+                    self.assertEqual(attach.call_count, 1)
+                    self.assertEqual(self._helper_calls(), helpers_before)
+                    self.assertFalse(b.running)
+
+                    # Once detach recovers, cleanup runs then a fresh start.
+                    fail['flag'] = False
+                    self.assertTrue(b.start(), b.error)
+                    self.assertTrue(b.running)
+                    self.assertIsNone(b.detach_error)
+                    self.assertEqual(attach.call_count, 2)
+                    self.assertEqual(
+                        self._helper_calls(),
+                        helpers_before + [(hid_id, 'generic')])
+                finally:
+                    fail['flag'] = False
+                    b.stop()
+
+    def test_start_refuses_reuse_while_hidden_restore_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, devroot, hid_id = make_sysfs(tmp, bound='hid-generic')
+            hidraw_file = devroot / 'hidraw0'
+            hidraw_file.write_text('')
+            os.chmod(hidraw_file, 0o600)
+            dev = FakeBtDev(path=str(hidraw_file))
+            real_chmod = os.chmod
+
+            def deny_restore(path, mode, *args, **kwargs):
+                if str(path) == str(hidraw_file):
+                    raise PermissionError(13, 'denied', str(path))
+                return real_chmod(path, mode, *args, **kwargs)
+
+            with mock.patch('ds5.bridge.find_device', return_value=dev), \
+                    mock.patch('ds5.bridge.vhci.attach', return_value=None), \
+                    mock.patch('ds5.bridge.vhci.detach'):
+                b = Bridge(port=0, sysfs_root=str(root),
+                           dev_root=str(devroot))
+                try:
+                    self.assertTrue(b.start(), b.error)
+                    self.assertEqual(
+                        os.stat(hidraw_file).st_mode & 0o777, 0)
+                    self.assertIn(str(hidraw_file), b.hidden_modes)
+                    with mock.patch('ds5.bridge.os.chmod',
+                                    side_effect=deny_restore):
+                        b.stop()
+                        self.assertIn(str(hidraw_file), b.hidden_modes)
+                        self.assertIn('恢复原始蓝牙输入节点权限失败',
+                                      b.error or '')
+                        helpers_before = self._helper_calls()
+                        self.assertFalse(b.start())
+                        self.assertIn(str(hidraw_file), b.hidden_modes)
+                        self.assertIn(str(hidraw_file), b.error or '')
+                        self.assertIn('恢复原始蓝牙输入节点权限失败',
+                                      b.error or '')
+                        self.assertFalse(b.running)
+                        self.assertEqual(
+                            self._helper_calls(), helpers_before)
+                    # Once permissions can be restored, start cleans up and
+                    # starts a fresh bridge successfully.
+                    self.assertTrue(b.start(), b.error)
+                    self.assertTrue(b.running)
+                    self.assertEqual(
+                        os.stat(hidraw_file).st_mode & 0o777, 0)
+                finally:
+                    b.stop()
+                self.assertEqual(
+                    os.stat(hidraw_file).st_mode & 0o777, 0o600)
+
+
 class HidDriverHelperInvocationTests(unittest.TestCase):
     HID_ID = '0005:054C:0CE6.0001'
 
@@ -846,6 +1130,170 @@ class BridgeHealthTests(unittest.TestCase):
         self.assertTrue(backend.stop.is_set())
         self.assertIn('bt link lost', backend.error or '')
         backend.stop_all()
+
+
+    def test_error_property_includes_backend_feature_and_runtime_errors(self):
+        backend = BridgeBackend(FakeBtDev())
+        self.assertFalse(
+            backend.set_feature_report(0x05, bytes([0x05]) + bytes(40)))
+        self.assertTrue(backend.feature_error)
+        b = Bridge()
+        b.backend = backend
+        self.assertIn('feature SET', b.error or '')
+        self.assertIn(backend.feature_error, b.error or '')
+        backend.error = 'bt link lost while running'
+        self.assertIn('bt link lost while running', b.error or '')
+        # Errors remain visible after stop detaches the backend object.
+        b.stop()
+        self.assertIsNone(b.backend)
+        self.assertIn(backend.feature_error, b.error or '')
+        self.assertIn('bt link lost while running', b.error or '')
+
+    def test_loop_error_records_error_counter_and_stop(self):
+        backend = BridgeBackend(FakeBtDev())
+        backend._record_loop_error('stream', RuntimeError('boom'),
+                                   'stream_errors')
+        self.assertEqual(backend.stream_errors, 1)
+        self.assertTrue(backend.stop.is_set())
+        self.assertIn('stream', backend.error or '')
+        self.assertIn('boom', backend.error or '')
+
+
+class BridgeDeferredCleanupTests(unittest.TestCase):
+    def test_bridge_stop_reaps_deferred_backend_after_worker_exits(self):
+        class BlockingBt(FakeBtDev):
+            def __init__(self):
+                super().__init__()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def read_report(self, size=78, timeout_ms=50):
+                self.entered.set()
+                self.release.wait(2.0)
+                return None
+
+        class SignalingResource:
+            def __init__(self):
+                self.closed = 0
+                self.event = threading.Event()
+
+            def close(self):
+                self.closed += 1
+                self.event.set()
+
+        bt = BlockingBt()
+        backend = BridgeBackend(bt)
+        backend.THREAD_JOIN_TIMEOUT = 0.05
+        tracker = SignalingResource()
+        decoder = SignalingResource()
+        backend.mic_denoise = tracker
+        backend.mic._decoder = decoder
+        backend.start()
+        b = Bridge(port=0)
+        b.backend = backend
+        b._running = True
+        try:
+            self.assertTrue(bt.entered.wait(1.0))
+            b.stop()
+            # Production Bridge.stop() forgets the backend immediately, while
+            # the stuck worker still protects native resources from close().
+            self.assertIsNone(b.backend)
+            self.assertFalse(b.running)
+            self.assertEqual(tracker.closed, 0)
+            self.assertEqual(decoder.closed, 0)
+            self.assertTrue(backend.threads)
+            self.assertFalse(backend._resources_closed)
+            reaper = backend._reaper
+            self.assertIsNotNone(reaper)
+            self.assertTrue(reaper.daemon)
+
+            bt.release.set()
+            self.assertTrue(tracker.event.wait(2.0))
+            self.assertEqual(tracker.closed, 1)
+            self.assertEqual(decoder.closed, 1)
+            self.assertTrue(backend._resources_closed)
+            self.assertTrue(backend.reservoir._closed)
+            self.assertEqual(backend.threads, [])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and backend._reaper is not None:
+                time.sleep(0.005)
+            self.assertIsNone(backend._reaper)
+            # Repeating Bridge.stop() must not close anything a second time.
+            b.stop()
+            self.assertEqual(tracker.closed, 1)
+            self.assertEqual(decoder.closed, 1)
+        finally:
+            bt.release.set()
+            try:
+                backend.stop_all()
+            except Exception:
+                pass
+
+    def test_bridge_mic_controls_concurrent_with_stop_is_safe(self):
+        backend = BridgeBackend(FakeBtDev())
+        backend.set_mic_controls(True, 0.5, -38.0, False)
+        denoise = backend.mic_denoise
+        self.assertIsNotNone(denoise)
+        self.assertIsNone(denoise._rnnoise)
+        b = Bridge(port=0)
+        b.backend = backend
+        b._running = True
+        entered = threading.Event()
+        proceed = threading.Event()
+        original = backend.set_mic_controls
+
+        def slow_set(*args, **kwargs):
+            entered.set()
+            proceed.wait(2.0)
+            return original(*args, **kwargs)
+
+        backend.set_mic_controls = slow_set
+        results = []
+        errors = []
+
+        def apply_controls():
+            try:
+                results.append(b.set_mic_controls(True, 0.9, -20.0, True))
+            except Exception as exc:  # pragma: no cover - assertion aid
+                errors.append(exc)
+
+        setter = threading.Thread(target=apply_controls)
+        stopper = threading.Thread(target=b.stop)
+        with mock.patch('ds5.mic.RNNoiseDenoise',
+                        side_effect=AssertionError('rebuilt rnnoise')) as ctor:
+            try:
+                setter.start()
+                self.assertTrue(entered.wait(1.0))
+                stopper.start()
+                stopper.join(2.0)
+                self.assertFalse(
+                    stopper.is_alive(),
+                    'Bridge.stop blocked on a slow mic control call')
+                self.assertIsNone(b.backend)
+                self.assertFalse(b.running)
+                self.assertTrue(backend.stop.is_set())
+                self.assertTrue(backend._resources_closed)
+                proceed.set()
+                setter.join(2.0)
+                self.assertFalse(setter.is_alive())
+                self.assertFalse(errors)
+                ctor.assert_not_called()
+            finally:
+                proceed.set()
+                if setter.is_alive():
+                    setter.join(2.0)
+                if stopper.is_alive():
+                    stopper.join(2.0)
+        self.assertEqual(len(results), 1)
+        self.assertIs(results[0], b)
+        self.assertEqual(b._mic_controls, (True, 0.9, -20.0, True))
+        self.assertIs(backend.mic_denoise, denoise)
+        self.assertIsNone(denoise._rnnoise)
+        self.assertAlmostEqual(denoise.strength, 0.5)
+        self.assertEqual(denoise.threshold_db, -38.0)
+        self.assertTrue(getattr(denoise, '_bridge_closed', False))
+        self.assertFalse(b.retryable_cleanup)
+        self.assertFalse(b.cleanup_errors)
 
 
 if __name__ == '__main__':

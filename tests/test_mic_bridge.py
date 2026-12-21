@@ -963,6 +963,158 @@ class MicBridgeBackendSelectionTests(unittest.TestCase):
         self.assertIn('--target=test-sink', cmd)
 
 
+class MicDenoiseValidationAndCleanupTests(unittest.TestCase):
+    def test_sample_rate_and_hop_size_validation(self):
+        for sample_rate in (0, -48000):
+            with self.assertRaises(ValueError):
+                MicDenoise(sample_rate=sample_rate)
+        for hop in (0, 120, 240 + 1, 480, -240):
+            with self.assertRaises(ValueError):
+                MicDenoise(frame_size=480, hop_size=hop)
+        dn = MicDenoise(frame_size=480, hop_size=240, threshold_db=-80.0)
+        y = dn.process(np.zeros(480, dtype=np.float32))
+        self.assertEqual(y.shape, (480,))
+        dn2 = MicDenoise(frame_size=256, hop_size=128, threshold_db=-80.0)
+        self.assertEqual(dn2.hop_size, 128)
+        y = dn2.process(np.zeros(256, dtype=np.float32))
+        self.assertEqual(y.shape, (256,))
+
+    def test_strength_rejects_non_finite_and_invalid_values(self):
+        dn = MicDenoise(threshold_db=-80.0)
+        for bad in (float('nan'), float('inf'), float('-inf'), 'bad', None):
+            with self.assertRaises(ValueError):
+                dn.set_strength(bad)
+        self.assertAlmostEqual(dn.strength, 0.5)
+        dn.set_strength(2.0)
+        self.assertEqual(dn.strength, 1.0)
+        dn.set_strength(-1.0)
+        self.assertEqual(dn.strength, 0.0)
+
+    def test_close_releases_rnnoise_and_is_idempotent(self):
+        dn = MicDenoise(threshold_db=-80.0)
+        fake = mock.Mock()
+        fake.available = True
+        fake.error = None
+        dn._rnnoise = fake
+        dn._rnnoise_enabled = True
+        self.assertIs(dn.close(), dn)
+        fake.close.assert_called_once_with()
+        self.assertIsNone(dn._rnnoise)
+        self.assertFalse(dn._rnnoise_enabled)
+        self.assertFalse(dn.rnnoise_enabled)
+        dn.close()
+        fake.close.assert_called_once_with()
+        y = dn.process(np.zeros(480, dtype=np.float32))
+        self.assertEqual(y.shape, (480,))
+
+    def test_del_is_safe_when_close_fails(self):
+        dn = MicDenoise(threshold_db=-80.0)
+        with mock.patch.object(dn, 'close',
+                               side_effect=RuntimeError('close boom')):
+            dn.__del__()
+
+    def test_bridge_stop_closes_denoise(self):
+        b = MicBridge(source='fake', threshold_db=-80.0)
+        with mock.patch.object(b.denoise, 'close') as close:
+            b.stop()
+        close.assert_called_once_with()
+
+
+class MicBridgeWriteTests(unittest.TestCase):
+    def test_pump_marks_playback_pipe_nonblocking(self):
+        b = MicBridge(source='fake', threshold_db=-80.0)
+        cap_r, cap_w = os.pipe()
+        play_r, play_w = os.pipe()
+        cap_file = os.fdopen(cap_r, 'rb', buffering=0)
+        play_file = os.fdopen(play_w, 'wb', buffering=0)
+        cap = _FakeProc(stdout=cap_file)
+        play = _FakeProc(stdin=play_file)
+        b._cap = cap
+        b._play = play
+        b._denoise = b.denoise
+        b._thread = threading.current_thread()
+        stop = threading.Event()
+        stop.set()
+        try:
+            b._pump(stop_event=stop, cap=cap, play=play,
+                    sink_node_id=None, sink_handle=None)
+            self.assertFalse(os.get_blocking(play_file.fileno()))
+        finally:
+            os.close(cap_w)
+            os.close(play_r)
+            for stream in (cap_file, play_file):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def test_write_all_is_interruptible_when_pipe_is_full(self):
+        b = MicBridge(source='fake', threshold_db=-80.0)
+        read_fd, write_fd = os.pipe()
+        try:
+            os.set_blocking(write_fd, False)
+            try:
+                while True:
+                    os.write(write_fd, b'x' * 4096)
+            except BlockingIOError:
+                pass
+            stop = threading.Event()
+            timer = threading.Timer(0.05, stop.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                b._write_all(write_fd, b'y' * 1000, stop_event=stop,
+                             play=None)
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - t0
+            self.assertTrue(stop.is_set())
+            self.assertLess(elapsed, 1.0)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_write_all_handles_short_writes(self):
+        b = MicBridge(source='fake', threshold_db=-80.0)
+        read_fd, write_fd = os.pipe()
+        payload = b'abcdefghijklmnopqrstuvwxyz'
+        written = bytearray()
+        calls = []
+        real_write = os.write
+
+        def fake_write(fd, view):
+            if fd != write_fd:
+                return real_write(fd, view)
+            raw = bytes(view)
+            n = min(7, len(raw))
+            written.extend(raw[:n])
+            calls.append(n)
+            return n
+
+        try:
+            with mock.patch.object(mic_mod.os, 'write',
+                                   side_effect=fake_write):
+                b._write_all(write_fd, payload,
+                             stop_event=threading.Event(), play=None)
+            self.assertEqual(bytes(written), payload)
+            self.assertEqual(calls, [7, 7, 7, 5])
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_write_all_detects_playback_exit(self):
+        b = MicBridge(source='fake', threshold_db=-80.0)
+        read_fd, write_fd = os.pipe()
+        play = _FakeProc(rc=7)
+        try:
+            with self.assertRaises(BrokenPipeError):
+                b._write_all(write_fd, b'abc',
+                             stop_event=threading.Event(), play=play)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+
 class MicConcurrencyTests(unittest.TestCase):
     def test_concurrent_parameter_updates_stay_finite(self):
         dn = MicDenoise(strength=0.5, enabled=True, threshold_db=-45.0)

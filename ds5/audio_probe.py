@@ -99,27 +99,27 @@ def _exec_probe(cmd, env, timeout=2.0):
         if key == ('pactl', 'info'):
             proc = subprocess.run(
                 ['pactl', 'info'], shell=False, capture_output=True,
-                text=True, timeout=timeout, env=env)
+                text=True, errors='replace', timeout=timeout, env=env)
         elif key == ('pactl', '-f', 'json', 'list', 'sinks'):
             proc = subprocess.run(
                 ['pactl', '-f', 'json', 'list', 'sinks'], shell=False,
-                capture_output=True, text=True, timeout=timeout, env=env)
+                capture_output=True, text=True, errors='replace', timeout=timeout, env=env)
         elif key == ('pactl', 'list', 'sinks'):
             proc = subprocess.run(
                 ['pactl', 'list', 'sinks'], shell=False, capture_output=True,
-                text=True, timeout=timeout, env=env)
+                text=True, errors='replace', timeout=timeout, env=env)
         elif key == ('pw-dump',):
             proc = subprocess.run(
                 ['pw-dump'], shell=False, capture_output=True,
-                text=True, timeout=timeout, env=env)
+                text=True, errors='replace', timeout=timeout, env=env)
         elif key == ('pw-cli', 'ls', 'Node'):
             proc = subprocess.run(
                 ['pw-cli', 'ls', 'Node'], shell=False, capture_output=True,
-                text=True, timeout=timeout, env=env)
+                text=True, errors='replace', timeout=timeout, env=env)
         elif key == ('pw-cat', '--help'):
             proc = subprocess.run(
                 ['pw-cat', '--help'], shell=False, capture_output=True,
-                text=True, timeout=timeout, env=env)
+                text=True, errors='replace', timeout=timeout, env=env)
         else:
             return 1, '', 'unsupported probe command'
         return proc.returncode, proc.stdout, proc.stderr
@@ -277,7 +277,7 @@ def probe_audio(env=None, *, resolve=None, run=None, snd_dir=None):
         if tools['pw-dump']:
             rc, _, _ = run_command(['pw-dump'], timeout=3.0)
             pipewire_connected = rc == 0
-        elif tools['pw-cli']:
+        if not pipewire_connected and tools['pw-cli']:
             rc, _, _ = run_command(['pw-cli', 'ls', 'Node'], timeout=2.0)
             pipewire_connected = rc == 0
 

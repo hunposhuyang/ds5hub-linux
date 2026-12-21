@@ -13,6 +13,37 @@ from .audio import AudioError
 from .audio_probe import probe_audio
 
 
+def _pulse_error_is_recoverable(exc):
+    """Whether a Pulse null-sink failure may be retried via native PipeWire.
+
+    Safety errors (invalid arguments, a name owned by another module/sink)
+    must never fall through to code that could destroy an unrelated node.
+    """
+    if not isinstance(exc, AudioError):
+        return False
+    message = str(exc).lower()
+    unsafe = (
+        'invalid virtual sink',
+        'already used by another module',
+        'already in use',
+        'permission denied',
+        'access denied',
+        'not permitted',
+    )
+    if any(token in message for token in unsafe):
+        return False
+    if isinstance(exc, audio_mod.PulseNullSinkUnavailable):
+        return True
+    recoverable = (
+        'module-null-sink',
+        'load-module',
+        'did not return a module id',
+        'did not appear in pulseaudio',
+        'did not appear in pipewire',
+    )
+    return any(token in message for token in recoverable)
+
+
 class AudioBackend:
     """Common backend interface with explicit capability reporting."""
 
@@ -139,6 +170,8 @@ class PulseBackend(AudioBackend):
 
     def open_output(self, card, sink=None):
         errors = []
+        if sink:
+            sink = audio_mod.validate_sink_target(sink)
         if sink and self.probe.has_tool('pacat'):
             out = None
             try:
@@ -193,6 +226,8 @@ class PulseBackend(AudioBackend):
         cap = self.probe.capability('virtual_mic')
         if not cap.ok:
             raise AudioError(cap.reason or '虚拟麦克风不可用')
+        name = audio_mod.validate_virtual_sink_name(name)
+        channels = audio_mod.validate_virtual_sink_spec(name, channels)
         try:
             previous = self.default_sink() or ''
         except Exception:
@@ -201,20 +236,26 @@ class PulseBackend(AudioBackend):
             handle = audio_mod.create_pulse_null_sink(
                 name, description=description, channels=channels)
         except Exception as exc:
+            if not _pulse_error_is_recoverable(exc):
+                raise
             # pipewire-pulse may reject module-null-sink in unusual setups;
             # fall back to the native PipeWire null sink when available.
-            if (self.probe.pipewire_connected
-                    and self.probe.has_tool('pw-cli')
-                    and self.probe.has_tool('pw-dump')):
-                try:
-                    node_id = audio_mod.create_null_sink(
-                        name, description=description, channels=channels)
-                    handle = audio_mod.PipeWireVirtualSink(name, node_id)
-                except Exception as fallback_exc:
-                    raise AudioError(
-                        f'{exc}; PipeWire 原生回退失败: {fallback_exc}') from fallback_exc
-            else:
+            if not (self.probe.pipewire_connected
+                    and self.probe.has_tool('pw-cli')):
                 raise
+            try:
+                existing = audio_mod.pw_node_id_by_name(name)
+                if (existing is not None
+                        and not audio_mod._pw_node_is_managed_null_sink(
+                            name, existing, description=description)):
+                    raise AudioError(
+                        f'virtual sink name {name} is already in use')
+                node_id = audio_mod.create_null_sink(
+                    name, description=description, channels=channels)
+                handle = audio_mod.PipeWireVirtualSink(name, node_id)
+            except Exception as fallback_exc:
+                raise AudioError(
+                    f'{exc}; PipeWire 原生回退失败: {fallback_exc}') from fallback_exc
         try:
             self._restore_default_sink_after_null_sink(previous, name)
         except Exception as exc:
@@ -272,6 +313,8 @@ class PipeWireBackend(AudioBackend):
     def open_output(self, card, sink=None):
         if sink is None and card is not None:
             sink = self.find_sink(card)
+        if sink:
+            sink = audio_mod.validate_sink_target(sink)
         errors = []
         if sink and self.probe.has_tool('pw-cat') and self.probe.pw_cat_raw:
             out = None
@@ -314,6 +357,8 @@ class PipeWireBackend(AudioBackend):
         cap = self.probe.capability('virtual_mic')
         if not cap.ok:
             raise AudioError(cap.reason or '虚拟麦克风不可用')
+        name = audio_mod.validate_virtual_sink_name(name)
+        channels = audio_mod.validate_virtual_sink_spec(name, channels)
         try:
             previous = self.default_sink() or ''
         except Exception:

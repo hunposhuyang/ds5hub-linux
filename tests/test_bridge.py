@@ -58,6 +58,18 @@ class FakeBt:
         self.closed = True
 
 
+class _SignalingResource:
+    """Close spy used by deferred-cleanup lifecycle tests."""
+
+    def __init__(self):
+        self.closed = 0
+        self.event = threading.Event()
+
+    def close(self):
+        self.closed += 1
+        self.event.set()
+
+
 def _recv_exact(sock, size):
     buf = bytearray()
     while len(buf) < size:
@@ -1085,6 +1097,547 @@ class BridgeMicTest(unittest.TestCase):
         self.assertEqual(rep[4], 0xFF)
         rep_off = bytearray(self.backend.stream.build(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=False))
         self.assertEqual(rep_off[4], 0xFE)
+
+
+class BridgeBackendRegressionTests(unittest.TestCase):
+    def test_concurrent_hid_out_seq_order_matches_wire_order(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        original_next_locked = backend._next_seq_locked
+        original_next_seq = backend.next_seq
+        original_write = backend._write_bt_locked
+        lock = threading.Lock()
+        first_allocated = threading.Event()
+        release_first = threading.Event()
+        alloc_order = []
+        write_order = []
+        legacy_calls = []
+        calls = {'n': 0}
+        legacy_flag = threading.local()
+        legacy_first = {'done': False}
+
+        def hooked_next_locked():
+            seq = original_next_locked()
+            with lock:
+                alloc_order.append(seq)
+                calls['n'] += 1
+                first = calls['n'] == 1
+            if first and not getattr(legacy_flag, 'active', False):
+                # New path: allocation happens under ioctl_lock, so pausing
+                # here must block the other writer completely.
+                first_allocated.set()
+                release_first.wait(2.0)
+            return seq
+
+        def hooked_next_seq():
+            # Legacy path used by the old (buggy) implementation: it allocated
+            # outside ioctl_lock and could pause after next_seq() returned.
+            legacy_flag.active = True
+            try:
+                seq = original_next_seq()
+            finally:
+                legacy_flag.active = False
+            with lock:
+                legacy_calls.append(seq)
+                first = not legacy_first['done']
+                legacy_first['done'] = True
+            if first:
+                first_allocated.set()
+                release_first.wait(2.0)
+            return seq
+
+        def hooked_write(data):
+            ok = original_write(data)
+            if ok and len(data) == 78 and data[0] == 0x31:
+                with lock:
+                    write_order.append(data[1] >> 4)
+            return ok
+
+        backend._next_seq_locked = hooked_next_locked
+        backend.next_seq = hooked_next_seq
+        backend._write_bt_locked = hooked_write
+        common = bytearray(47)
+        common[0] = 0x55
+        usb_out = bytearray(63)
+        usb_out[0] = 0x02
+        usb_out[1:48] = common
+        errors = []
+
+        def send():
+            try:
+                backend.on_hid_out(bytes(usb_out))
+            except Exception as exc:  # pragma: no cover - assertion aid
+                errors.append(exc)
+
+        t1 = threading.Thread(target=send)
+        t1.start()
+        self.assertTrue(first_allocated.wait(1.0))
+        t2 = threading.Thread(target=send)
+        t2.start()
+        # Correct code holds ioctl_lock across allocation and write, so while
+        # t1 is paused in _next_seq_locked t2 must neither allocate a sequence
+        # number nor write a report. A buggy implementation that allocates
+        # outside ioctl_lock lets t2 write seq 1 before t1 writes seq 0.
+        time.sleep(0.05)
+        with lock:
+            self.assertEqual(list(alloc_order), [0])
+            self.assertEqual(list(write_order), [])
+            self.assertEqual(list(legacy_calls), [])
+        with bt.lock:
+            self.assertEqual(bt.writes, [])
+        release_first.set()
+        t1.join(2.0)
+        t2.join(2.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertFalse(errors)
+        self.assertEqual(calls['n'], 2)
+        with lock:
+            self.assertEqual(alloc_order, [0, 1])
+            self.assertEqual(write_order, [0, 1])
+            self.assertEqual(legacy_calls, [])
+        with bt.lock:
+            reps = [w for w in bt.writes
+                    if len(w) == 78 and w[0] == 0x31]
+        self.assertEqual(len(reps), 2)
+        self.assertEqual([w[1] >> 4 for w in reps], [0, 1])
+        self.assertEqual([w[1] >> 4 for w in reps], alloc_order)
+
+    def test_mic_control_and_stream_mic_bit_order_with_concurrent_stream(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        backend.start()
+        try:
+            time.sleep(0.05)  # let start's unmute report settle and idle loop spin
+            with bt.lock:
+                bt.writes.clear()
+            original_reset = backend.mic.reset
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slow_reset():
+                entered.set()
+                release.wait(2.0)
+                return original_reset()
+
+            backend.mic.reset = slow_reset
+            enable_errors = []
+
+            def enable():
+                try:
+                    backend.set_mic(True)
+                except Exception as exc:  # pragma: no cover - assertion aid
+                    enable_errors.append(exc)
+
+            t = threading.Thread(target=enable)
+            t.start()
+            self.assertTrue(entered.wait(1.0))
+            # Old code wrote a stream packet carrying the new mic flag while
+            # the control report was still pending; fixed code blocks the
+            # stream loop on ioctl_lock until the control report is written.
+            deadline = time.monotonic() + 0.15
+            while time.monotonic() < deadline:
+                with bt.lock:
+                    has_stream = any(
+                        len(w) == 398 and w[0] == 0x36 and (w[4] & 0x01)
+                        for w in bt.writes)
+                if has_stream:
+                    break
+                time.sleep(0.005)
+            release.set()
+            t.join(2.0)
+            self.assertFalse(enable_errors)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with bt.lock:
+                    if any(len(w) == 398 and w[0] == 0x36 for w in bt.writes):
+                        break
+                time.sleep(0.005)
+            with bt.lock:
+                writes = list(bt.writes)
+            events = []
+            for index, w in enumerate(writes):
+                if len(w) == 142 and w[0] == 0x32 and (w[4] & 0x01):
+                    events.append((index, 'control', w[1] >> 4))
+                elif len(w) == 398 and w[0] == 0x36 and (w[4] & 0x01):
+                    events.append((index, 'stream', w[1] >> 4))
+            self.assertTrue(events, 'no mic control/stream reports observed')
+            self.assertEqual(events[0][1], 'control')
+            self.assertTrue(any(kind == 'stream' for _, kind, _ in events))
+            all_seqs = [w[1] >> 4 for w in writes
+                        if len(w) in (78, 142, 398) and w[0] in (0x31, 0x32, 0x36)]
+            self.assertGreaterEqual(len(all_seqs), 2)
+            self.assertEqual(
+                all_seqs[1:],
+                [((all_seqs[0] + offset) & 0x0F)
+                 for offset in range(1, len(all_seqs))])
+        finally:
+            release.set()
+            backend.stop_all()
+
+    def test_bt_write_catches_fd_race_and_type_value_errors(self):
+        class RaisingBt(FakeBt):
+            def __init__(self, exc):
+                super().__init__()
+                self.exc = exc
+
+            def write_report(self, data):
+                raise self.exc
+
+        cases = (
+            (TypeError("'NoneType' object cannot be interpreted as an integer"),
+             'TypeError'),
+            (ValueError('bad fd or buffer'), 'ValueError'),
+            (OSError(9, 'bad file descriptor'), 'bad file descriptor'),
+            (AttributeError("'HidDevice' object has no attribute 'fd'"),
+             'AttributeError'),
+        )
+        for exc, label in cases:
+            with self.subTest(exc=type(exc).__name__):
+                bt = RaisingBt(exc)
+                backend = BridgeBackend(bt)
+                self.assertFalse(backend._bt_write(b'\x31' * 78))
+                self.assertEqual(backend.bt_write_errors, 1)
+                self.assertIn(label, backend.bt_write_error or '')
+                self.assertIn(label, backend.error or '')
+
+        # Real HidDevice fd=None race raises TypeError inside os.write.
+        from ds5.device import HidDevice
+        dev = HidDevice('/dev/null', 0x054C, 0x0CE6, 'bt')
+        dev.fd = None
+        backend = BridgeBackend(dev)
+        self.assertFalse(backend._bt_write(b'\x31' * 78))
+        self.assertEqual(backend.bt_write_errors, 1)
+        self.assertIn('TypeError', backend.bt_write_error or '')
+        self.assertIn('TypeError', backend.error or '')
+
+    def test_bt_write_failure_stops_critical_paths(self):
+        class FailStreamBt(FakeBt):
+            def write_report(self, data):
+                if len(data) == 398 and data[0] == 0x36:
+                    raise OSError(5, 'BT write gone')
+                return super().write_report(data)
+
+        bt = FailStreamBt()
+        backend = BridgeBackend(bt)
+        backend.start()
+        try:
+            backend.on_alt_setting(2, 1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not backend.stop.is_set():
+                time.sleep(0.005)
+            self.assertTrue(backend.stop.is_set())
+            self.assertGreaterEqual(backend.stream_errors, 1)
+            self.assertGreaterEqual(backend.bt_write_errors, 1)
+            self.assertIn('BT write gone', backend.bt_write_error or '')
+            self.assertIn('BT write gone', backend.error or '')
+        finally:
+            backend.stop_all()
+
+        class FailAllBt(FakeBt):
+            def write_report(self, data):
+                raise OSError(5, 'link down')
+
+        bad = BridgeBackend(FailAllBt())
+        usb_out = bytes([hidproto.USB_OUTPUT_ID]) + bytes(62)
+        bad.on_hid_out(usb_out)
+        self.assertTrue(bad.stop.is_set())
+        self.assertEqual(bad.bt_write_errors, 1)
+        self.assertIn('link down', bad.error or '')
+
+    def test_mic_status_exposes_stream_state_without_changing_active(self):
+        backend = BridgeBackend(FakeBt())
+        st = backend.mic_status()
+        self.assertTrue(st['active'])
+        self.assertFalse(st['mic_enabled'])
+        self.assertFalse(st['stream_active'])
+
+        backend.set_mic_controls(False, 0.5, -80.0, False)
+        st = backend.mic_status()
+        self.assertTrue(st['active'])
+        self.assertFalse(st['mic_enabled'])
+        self.assertFalse(st['stream_active'])
+
+        backend.start()
+        try:
+            backend.on_alt_setting(2, 1)
+            st = backend.mic_status()
+            self.assertTrue(st['active'])
+            self.assertTrue(st['mic_enabled'])
+            self.assertTrue(st['stream_active'])
+        finally:
+            backend.stop_all()
+        st = backend.mic_status()
+        self.assertFalse(st['active'])
+        self.assertFalse(st['mic_enabled'])
+        self.assertFalse(st['stream_active'])
+
+    def test_stop_all_explicitly_closes_native_resources(self):
+        class Resource:
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        backend = BridgeBackend(FakeBt())
+        reservoir = Resource()
+        denoise = Resource()
+        downsampler = Resource()
+        mic = Resource()
+        mic.reset = lambda: None
+        backend.reservoir = reservoir
+        backend.mic_denoise = denoise
+        backend.downsampler = downsampler
+        backend.mic = mic
+        backend.stop_all()
+        backend.stop_all()
+        backend.close()
+        self.assertEqual(reservoir.closed, 1)
+        self.assertEqual(denoise.closed, 1)
+        self.assertEqual(downsampler.closed, 1)
+        self.assertEqual(mic.closed, 1)
+
+        real = BridgeBackend(FakeBt())
+        real.set_mic_controls(False, 0.5, -80.0, True)
+        denoise_obj = real.mic_denoise
+        rnnoise_obj = getattr(denoise_obj, '_rnnoise', None)
+        self.assertIsNotNone(rnnoise_obj)
+        real.stop_all()
+        self.assertTrue(real.reservoir._closed)
+        self.assertIsNone(rnnoise_obj._state)
+        self.assertFalse(rnnoise_obj.available)
+        with self.assertRaises(RuntimeError):
+            real.reservoir.feed(np.zeros(4, dtype=np.float32),
+                                np.zeros(4, dtype=np.float32))
+
+    def test_stop_all_defers_native_close_while_thread_alive(self):
+        class BlockingBt(FakeBt):
+            def __init__(self):
+                super().__init__()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def read_report(self, size=78, timeout_ms=50):
+                self.entered.set()
+                self.release.wait(2.0)
+                return None
+
+        class FakeDecoder:
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        bt = BlockingBt()
+        backend = BridgeBackend(bt)
+        backend.THREAD_JOIN_TIMEOUT = 0.05
+        decoder = FakeDecoder()
+        backend.mic._decoder = decoder
+        backend.start()
+        try:
+            self.assertTrue(bt.entered.wait(1.0))
+            backend.stop_all()
+            self.assertTrue(backend.threads)
+            self.assertEqual(decoder.closed, 0)
+            self.assertIs(backend.mic._decoder, decoder)
+            self.assertFalse(backend._resources_closed)
+            self.assertFalse(getattr(backend.reservoir, '_closed', False))
+            bt.release.set()
+            deadline = time.monotonic() + 2.0
+            while (time.monotonic() < deadline
+                   and any(t.is_alive() for t in backend.threads)):
+                time.sleep(0.005)
+            backend.stop_all()
+            self.assertEqual(backend.threads, [])
+            self.assertEqual(decoder.closed, 1)
+            self.assertTrue(backend._resources_closed)
+            self.assertTrue(backend.reservoir._closed)
+            backend.stop_all()
+            backend.close()
+            self.assertEqual(decoder.closed, 1)
+        finally:
+            bt.release.set()
+            backend.stop_all()
+
+    def test_stop_all_reaper_finishes_cleanup_after_threads_exit(self):
+        class BlockingBt(FakeBt):
+            def __init__(self):
+                super().__init__()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def read_report(self, size=78, timeout_ms=50):
+                self.entered.set()
+                self.release.wait(2.0)
+                return None
+
+        bt = BlockingBt()
+        backend = BridgeBackend(bt)
+        backend.THREAD_JOIN_TIMEOUT = 0.05
+        denoise = _SignalingResource()
+        decoder = _SignalingResource()
+        backend.mic_denoise = denoise
+        backend.mic._decoder = decoder
+        backend.start()
+        try:
+            self.assertTrue(bt.entered.wait(1.0))
+            backend.stop_all()
+            # The stuck worker keeps native resources open, but cleanup is
+            # handed to a lightweight daemon reaper instead of being lost.
+            self.assertTrue(backend.threads)
+            self.assertEqual(denoise.closed, 0)
+            self.assertEqual(decoder.closed, 0)
+            self.assertFalse(backend._resources_closed)
+            self.assertFalse(backend.reservoir._closed)
+            reaper = backend._reaper
+            self.assertIsNotNone(reaper)
+            self.assertTrue(reaper.daemon)
+            self.assertTrue(reaper.is_alive())
+            # Repeated stop_all while the worker is alive does not duplicate
+            # the reaper or close resources early.
+            backend.stop_all()
+            self.assertEqual(denoise.closed, 0)
+            self.assertEqual(decoder.closed, 0)
+            self.assertIs(backend._reaper, reaper)
+            bt.release.set()
+            self.assertTrue(denoise.event.wait(2.0))
+            self.assertEqual(denoise.closed, 1)
+            self.assertEqual(decoder.closed, 1)
+            self.assertTrue(backend._resources_closed)
+            self.assertTrue(backend.reservoir._closed)
+            self.assertEqual(backend.threads, [])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and backend._reaper is not None:
+                time.sleep(0.005)
+            self.assertIsNone(backend._reaper)
+            # Further explicit lifecycle calls remain idempotent.
+            backend.stop_all()
+            backend.close()
+            self.assertEqual(denoise.closed, 1)
+            self.assertEqual(decoder.closed, 1)
+        finally:
+            bt.release.set()
+            backend.stop_all()
+
+    def test_set_mic_controls_after_close_is_noop_and_never_rebuilds(self):
+        fresh = BridgeBackend(FakeBt())
+        fresh.close()
+        with mock.patch('ds5.mic.RNNoiseDenoise',
+                        side_effect=AssertionError('rebuilt rnnoise')) as ctor:
+            self.assertIs(fresh.set_mic_controls(True, 0.8, -30.0, True),
+                          fresh)
+            ctor.assert_not_called()
+        self.assertIsNone(fresh.mic_denoise)
+        self.assertTrue(fresh._resources_closed)
+
+        backend = BridgeBackend(FakeBt())
+        backend.set_mic_controls(True, 0.5, -38.0, False)
+        denoise = backend.mic_denoise
+        self.assertIsNotNone(denoise)
+        backend.close()
+        self.assertIsNone(denoise._rnnoise)
+        with mock.patch('ds5.mic.RNNoiseDenoise',
+                        side_effect=AssertionError('rebuilt rnnoise')) as ctor:
+            self.assertIs(backend.set_mic_controls(True, 0.9, -20.0, True),
+                          backend)
+            self.assertIs(denoise.set_rnnoise_enabled(True), denoise)
+            ctor.assert_not_called()
+        self.assertIs(backend.mic_denoise, denoise)
+        self.assertIsNone(denoise._rnnoise)
+        self.assertAlmostEqual(denoise.strength, 0.5)
+        self.assertEqual(denoise.threshold_db, -38.0)
+
+    def test_set_mic_controls_after_stop_without_close_is_noop(self):
+        backend = BridgeBackend(FakeBt())
+        backend.set_mic_controls(True, 0.5, -38.0, False)
+        denoise = backend.mic_denoise
+        backend.stop.set()
+        with mock.patch('ds5.mic.RNNoiseDenoise',
+                        side_effect=AssertionError('rebuilt rnnoise')) as ctor:
+            self.assertIs(backend.set_mic_controls(True, 0.9, -20.0, True),
+                          backend)
+            self.assertIs(denoise.set_rnnoise_enabled(True), denoise)
+            ctor.assert_not_called()
+        self.assertIsNone(denoise._rnnoise)
+        self.assertAlmostEqual(denoise.strength, 0.5)
+        self.assertEqual(denoise.threshold_db, -38.0)
+        self.assertFalse(backend._resources_closed)
+
+    def test_direct_denoise_close_blocks_rnnoise_recreation(self):
+        backend = BridgeBackend(FakeBt())
+        backend.set_mic_controls(True, 0.5, -38.0, False)
+        denoise = backend.mic_denoise
+        denoise.close()
+        with mock.patch('ds5.mic.RNNoiseDenoise',
+                        side_effect=AssertionError('rebuilt rnnoise')) as ctor:
+            denoise.set_rnnoise_enabled(True)
+            ctor.assert_not_called()
+        self.assertIsNone(denoise._rnnoise)
+
+    def test_repeated_stop_all_and_close_are_idempotent_for_real_resources(self):
+        backend = BridgeBackend(FakeBt())
+        backend.set_mic_controls(True, 0.6, -30.0, True)
+        denoise = backend.mic_denoise
+        rnnoise_obj = getattr(denoise, '_rnnoise', None)
+        decoder = _SignalingResource()
+        backend.mic._decoder = decoder
+        backend.stop_all()
+        backend.stop_all()
+        backend.close()
+        backend.close()
+        self.assertTrue(backend._resources_closed)
+        self.assertIsNone(backend.mic._decoder)
+        self.assertEqual(decoder.closed, 1)
+        self.assertTrue(backend.reservoir._closed)
+        self.assertIsNone(denoise._rnnoise)
+        if rnnoise_obj is not None:
+            self.assertIsNone(getattr(rnnoise_obj, '_state', None))
+        # Repeated reset/close calls stay idempotent and never reopen native
+        # resources or recreate the decoder.
+        backend.mic.reset()
+        backend.mic.close()
+        denoise.close()
+        backend.reservoir.close()
+        self.assertEqual(decoder.closed, 1)
+        self.assertIsNone(backend.mic._decoder)
+        with mock.patch('ds5.mic.RNNoiseDenoise',
+                        side_effect=AssertionError('rebuilt rnnoise')) as ctor:
+            backend.set_mic_controls(True, 0.9, -20.0, True)
+            denoise.set_rnnoise_enabled(True)
+            ctor.assert_not_called()
+        self.assertIsNone(denoise._rnnoise)
+        self.assertTrue(backend.reservoir._closed)
+        with self.assertRaises(RuntimeError):
+            backend.reservoir.feed(np.zeros(4, dtype=np.float32),
+                                   np.zeros(4, dtype=np.float32))
+
+    def test_on_hid_out_short_wrong_id_and_invalid_types_are_safe(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        bad_reports = (
+            b'',
+            b'\x01' + bytes(62),
+            b'\x02',
+            b'\x02' + bytes(46),
+            None,
+            3,
+            object(),
+        )
+        for bad in bad_reports:
+            backend.on_hid_out(bad)
+        with bt.lock:
+            self.assertEqual(bt.writes, [])
+        self.assertEqual(backend.rx_usb_out, 0)
+        common = bytes(range(47))
+        backend.on_hid_out(bytes([0x02]) + common + bytes(15))
+        with bt.lock:
+            reps = [w for w in bt.writes
+                    if len(w) == 78 and w[0] == 0x31]
+        self.assertEqual(len(reps), 1)
+        self.assertEqual(bytes(reps[0][3:50]), common)
+        self.assertEqual(backend.rx_usb_out, 1)
 
 
 if __name__ == '__main__':

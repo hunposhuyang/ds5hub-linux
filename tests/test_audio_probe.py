@@ -256,6 +256,51 @@ class AudioProbeTests(unittest.TestCase):
         self.assertTrue(probe.capability('output').ok)
         self.assertIn('ALSA', probe.capability('output').reason)
 
+    def test_pw_dump_failure_falls_back_to_pw_cli_connection(self):
+        def handle(cmd):
+            if cmd == ('pw-dump',):
+                return 1, '', 'pw-dump failed'
+            if cmd == ('pw-cli', 'ls', 'Node'):
+                return (0, '\tid 81, type PipeWire:Interface:Node/3\n'
+                           '\t\tnode.name = "ds-sink"\n', '')
+            if cmd == ('pw-cat', '--help'):
+                return 0, '--raw\n-P, --properties\n', ''
+            return None
+
+        probe = audio_probe.probe_audio(
+            env={'PATH': '/usr/bin'},
+            resolve=_resolver(('pw-cli', 'pw-dump', 'pw-cat')),
+            run=_runner(handle), snd_dir='/nonexistent')
+        self.assertTrue(probe.pipewire_connected)
+        self.assertEqual(probe.server, 'pipewire')
+        self.assertTrue(probe.capability('output').ok)
+        self.assertIn('PipeWire', probe.capability('output').reason)
+        self.assertTrue(probe.capability('virtual_mic').ok)
+        self.assertFalse(probe.capability('monitor').ok)
+
+    def test_pw_dump_and_pw_cli_failure_leave_pipewire_disconnected(self):
+        def handle(cmd):
+            if cmd in (('pw-dump',), ('pw-cli', 'ls', 'Node')):
+                return 1, '', 'failed'
+            if cmd == ('pw-cat', '--help'):
+                return 0, '--raw\n-P\n', ''
+            return None
+
+        probe = audio_probe.probe_audio(
+            env={'PATH': '/usr/bin'},
+            resolve=_resolver(('pw-cli', 'pw-dump', 'pw-cat')),
+            run=_runner(handle), snd_dir='/nonexistent')
+        self.assertFalse(probe.pipewire_connected)
+        self.assertFalse(probe.capability('output').ok)
+        self.assertFalse(probe.capability('virtual_mic').ok)
+
+    def test_exec_probe_requests_replacement_decoding(self):
+        proc = mock.Mock(returncode=0, stdout='', stderr='')
+        with mock.patch.object(audio_probe.subprocess, 'run',
+                               return_value=proc) as run:
+            audio_probe._exec_probe(['pactl', 'info'], {'PATH': '/bin'})
+        self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
+
     def test_host_env_strips_overrides_and_preserves_session_vars(self):
         env = {key: f'/injected/{key}' for key in audio_probe.STRIPPED_ENV_KEYS}
         env.update({

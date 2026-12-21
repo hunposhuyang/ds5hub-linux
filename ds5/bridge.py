@@ -18,6 +18,7 @@ import re
 import subprocess
 import threading
 import time
+import weakref
 from collections import deque
 
 import numpy as np
@@ -478,6 +479,7 @@ class BridgeBackend(DeviceBackend):
     ISO_OUT_QUEUE_MAX = 4
     HID_IN_QUEUE_MAX = 4
     MAX_PENDING_PACKETS = 3
+    REAPER_POLL_INTERVAL = 0.05
 
     def __init__(self, bt: HidDevice):
         self.bt = bt
@@ -506,6 +508,9 @@ class BridgeBackend(DeviceBackend):
         self.iso_out_errors = 0
         self.stream_errors = 0
         self.rx_errors = 0
+        self.bt_write_errors = 0
+        self.bt_write_error = None
+        self._resources_closed = False
         self.feature_cache = {}
         try:
             self.feature_cache = json.loads(FEATURE_CACHE.read_text())
@@ -518,11 +523,14 @@ class BridgeBackend(DeviceBackend):
         self.stop = threading.Event()
         self.threads = []
         self._cleanup_done = False
+        self._lifecycle_lock = threading.Lock()
+        self._reaper = None
+        self._finish_close_done = False
         self.mic = MicStream()
         self.mic_enabled = False
         self.mic_packets = 0
         self.mic_denoise = None
-        self._mic_control_lock = threading.Lock()
+        self._mic_control_lock = threading.RLock()
         self._mic_toggle_lock = threading.Lock()
         self.mic_level = 0.0
         self._mic_in_sumsq = 0.0
@@ -535,16 +543,71 @@ class BridgeBackend(DeviceBackend):
         self._mic_times = deque(maxlen=400)
         self._iso_times = deque(maxlen=400)
 
+    def _guard_denoise_lifecycle(self, denoise):
+        """Block lazy RNNoise recreation once the denoiser/backend is closed."""
+        if denoise is None:
+            return denoise
+        if (getattr(denoise, '_bridge_lifecycle_guard', False)
+                or getattr(denoise, '_bridge_closed', False)):
+            return denoise
+        backend_ref = weakref.ref(self)
+        denoise_ref = weakref.ref(denoise)
+        setter = getattr(denoise, 'set_rnnoise_enabled', None)
+        if callable(setter):
+            def guarded_set_rnnoise(enabled, *args, **kwargs):
+                backend = backend_ref()
+                target = denoise_ref()
+                if backend is None or target is None:
+                    return denoise
+                with backend._mic_control_lock:
+                    if (backend._resources_closed
+                            or backend.stop.is_set()
+                            or getattr(target, '_bridge_closed', False)):
+                        return target
+                    return setter(enabled, *args, **kwargs)
+            try:
+                denoise.set_rnnoise_enabled = guarded_set_rnnoise
+            except Exception:
+                pass
+        closer = getattr(denoise, 'close', None)
+        if callable(closer):
+            def guarded_close(*args, **kwargs):
+                target = denoise_ref()
+                if target is not None:
+                    try:
+                        target._bridge_closed = True
+                    except Exception:
+                        pass
+                return closer(*args, **kwargs)
+            try:
+                denoise.close = guarded_close
+            except Exception:
+                pass
+        try:
+            denoise._bridge_lifecycle_guard = True
+        except Exception:
+            pass
+        return denoise
+
     def set_mic_controls(self, denoise=True, strength=0.5,
                          threshold_db=-38.0, rnnoise=False):
-        """Configure the live denoise/RNNoise/gate chain for the virtual mic."""
+        """Configure the live denoise/RNNoise/gate chain for the virtual mic.
+
+        Once the backend has been stopped or its native resources closed this
+        is a safe no-op: a closed backend must never lazily recreate RNNoise
+        or other native state that its one-shot ``close()`` would not release.
+        """
         with self._mic_control_lock:
+            if self._resources_closed or self.stop.is_set():
+                return self
             d = self.mic_denoise
             if d is None:
-                d = MicDenoise(strength=strength, enabled=denoise,
-                               threshold_db=threshold_db, rnnoise=rnnoise)
+                d = self._guard_denoise_lifecycle(MicDenoise(
+                    strength=strength, enabled=denoise,
+                    threshold_db=threshold_db, rnnoise=rnnoise))
                 self.mic_denoise = d
             else:
+                self._guard_denoise_lifecycle(d)
                 d.set_strength(strength)
                 d.set_enabled(denoise)
                 d.set_rnnoise_enabled(rnnoise)
@@ -552,10 +615,24 @@ class BridgeBackend(DeviceBackend):
         return self
 
     def mic_status(self):
+        """Return microphone status for the virtual USB device.
+
+        ``active`` keeps its historical meaning: the backend streaming loops
+        are alive (``not self.stop.is_set()``).  It does not mean the host has
+        enabled the microphone stream.  ``mic_enabled`` reports the host-side
+        alt-setting stream request and ``stream_active`` is True only when the
+        microphone is enabled on a live backend, matching ``MicBridge.status``
+        semantics for the actual stream state.
+        """
         d = self.mic_denoise
+        alive = not self.stop.is_set()
+        mic_enabled = bool(self.mic_enabled)
+        stream_active = bool(alive and mic_enabled)
         if d is None:
             return {
-                'active': not self.stop.is_set(),
+                'active': alive,
+                'mic_enabled': mic_enabled,
+                'stream_active': stream_active,
                 'level': float(self.mic_level),
                 'input_rms': 0.0,
                 'output_rms': 0.0,
@@ -566,7 +643,9 @@ class BridgeBackend(DeviceBackend):
         out_rms = (float(np.sqrt(self._mic_out_sumsq / self._mic_out_count))
                    if self._mic_out_count else 0.0)
         return {
-            'active': not self.stop.is_set(),
+            'active': alive,
+            'mic_enabled': mic_enabled,
+            'stream_active': stream_active,
             'level': float(self.mic_level),
             'input_rms': in_rms,
             'output_rms': out_rms,
@@ -579,31 +658,71 @@ class BridgeBackend(DeviceBackend):
             'error': self.error,
         }
 
+    def _next_seq_locked(self) -> int:
+        # Caller holds self.lock (and normally self.ioctl_lock so sequence
+        # allocation order matches wire write order).
+        seq = self.seq
+        self.seq = (self.seq + 1) & 0x0F
+        return seq
+
     def next_seq(self) -> int:
         with self.lock:
-            seq = self.seq
-            self.seq = (self.seq + 1) & 0x0F
-            return seq
+            return self._next_seq_locked()
+
+    def _record_bt_write_error(self, exc):
+        self.bt_write_errors += 1
+        msg = f'BT write failed: {type(exc).__name__}: {exc}'
+        self.bt_write_error = msg
+        if self.error is None:
+            self.error = msg
+        log.warning('%s', msg)
+
+    def _write_bt_locked(self, data) -> bool:
+        # Caller holds self.ioctl_lock.
+        try:
+            self.bt.write_report(data)
+            return True
+        except (OSError, AttributeError, TypeError, ValueError) as exc:
+            self._record_bt_write_error(exc)
+            return False
+
+    def _send_bt_report(self, builder) -> bool:
+        """Allocate the next output seq, build and write under ioctl_lock.
+
+        Holding the same mutex across sequence allocation, report construction
+        and the device write guarantees the 4-bit sequence order always
+        matches the order reports reach the controller.
+        """
+        with self.ioctl_lock:
+            with self.lock:
+                seq = self._next_seq_locked()
+            report = builder(seq)
+            return self._write_bt_locked(report)
 
     # --- host (virtual USB) -> backend ---
     def on_hid_out(self, report: bytes) -> None:
-        data = bytes(report)
+        try:
+            data = bytes(report)
+        except (TypeError, ValueError):
+            return
         if not data or data[0] != hidproto.USB_OUTPUT_ID:
             return
         common = data[1:48]
         if len(common) < 47:
             return
-        with self.lock:
-            self.common47[:] = common
-            self.rx_usb_out += 1
-        seq = self.next_seq()
-        rep = bytearray(78)
-        rep[0] = hidproto.BT_OUTPUT_ID
-        rep[1] = seq << 4
-        rep[2] = 0x10
-        rep[3:50] = common
-        rep[74:78] = hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep)
-        self._bt_write(rep)
+        with self.ioctl_lock:
+            with self.lock:
+                self.common47[:] = common
+                self.rx_usb_out += 1
+                seq = self._next_seq_locked()
+            rep = bytearray(78)
+            rep[0] = hidproto.BT_OUTPUT_ID
+            rep[1] = seq << 4
+            rep[2] = 0x10
+            rep[3:50] = common
+            rep[74:78] = hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep)
+            if not self._write_bt_locked(rep) and not self.stop.is_set():
+                self.stop.set()
 
     def take_hid_in(self, maxlen: int):
         with self.lock:
@@ -739,20 +858,40 @@ class BridgeBackend(DeviceBackend):
         if interface == 2:
             self.set_mic(alternate == 1)
 
+    @staticmethod
+    def _unmute_mic_report(seq):
+        return hidproto.bt_output(
+            seq,
+            valid_flag1=(hidproto.VALID_FLAG1_MIC_MUTE_LED
+                         | hidproto.VALID_FLAG1_POWER_SAVE_CONTROL),
+            mute_button_led=0,
+            power_save_control=0)
+
     def set_mic(self, enable: bool) -> None:
         enable = bool(enable)
         with self._mic_toggle_lock:
             if enable == self.mic_enabled:
                 return
-            seq = self.next_seq()
-            self.mic_enabled = enable
-            self.mic.reset()
-            self._bt_write(mic_control_report(seq, enable))
-            if enable:
-                # Enabling the stream can leave the controller's hardware mute
-                # latched (e.g. after the host switched away and back), so send
-                # the unmute LED report again in the same ordered sequence.
-                self._send_unmute_mic_report()
+            with self.ioctl_lock:
+                # Update the stream flag and allocate the report sequence in
+                # the same critical section as the write so stream loops can
+                # never emit a packet with the new/old flag out of order with
+                # this control report.
+                with self.lock:
+                    self.mic_enabled = enable
+                    seq = self._next_seq_locked()
+                self.mic.reset()
+                ok = self._write_bt_locked(mic_control_report(seq, enable))
+                if enable:
+                    # Enabling the stream can leave the controller's hardware
+                    # mute latched (e.g. after the host switched away and
+                    # back), so send the unmute LED report again in the same
+                    # ordered sequence.
+                    with self.lock:
+                        unmute_seq = self._next_seq_locked()
+                    self._write_bt_locked(self._unmute_mic_report(unmute_seq))
+            if not ok and not self.stop.is_set():
+                self.stop.set()
 
     def on_audio_control(self, unit, selector, channel, value):
         with self.audio_lock:
@@ -851,11 +990,7 @@ class BridgeBackend(DeviceBackend):
     # --- BT transport ---
     def _bt_write(self, data):
         with self.ioctl_lock:
-            try:
-                self.bt.write_report(data)
-                return True
-            except (OSError, AttributeError):
-                return False
+            return self._write_bt_locked(data)
 
     def _rx_loop(self):
         while not self.stop.is_set():
@@ -911,9 +1046,10 @@ class BridgeBackend(DeviceBackend):
         while not self.stop.is_set():
             try:
                 with self.lock:
-                    opus = self.opus_pending.popleft() if self.opus_pending else None
-                    haptic = self.haptic_pending.popleft() if self.haptic_pending else None
-                    common = bytes(self.common47)
+                    opus = (self.opus_pending.popleft()
+                            if self.opus_pending else None)
+                    haptic = (self.haptic_pending.popleft()
+                              if self.haptic_pending else None)
                     mic = self.mic_enabled
                 if opus is None and haptic is None and not mic:
                     time.sleep(0.001)
@@ -922,10 +1058,31 @@ class BridgeBackend(DeviceBackend):
                 delay = next_at - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-                seq = self.next_seq()
-                rep = self.stream.build(common47=common, haptics64=haptic,
-                                        opus200=opus, seq=seq, mic=mic)
-                self._bt_write(rep)
+                with self.ioctl_lock:
+                    if self.stop.is_set():
+                        return
+                    # Refresh state at the serialized write point so a control
+                    # report written while we slept can never be reordered
+                    # behind a stream packet carrying the old mic flag.
+                    with self.lock:
+                        common = bytes(self.common47)
+                        mic = self.mic_enabled
+                        if opus is None and haptic is None and not mic:
+                            idle = True
+                        else:
+                            idle = False
+                            seq = self._next_seq_locked()
+                    if not idle:
+                        rep = self.stream.build(
+                            common47=common, haptics64=haptic,
+                            opus200=opus, seq=seq, mic=mic)
+                        ok = self._write_bt_locked(rep)
+                if idle:
+                    continue
+                if not ok:
+                    self.stream_errors += 1
+                    self.stop.set()
+                    return
                 if opus is not None:
                     self.opus_count += 1
                 if haptic is not None:
@@ -939,58 +1096,200 @@ class BridgeBackend(DeviceBackend):
                 return
 
     def _send_unmute_mic_report(self):
-        rep = hidproto.bt_output(
-            self.next_seq(),
-            valid_flag1=(hidproto.VALID_FLAG1_MIC_MUTE_LED
-                         | hidproto.VALID_FLAG1_POWER_SAVE_CONTROL),
-            mute_button_led=0,
-            power_save_control=0)
-        return self._bt_write(rep)
+        return self._send_bt_report(self._unmute_mic_report)
 
     def start(self):
         # The controller may boot or reconnect in a persisted muted state;
         # sync the hardware mic mute with the host-side default (unmuted) so
         # Opus microphone packets carry audio instead of silence.
         try:
-            self._send_unmute_mic_report()
+            if not self._send_unmute_mic_report():
+                log.warning('初始化麦克风解除静音失败: %s',
+                            self.bt_write_error or 'BT write failed')
         except Exception as exc:
             log.warning('初始化麦克风解除静音失败: %s', exc)
-        for target in (self._rx_loop, self._iso_out_loop, self._stream_loop):
-            t = threading.Thread(target=target, daemon=True)
-            t.start()
-            self.threads.append(t)
+        with self._lifecycle_lock:
+            for target in (self._rx_loop, self._iso_out_loop,
+                           self._stream_loop):
+                t = threading.Thread(target=target, daemon=True)
+                t.start()
+                self.threads.append(t)
+
+    def close(self):
+        """Explicitly release native codec/denoise resources (idempotent)."""
+        with self._mic_control_lock:
+            if self._resources_closed:
+                return
+            self._resources_closed = True
+            mic = getattr(self, 'mic', None)
+            if mic is not None:
+                close_fn = getattr(mic, 'close', None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                else:
+                    # Defensive fallback for legacy/plain mic test doubles
+                    # that do not expose close().
+                    decoder = getattr(mic, '_decoder', None)
+                    if decoder is not None:
+                        dec_close = getattr(decoder, 'close', None)
+                        if callable(dec_close):
+                            try:
+                                dec_close()
+                            except Exception:
+                                pass
+            for attr in ('reservoir', 'downsampler', 'mic_denoise'):
+                obj = getattr(self, attr, None)
+                if obj is None:
+                    continue
+                close_fn = getattr(obj, 'close', None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                    continue
+                # MicDenoise has no close() in this tree; release its owned
+                # RNNoise state explicitly so __del__ is only a fallback.
+                rnnoise = getattr(obj, '_rnnoise', None)
+                if rnnoise is not None:
+                    rn_close = getattr(rnnoise, 'close', None)
+                    if callable(rn_close):
+                        try:
+                            rn_close()
+                        except Exception:
+                            pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    THREAD_JOIN_TIMEOUT = 0.5
+
+    def _finish_close(self, *, reset_mic=False):
+        """Reset/close resources once all worker threads have exited."""
+        with self._mic_control_lock:
+            if self._finish_close_done:
+                return
+            self._finish_close_done = True
+            if self._resources_closed:
+                return
+            if reset_mic:
+                mic = getattr(self, 'mic', None)
+                reset_fn = getattr(mic, 'reset', None)
+                if callable(reset_fn):
+                    try:
+                        reset_fn()
+                    except Exception:
+                        pass
+            self.close()
+
+    def _deferred_reaper(self):
+        """Wait for stuck worker threads, then finish deferred cleanup."""
+        current = threading.current_thread()
+        try:
+            poll_interval = float(self.REAPER_POLL_INTERVAL)
+        except (TypeError, ValueError):
+            poll_interval = 0.05
+        poll_interval = max(0.01, poll_interval)
+        while True:
+            with self._lifecycle_lock:
+                alive = [t for t in self.threads
+                         if t is not current and t.is_alive()]
+                self.threads = alive
+                if not alive:
+                    break
+            for t in alive:
+                if t is current:
+                    continue
+                try:
+                    t.join(timeout=poll_interval)
+                except Exception:
+                    pass
+        try:
+            self._finish_close(reset_mic=True)
+        finally:
+            with self._lifecycle_lock:
+                if self._reaper is current:
+                    self._reaper = None
+
+    def _schedule_reaper(self, alive):
+        if not alive:
+            return
+        with self._lifecycle_lock:
+            reaper = self._reaper
+            if reaper is not None and reaper.is_alive():
+                return
+            reaper = threading.Thread(
+                target=self._deferred_reaper,
+                name='ds5-bridge-reaper',
+                daemon=True)
+            self._reaper = reaper
+            reaper.start()
 
     def stop_all(self):
         self.stop.set()
         with self._iso_out_cv:
             self._iso_out_cv.notify_all()
-        for t in list(self.threads):
-            if t is not threading.current_thread():
-                t.join(timeout=0.5)
-        self.threads = []
-        if self._cleanup_done:
-            return
-        self._cleanup_done = True
-        with self._mic_toggle_lock:
-            seq = self.next_seq()
-            with self.lock:
-                self.mic_enabled = False
-                self.iso_out_queue.clear()
-                self.opus_pending.clear()
-                self.haptic_pending.clear()
-                self.hid_in = None
-                self.hid_in_queue.clear()
-            try:
-                self.mic.reset()
-            except Exception:
-                pass
-            self._bt_write(mic_control_report(seq, False))
+        current = threading.current_thread()
         try:
-            off = triggers.effect_off()
-            rep = hidproto.bt_output(self.next_seq(), right_effect=off, left_effect=off)
-            self._bt_write(rep)
-        except Exception:
-            pass
+            timeout = float(self.THREAD_JOIN_TIMEOUT)
+        except (TypeError, ValueError):
+            timeout = 0.5
+        with self._lifecycle_lock:
+            pending = list(self.threads)
+        for t in pending:
+            if t is not current and t.is_alive():
+                t.join(timeout=max(0.0, timeout))
+        with self._lifecycle_lock:
+            alive = [t for t in self.threads
+                     if t is not current and t.is_alive()]
+            self.threads = alive
+            run_cleanup = not self._cleanup_done
+            if run_cleanup:
+                self._cleanup_done = True
+        mic_reset = False
+        try:
+            if run_cleanup:
+                with self._mic_toggle_lock:
+                    with self.ioctl_lock:
+                        with self.lock:
+                            self.mic_enabled = False
+                            self.iso_out_queue.clear()
+                            self.opus_pending.clear()
+                            self.haptic_pending.clear()
+                            self.hid_in = None
+                            self.hid_in_queue.clear()
+                            seq = self._next_seq_locked()
+                        # Closing/resetting the decoder while a worker may
+                        # still be inside packet()/on_iso_out() is unsafe for
+                        # the surrounding native resources. Defer all native
+                        # resource release until the threads have exited.
+                        if not alive:
+                            try:
+                                self.mic.reset()
+                                mic_reset = True
+                            except Exception:
+                                pass
+                        self._write_bt_locked(mic_control_report(seq, False))
+                try:
+                    off = triggers.effect_off()
+                    self._send_bt_report(
+                        lambda seq: hidproto.bt_output(
+                            seq, right_effect=off, left_effect=off))
+                except Exception:
+                    pass
+        finally:
+            if not alive:
+                self._finish_close(reset_mic=not mic_reset)
+            else:
+                # Do not block Bridge.stop() on a stuck worker, but ensure the
+                # native resources are still released once it exits.
+                self._schedule_reaper(alive)
 
 
 class Bridge:
@@ -1012,7 +1311,7 @@ class Bridge:
         self.poll_interval = (INPUT_READY_POLL_INTERVAL
                               if poll_interval is None
                               else float(poll_interval))
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.dev = None
         self.backend = None
         self.server = None
@@ -1022,6 +1321,7 @@ class Bridge:
         self.grabbed = []
         self.hidden_modes = {}
         self._error = None
+        self._backend_errors = []
         self._running = False
         self._mic_controls = None
         self.driver_state = 'bound'
@@ -1036,13 +1336,37 @@ class Bridge:
         self._needs_playstation_bind = False
         self._driver_cleanup_msgs = []
 
+    @staticmethod
+    def _backend_accepts_mic_controls(backend):
+        try:
+            if getattr(backend, '_resources_closed', False):
+                return False
+        except Exception:
+            pass
+        stop_ev = getattr(backend, 'stop', None)
+        is_set = getattr(stop_ev, 'is_set', None)
+        if callable(is_set):
+            try:
+                if is_set():
+                    return False
+            except Exception:
+                pass
+        return True
+
     def set_mic_controls(self, denoise=True, strength=0.5,
                          threshold_db=-38.0, rnnoise=False):
         controls = (bool(denoise), float(strength), float(threshold_db),
                     bool(rnnoise))
-        self._mic_controls = controls
-        backend = getattr(self, 'backend', None)
-        if backend is not None and hasattr(backend, 'set_mic_controls'):
+        # Snapshot the backend under the bridge lock without calling into the
+        # backend while holding it: stop() holds this lock across blocking
+        # teardown work.  The backend's own closed/stop guard makes a stale
+        # reference a safe no-op.
+        with self.lock:
+            self._mic_controls = controls
+            backend = getattr(self, 'backend', None)
+        if (backend is not None
+                and hasattr(backend, 'set_mic_controls')
+                and self._backend_accepts_mic_controls(backend)):
             backend.set_mic_controls(*controls)
         return self
 
@@ -1063,9 +1387,11 @@ class Bridge:
         add(self._error)
         b = getattr(self, 'backend', None)
         if b is not None:
-            stop_ev = getattr(b, 'stop', None)
-            if stop_ev is not None and stop_ev.is_set():
-                add(getattr(b, 'error', None))
+            add(getattr(b, 'error', None))
+            add(getattr(b, 'feature_error', None))
+            add(getattr(b, 'bt_write_error', None))
+        for msg in list(getattr(self, '_backend_errors', [])):
+            add(msg)
         add(self.driver_error)
         add(self.detach_error)
         for msg in list(self.cleanup_errors):
@@ -1102,6 +1428,42 @@ class Bridge:
     def _discard_cleanup_errors(self, needle):
         self.cleanup_errors = [msg for msg in self.cleanup_errors
                                if needle not in str(msg)]
+
+    def _capture_backend_errors(self, backend):
+        if backend is None:
+            return
+        for attr in ('error', 'feature_error', 'bt_write_error'):
+            value = getattr(backend, attr, None)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and text not in self._backend_errors:
+                self._backend_errors.append(text)
+
+    def _pending_cleanup_reasons(self):
+        reasons = []
+        if self._attached or self.attached_port is not None:
+            reasons.append(self.detach_error or 'vhci 连接尚未 detach')
+        if self.hidden_modes:
+            reasons.append('原始蓝牙输入节点权限尚未恢复')
+        if (self._driver_prepared or self._needs_generic_unbind
+                or self._needs_playstation_bind
+                or self.driver_state == 'restore_failed'):
+            reasons.append(self.driver_error or 'HID 驱动绑定尚未恢复')
+        if (self.dev is not None or self.backend is not None
+                or self.server is not None or self.grabbed):
+            reasons.append('桥接资源尚未释放')
+        return reasons
+
+    @property
+    def retryable_cleanup(self):
+        """True only when cleanup still has retryable pending state.
+
+        One-shot diagnostics retained in ``cleanup_errors`` (for example a
+        failing ``server.stop()`` whose resource reference was already
+        released) do not make this true.
+        """
+        return bool(self._pending_cleanup_reasons())
 
     def _run_driver_helper(self, hid_id, mode):
         mode = str(mode)
@@ -1285,7 +1647,24 @@ class Bridge:
         with self.lock:
             if self.running:
                 return True
+            # Reusing an incompletely stopped Bridge must not silently drop
+            # pending vhci detach, hidden-node permission restore or HID
+            # driver restore state.  Retry cleanup first and refuse to start
+            # (preserving all state/errors) if anything is still pending.
+            if self._pending_cleanup_reasons():
+                try:
+                    self.stop()
+                except Exception as exc:
+                    self._record_cleanup_error(f'启动前清理失败: {exc}')
+                pending = self._pending_cleanup_reasons()
+                if pending:
+                    msg = '启动前清理未完成: ' + '; '.join(
+                        str(reason) for reason in pending)
+                    if not self._error:
+                        self._error = msg
+                    return False
             self.error = None
+            self._backend_errors = []
             self.driver_error = None
             self.detach_error = None
             self.cleanup_errors = []
@@ -1302,7 +1681,8 @@ class Bridge:
             if any(d.bus == 'usb' and not d.virtual for d in self._enumerate_all()):
                 self.error = 'USB 手柄已连接，蓝牙桥接不启动'
                 return False
-            dev = find_device('bt')
+            dev = find_device('bt', sysfs_root=self.sysfs_root,
+                              dev_root=self.dev_root)
             if dev is None:
                 self.error = '未找到蓝牙 DualSense'
                 return False
@@ -1380,6 +1760,9 @@ class Bridge:
                     if self._hide_node(path):
                         continue
                     basename = os.path.basename(str(path))
+                    if str(path) == str(dev.path):
+                        hide_errors.append(f'无法隐藏蓝牙 hidraw 节点 {path}')
+                        continue
                     if basename.startswith('event'):
                         sysfs_node = (_input_class_root(self.sysfs_root)
                                       / basename)
@@ -1409,11 +1792,13 @@ class Bridge:
                             self._record_cleanup_error(
                                 f'停止 USB/IP 服务失败: {cleanup_exc}')
                     if backend is not None:
+                        self._capture_backend_errors(backend)
                         try:
                             backend.stop_all()
                         except Exception as cleanup_exc:
                             self._record_cleanup_error(
                                 f'停止桥接后端失败: {cleanup_exc}')
+                        self._capture_backend_errors(backend)
                 finally:
                     try:
                         if opened:
@@ -1448,18 +1833,54 @@ class Bridge:
             self._running = True
             return True
 
+    def _resolve_vhci_detach_target(self):
+        if self.attached_port is not None:
+            return self.attached_port
+        resolver = getattr(vhci, 'resolve_attached_port', None)
+        if not callable(resolver):
+            return None
+        try:
+            if self.vhci_root is not None:
+                return resolver(self.busid, vhci_root=self.vhci_root)
+            return resolver(self.busid)
+        except Exception as exc:
+            log.warning('vhci detach target resolution failed: %s', exc)
+            return None
+
     def _detach_vhci(self, attempts=2):
         if not self._attached and self.attached_port is None:
+            # Nothing pending. Drop a stale detach error left behind by an
+            # unrecoverable resolution failure whose attachment state was
+            # already cleared, so callers stop retrying cleanup.
+            if self.detach_error:
+                self.detach_error = None
             return True
-        target = (self.attached_port if self.attached_port is not None
-                  else self.busid)
+        target = self.attached_port
+        unresolved = False
+        if target is None:
+            resolved = self._resolve_vhci_detach_target()
+            if resolved is not None:
+                target = resolved
+                # Remember the resolved port so a later retry does not need
+                # to re-read sysfs (and does not fall back to the remote busid).
+                self.attached_port = resolved
+            else:
+                unresolved = True
+                target = self.busid
         last_exc = None
+        unrecoverable = False
         for attempt in range(max(1, int(attempts))):
             try:
                 if self.vhci_root is not None:
                     vhci.detach(target, vhci_root=self.vhci_root)
                 else:
                     vhci.detach(target)
+            except vhci.DetachError as exc:
+                last_exc = exc
+                log.warning('vhci detach target %r cannot be resolved: %s',
+                            target, exc)
+                unrecoverable = True
+                break
             except Exception as exc:
                 last_exc = exc
                 log.warning('vhci detach failed (%s) attempt %d/%d: %s',
@@ -1470,9 +1891,19 @@ class Bridge:
             self.detach_error = None
             self._discard_cleanup_errors('vhci detach failed')
             return True
-        msg = f'vhci detach failed ({target}): {last_exc}'
+        if unresolved:
+            msg = (f'vhci detach failed: cannot resolve attached vhci port '
+                   f'for busid {self.busid!r}: {last_exc}')
+        else:
+            msg = f'vhci detach failed ({target}): {last_exc}'
         self.detach_error = msg
         self._record_cleanup_error(msg)
+        if unrecoverable or unresolved:
+            # No valid target exists, so retrying the same detach write can
+            # never succeed. Clear the pending attachment state to unblock
+            # Bridge.start(); the error remains visible for diagnostics.
+            self._attached = False
+            self.attached_port = None
         return False
 
     def stop(self):
@@ -1496,11 +1927,13 @@ class Bridge:
                             f'停止 USB/IP 服务失败: {exc}')
                 backend, self.backend = self.backend, None
                 if backend is not None:
+                    self._capture_backend_errors(backend)
                     try:
                         backend.stop_all()
                     except Exception as exc:
                         self._record_cleanup_error(
                             f'停止桥接后端失败: {exc}')
+                    self._capture_backend_errors(backend)
             finally:
                 dev, self.dev = self.dev, None
                 if dev is not None:

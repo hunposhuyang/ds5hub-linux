@@ -221,9 +221,11 @@ def make_error(code: str, msg: str = '') -> dict:
     return {'type': 'error', 'code': code, 'msg': msg}
 
 
-def make_welcome(sid: int, lease_ms: int = LEASE_MS) -> dict:
+def make_welcome(sid: int, lease_ms: int = LEASE_MS,
+                 max_clients: int = MAX_CLIENTS,
+                 max_line: int = MAX_LINE_BYTES) -> dict:
     return {'type': 'welcome', 'v': PROTOCOL_VERSION, 'sid': sid, 'lease_ms': lease_ms,
-            'limits': {'max_clients': MAX_CLIENTS, 'max_line': MAX_LINE_BYTES}}
+            'limits': {'max_clients': max_clients, 'max_line': max_line}}
 
 
 def make_pong() -> dict:

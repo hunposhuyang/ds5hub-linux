@@ -12,6 +12,7 @@ import os
 import re
 import select
 import subprocess
+import threading
 import time
 from collections import namedtuple
 
@@ -39,6 +40,56 @@ class AudioError(RuntimeError):
     """Audio subsystem error with a user-facing message."""
 
 
+class PulseNullSinkUnavailable(AudioError):
+    """module-null-sink is unavailable or failed to load on the Pulse server."""
+
+
+_VIRTUAL_SINK_NAME_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
+_SINK_TARGET_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:@+-]*')
+
+
+def validate_sink_target(name, label='audio sink'):
+    """Validate a Pulse/PipeWire sink target name before subprocess use."""
+    if (not isinstance(name, str) or not name or len(name) > 512
+            or not _SINK_TARGET_RE.fullmatch(name)):
+        raise AudioError(f'invalid {label} name: {name!r}')
+    return name
+
+
+def validate_virtual_sink_name(name):
+    """Validate and return a virtual sink name safe for command arguments."""
+    if not isinstance(name, str) or not _VIRTUAL_SINK_NAME_RE.fullmatch(name):
+        raise AudioError(f'invalid virtual sink name: {name!r}')
+    return name
+
+
+def validate_virtual_sink_spec(name, channels):
+    """Validate a virtual sink name/channel count; return normalized channels."""
+    name = validate_virtual_sink_name(name)
+    try:
+        channels = int(channels)
+    except (TypeError, ValueError) as exc:
+        raise AudioError(f'invalid virtual sink channels: {channels!r}') from exc
+    if channels < 1 or channels > 8:
+        raise AudioError(f'invalid virtual sink channels: {channels}')
+    return channels
+
+
+def _sanitize_virtual_sink_description(description):
+    if not description:
+        return ''
+    return re.sub(r'[^A-Za-z0-9_.-]+', '_',
+                  str(description).strip()).strip('_')
+
+
+def _virtual_sink_position(channels):
+    if channels == 1:
+        return 'MONO'
+    if channels == 2:
+        return 'FL FR'
+    return ' '.join(['FL', 'FR'] + [f'AUX{i}' for i in range(channels - 2)])
+
+
 # ---------------------------------------------------------------------------
 # Discovery
 # ---------------------------------------------------------------------------
@@ -49,6 +100,13 @@ def _read_text(path):
             return f.read().strip()
     except OSError:
         return ''
+
+
+def _looks_like_bluetooth_text(text):
+    """Match explicit Bluetooth markers, including standalone ``bt``."""
+    return re.search(
+        r'(?<![a-z0-9])(?:bluetooth|btusb|bluez|bt)(?![a-z0-9])',
+        (text or '').lower()) is not None
 
 
 def _parse_proc_asound_cards(path=None):
@@ -83,18 +141,19 @@ def _parse_proc_asound_cards(path=None):
         elif current is not None and line.strip():
             cont = line.strip()
             current['longname'] = cont
-            if ' at usb-' in cont.lower() or 'usb' in current['driver'].lower():
-                current['bus'] = 'usb'
-            elif 'bluetooth' in cont.lower() or 'bt' in cont.lower():
+            if (_looks_like_bluetooth_text(cont)
+                    or _looks_like_bluetooth_text(current['driver'])):
                 current['bus'] = 'bt'
+            elif ' at usb-' in cont.lower() or 'usb' in current['driver'].lower():
+                current['bus'] = 'usb'
     for c in cards.values():
         if c['bus'] is None:
             txt = ' '.join((c.get('driver', ''), c.get('name', ''),
                             c.get('longname', ''))).lower()
-            if 'usb' in txt or 'vhci' in txt:
-                c['bus'] = 'usb'
-            elif 'bluetooth' in txt or 'btusb' in txt:
+            if _looks_like_bluetooth_text(txt):
                 c['bus'] = 'bt'
+            elif 'usb' in txt or 'vhci' in txt:
+                c['bus'] = 'usb'
             else:
                 c['bus'] = 'unknown'
     return cards
@@ -292,10 +351,12 @@ class AlsaOut:
         self.latency_us = int(latency_us)
         self._lib = None
         self._pcm = None
+        self._lock = threading.RLock()
 
     @property
     def is_open(self):
-        return self._pcm is not None
+        with self._lock:
+            return self._pcm is not None
 
     @property
     def pcm_name(self):
@@ -307,68 +368,73 @@ class AlsaOut:
         return float32_to_s16(frames, channels=channels)
 
     def open(self):
-        if self._pcm is not None:
+        with self._lock:
+            if self._pcm is not None:
+                return self
+            if self.card is None:
+                self.card = find_dualsense_card(prefer_bus='usb')
+            lib = _load_alsa()
+            pcm = ctypes.c_void_p()
+            name = f'hw:{self.card},{self.device}'.encode()
+            rc = lib.snd_pcm_open(ctypes.byref(pcm), name,
+                                  SND_PCM_STREAM_PLAYBACK, 0)
+            if rc < 0:
+                raise AudioError(
+                    f'cannot open ALSA playback device {name.decode()}: '
+                    f'{_alsa_strerror(lib, rc)} (code {rc}); '
+                    f'device may be busy or in use by PipeWire')
+            rc = lib.snd_pcm_set_params(
+                pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
+                self.channels, self.rate, 1, self.latency_us)
+            if rc < 0:
+                msg = _alsa_strerror(lib, rc)
+                try:
+                    lib.snd_pcm_close(pcm)
+                except Exception:
+                    pass
+                raise AudioError(
+                    f'cannot configure ALSA device {name.decode()} '
+                    f'({self.channels}ch {self.rate}Hz S16_LE): {msg} (code {rc})')
+            self._lib = lib
+            self._pcm = pcm
             return self
-        if self.card is None:
-            self.card = find_dualsense_card(prefer_bus='usb')
-        lib = _load_alsa()
-        pcm = ctypes.c_void_p()
-        name = f'hw:{self.card},{self.device}'.encode()
-        rc = lib.snd_pcm_open(ctypes.byref(pcm), name,
-                              SND_PCM_STREAM_PLAYBACK, 0)
-        if rc < 0:
-            raise AudioError(
-                f'cannot open ALSA playback device {name.decode()}: '
-                f'{_alsa_strerror(lib, rc)} (code {rc}); '
-                f'device may be busy or in use by PipeWire')
-        rc = lib.snd_pcm_set_params(
-            pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
-            self.channels, self.rate, 1, self.latency_us)
-        if rc < 0:
-            msg = _alsa_strerror(lib, rc)
-            lib.snd_pcm_close(pcm)
-            raise AudioError(
-                f'cannot configure ALSA device {name.decode()} '
-                f'({self.channels}ch {self.rate}Hz S16_LE): {msg} (code {rc})')
-        self._lib = lib
-        self._pcm = pcm
-        return self
 
     def _write_all(self, arr):
-        if self._pcm is None:
-            raise AudioError('AlsaOut is not open; call open() first')
-        lib = self._lib
-        pcm = self._pcm
-        total = int(arr.shape[0])
-        offset = 0
-        stalls = 0
-        while offset < total:
-            chunk = arr[offset:]
-            ptr = chunk.ctypes.data_as(ctypes.c_void_p)
-            n = lib.snd_pcm_writei(pcm, ptr, chunk.shape[0])
-            if n < 0:
-                err = int(n)
-                rec = lib.snd_pcm_recover(pcm, err, 1)
-                if rec < 0:
-                    raise AudioError(
-                        f'ALSA write failed on {self.pcm_name}: '
-                        f'{_alsa_strerror(lib, err)} (code {err}); '
-                        f'recover failed: {_alsa_strerror(lib, rec)}')
-                stalls += 1
-                if stalls > 100:
-                    raise AudioError(
-                        f'ALSA write failed repeatedly on {self.pcm_name}: '
-                        f'{_alsa_strerror(lib, err)} (code {err})')
-                continue
-            if n == 0:
-                stalls += 1
-                if stalls > 100:
-                    raise AudioError(
-                        f'ALSA write made no progress on {self.pcm_name}')
-                time.sleep(0.001)
-                continue
-            offset += int(n)
+        with self._lock:
+            if self._pcm is None:
+                raise AudioError('AlsaOut is not open; call open() first')
+            lib = self._lib
+            pcm = self._pcm
+            total = int(arr.shape[0])
+            offset = 0
             stalls = 0
+            while offset < total:
+                chunk = arr[offset:]
+                ptr = chunk.ctypes.data_as(ctypes.c_void_p)
+                n = lib.snd_pcm_writei(pcm, ptr, chunk.shape[0])
+                if n < 0:
+                    err = int(n)
+                    rec = lib.snd_pcm_recover(pcm, err, 1)
+                    if rec < 0:
+                        raise AudioError(
+                            f'ALSA write failed on {self.pcm_name}: '
+                            f'{_alsa_strerror(lib, err)} (code {err}); '
+                            f'recover failed: {_alsa_strerror(lib, rec)}')
+                    stalls += 1
+                    if stalls > 100:
+                        raise AudioError(
+                            f'ALSA write failed repeatedly on {self.pcm_name}: '
+                            f'{_alsa_strerror(lib, err)} (code {err})')
+                    continue
+                if n == 0:
+                    stalls += 1
+                    if stalls > 100:
+                        raise AudioError(
+                            f'ALSA write made no progress on {self.pcm_name}')
+                    time.sleep(0.001)
+                    continue
+                offset += int(n)
+                stalls = 0
 
     def write_interleaved(self, frames):
         arr = np.asarray(frames)
@@ -391,20 +457,25 @@ class AlsaOut:
         self.write_interleaved(s16)
 
     def close(self):
-        pcm = self._pcm
-        lib = self._lib
-        self._pcm = None
-        self._lib = None
-        if pcm is None:
-            return
-        try:
+        with self._lock:
+            pcm = self._pcm
+            lib = self._lib
+            self._pcm = None
+            self._lib = None
+            if pcm is None:
+                return
             if lib is not None:
                 # Let the small ring buffer finish (e.g. short haptic burst)
-                # then close. Tolerate errors if the device disappeared.
-                lib.snd_pcm_drain(pcm)
-                lib.snd_pcm_close(pcm)
-        except Exception:
-            pass
+                # then close. Tolerate errors if the device disappeared; the
+                # native handle must always be closed even if drain fails.
+                try:
+                    lib.snd_pcm_drain(pcm)
+                except Exception:
+                    pass
+                try:
+                    lib.snd_pcm_close(pcm)
+                except Exception:
+                    pass
 
     def __enter__(self):
         return self.open()
@@ -434,6 +505,29 @@ _STRIPPED_ENV_KEYS = (
 )
 
 _PW_CAT_RAW_SUPPORT = None
+
+
+_DANGEROUS_ENV_PREFIXES = (
+    'LD_', 'PYTHON', 'SUDO_', 'PKEXEC_', 'GCONV_', 'GI_', 'GSETTINGS_',
+    'GDK_PIXBUF_', 'DS5_',
+)
+
+
+def sanitize_audio_env(env):
+    """Validate a caller-provided env dict and strip loader/Python overrides."""
+    if env is None:
+        return None
+    if not isinstance(env, dict):
+        raise AudioError('invalid audio environment')
+    clean = {}
+    for key, value in env.items():
+        if (not isinstance(key, str) or not isinstance(value, str)
+                or not key or '=' in key or '\x00' in key or '\x00' in value):
+            raise AudioError('invalid audio environment entry')
+        if key in _STRIPPED_ENV_KEYS or key.startswith(_DANGEROUS_ENV_PREFIXES):
+            continue
+        clean[key] = value
+    return clean
 
 
 def host_env():
@@ -466,7 +560,7 @@ def pw_cat_supports_raw(refresh=False):
     try:
         p = subprocess.run(
             ['pw-cat', '--help'], capture_output=True, text=True,
-            timeout=2.0, env=host_env())
+            errors='replace', timeout=2.0, env=host_env())
         out_text = getattr(p, 'stdout', '')
         err_text = getattr(p, 'stderr', '')
         if isinstance(out_text, (bytes, bytearray)):
@@ -490,7 +584,7 @@ def _run_cmd(cmd, timeout=3.0, **kwargs):
         kwargs['env'] = host_env()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout, **kwargs)
+                           errors='replace', timeout=timeout, **kwargs)
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError:
         return 127, '', f'{cmd[0]}: not found'
@@ -615,21 +709,18 @@ def _endpoint_text(item):
 
 def _list_dualsense_endpoints_pactl():
     result = {'cards': [], 'sinks': [], 'sources': []}
-    for kind, cmd in (
-            ('cards', ['pactl', '-f', 'json', 'list', 'cards']),
-            ('sinks', ['pactl', '-f', 'json', 'list', 'sinks']),
-            ('sources', ['pactl', '-f', 'json', 'list', 'sources'])):
-        rc, out, _ = _run_cmd(cmd, timeout=3.0)
-        if rc != 0:
-            raise AudioError(f'pactl failed for {kind}: rc={rc}')
-        try:
-            data = json.loads(out)
-        except Exception as exc:
-            raise AudioError(f'cannot parse pactl JSON for {kind}: {exc}') from exc
-        for item in data:
+    for kind in ('cards', 'sinks', 'sources'):
+        items = _pactl_json_items(kind, timeout=3.0)
+        if not isinstance(items, list):
+            raise AudioError(f'pactl list {kind} returned invalid data')
+        for item in items:
+            if not isinstance(item, dict):
+                continue
             if not _looks_like_dualsense(_endpoint_text(item)):
                 continue
             props = item.get('properties') or {}
+            if not isinstance(props, dict):
+                props = {}
             entry = {
                 'index': item.get('index'),
                 'name': item.get('name', ''),
@@ -903,25 +994,194 @@ def _pw_node_props_match_card(props, names, indexes):
     return False
 
 
-def _find_pw_node_for_card(card, media_class):
-    names, indexes = _card_identifiers(card)
-    if not names and not indexes:
-        return None
-    rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
+def _parse_pw_cli_nodes(text):
+    """Parse ``pw-cli ls Node`` output into [(id, props), ...]."""
+    nodes = []
+    current_id = None
+    current_props = None
+    for line in (text or '').splitlines():
+        match = re.match(r'^\s*id\s+(\d+)\s*,\s*type\s+(\S+)', line)
+        if match:
+            if current_props is not None:
+                nodes.append((current_id, current_props))
+            current_id = int(match.group(1))
+            node_type = match.group(2)
+            current_props = {} if node_type.startswith(
+                'PipeWire:Interface:Node') else None
+            continue
+        if current_props is None:
+            continue
+        match = re.match(r'^\s+([A-Za-z0-9_.:-]+)\s*=\s*(.*?)\s*$', line)
+        if not match:
+            continue
+        key, value = match.group(1), match.group(2).strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+        current_props[key] = value
+    if current_props is not None:
+        nodes.append((current_id, current_props))
+    return nodes
+
+
+def _pw_dump_objects(timeout=5.0, env=None):
+    if env is None:
+        rc, out, _ = _run_cmd(['pw-dump'], timeout=timeout)
+    else:
+        rc, out, _ = _run_cmd(['pw-dump'], timeout=timeout, env=env)
     if rc != 0:
         return None
     try:
         data = json.loads(out)
     except Exception:
         return None
-    for obj in data:
-        if obj.get('type') != 'PipeWire:Interface:Node':
+    return data if isinstance(data, list) else None
+
+
+def _pw_cli_nodes(timeout=5.0, env=None):
+    if env is None:
+        rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=timeout)
+    else:
+        rc, out, _ = _run_cmd(['pw-cli', 'ls', 'Node'], timeout=timeout, env=env)
+    if rc != 0:
+        return None
+    return _parse_pw_cli_nodes(out)
+
+
+def _parse_pw_cli_info_props(text):
+    props = {}
+    for line in (text or '').splitlines():
+        match = re.match(
+            r'^\s*\*?\s*([A-Za-z0-9_.:-]+)\s*=\s*(.*?)\s*$', line)
+        if not match:
             continue
-        props = (obj.get('info') or {}).get('props') or {}
+        key, value = match.group(1), match.group(2).strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+        props[key] = value
+    return props
+
+
+def _pw_cli_info_props(node_id, timeout=5.0, env=None):
+    try:
+        wanted = str(int(node_id))
+    except (TypeError, ValueError):
+        return None
+    if env is None:
+        rc, out, _ = _run_cmd(['pw-cli', 'info', wanted], timeout=timeout)
+    else:
+        rc, out, _ = _run_cmd(['pw-cli', 'info', wanted], timeout=timeout,
+                              env=env)
+    if rc != 0:
+        return None
+    props = _parse_pw_cli_info_props(out)
+    return props or None
+
+
+def _pw_node_props_by_id(node_id, timeout=3.0, env=None):
+    try:
+        wanted = int(node_id)
+    except (TypeError, ValueError):
+        return None
+    data = _pw_dump_objects(timeout=timeout, env=env)
+    if data is not None:
+        for obj in data:
+            if not isinstance(obj, dict):
+                continue
+            try:
+                oid = int(obj.get('id'))
+            except (TypeError, ValueError):
+                continue
+            if oid != wanted:
+                continue
+            if obj.get('type') != 'PipeWire:Interface:Node':
+                continue
+            props = (obj.get('info') or {}).get('props') or {}
+            if isinstance(props, dict):
+                return props
+    nodes = _pw_cli_nodes(timeout=timeout, env=env)
+    if nodes is None:
+        return None
+    for nid, props in nodes:
+        if nid == wanted:
+            base = props if isinstance(props, dict) else {}
+            full = _pw_cli_info_props(
+                wanted, timeout=timeout, env=env)
+            if full:
+                merged = dict(base)
+                merged.update(full)
+                return merged
+            return props
+    return None
+
+
+def _pw_node_props_by_name(name, timeout=3.0, env=None):
+    if not name:
+        return None
+    node_id = pw_node_id_by_name(name, timeout=timeout, env=env)
+    if node_id is None:
+        return None
+    props = _pw_node_props_by_id(node_id, timeout=timeout, env=env)
+    if props is not None and str(props.get('node.name', name)) != name:
+        return None
+    return props
+
+
+def _find_pw_node_for_card(card, media_class):
+    names, indexes = _card_identifiers(card)
+    if not names and not indexes:
+        return None
+    data = None
+    rc, out, _ = _run_cmd(['pw-dump'], timeout=5.0)
+    if rc == 0:
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, list):
+                data = parsed
+        except Exception:
+            data = None
+    if data is not None:
+        for obj in data:
+            if not isinstance(obj, dict):
+                continue
+            if obj.get('type') != 'PipeWire:Interface:Node':
+                continue
+            props = (obj.get('info') or {}).get('props') or {}
+            if not isinstance(props, dict):
+                continue
+            if props.get('media.class') != media_class:
+                continue
+            if _pw_node_props_match_card(props, names, indexes):
+                node_name = str(props.get('node.name', ''))
+                if node_name and not node_name.startswith('-'):
+                    return node_name
+        return None
+    nodes = _pw_cli_nodes(timeout=5.0)
+    if nodes is None:
+        return None
+    candidates = []
+    for node_id, props in nodes:
         if props.get('media.class') != media_class:
             continue
+        path = str(props.get('object.path', ''))
+        match = re.match(r'^alsa:acp:([^:]+):', path)
+        if match and not props.get('api.alsa.card.id'):
+            props = dict(props)
+            props['api.alsa.card.id'] = match.group(1)
         if _pw_node_props_match_card(props, names, indexes):
             node_name = str(props.get('node.name', ''))
+            if node_name and not node_name.startswith('-'):
+                return node_name
+        candidates.append((node_id, props))
+    # ``pw-cli ls Node`` only shows a subset of properties; query the full
+    # properties for matching media-class nodes before giving up.
+    for node_id, props in candidates:
+        full = _pw_cli_info_props(node_id, timeout=5.0)
+        if not full:
+            continue
+        merged = dict(props)
+        merged.update(full)
+        if _pw_node_props_match_card(merged, names, indexes):
+            node_name = str(merged.get('node.name', ''))
             if node_name and not node_name.startswith('-'):
                 return node_name
     return None
@@ -991,6 +1251,21 @@ def _pactl_text_items(kind, text):
             current['sample_specification'] = value
         elif key == 'mute':
             current['mute'] = value.lower() in ('yes', 'true', '1')
+        elif key == 'sink':
+            try:
+                current['sink'] = int(value)
+            except ValueError:
+                pass
+        elif key == 'source':
+            try:
+                current['source'] = int(value)
+            except ValueError:
+                pass
+        elif key == 'client':
+            try:
+                current['client'] = int(value)
+            except ValueError:
+                pass
         elif key == 'volume':
             volume = {}
             for chan, pct in re.findall(
@@ -1129,15 +1404,11 @@ def resolve_monitor_plan(sink=None, default_sink=None, sink_channels=None):
     if not default:
         raise AudioError('无法确定默认输出 sink（系统音频监听不可用）')
     sink = str(sink or '').strip()
-    if sink and default == sink:
-        target = sink
-        is_dualsense = True
-    else:
-        target = default
-        try:
-            is_dualsense = bool(_looks_like_dualsense(target))
-        except Exception:
-            is_dualsense = False
+    target = sink if (sink and default == sink) else default
+    try:
+        is_dualsense = bool(_looks_like_dualsense(target))
+    except Exception:
+        is_dualsense = False
     if not is_dualsense:
         return MonitorPlan(target, 2, None, False)
     try:
@@ -1189,10 +1460,13 @@ class MonitorTap:
         self._buf = bytearray()
         self._active_backend = None
         self._last_error = None
+        self._lock = threading.RLock()
 
     @property
     def active(self):
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            proc = self._proc
+            return proc is not None and proc.poll() is None
 
     def _spawn_parec(self, source, env=None):
         cmd = [
@@ -1226,15 +1500,50 @@ class MonitorTap:
             env=host_env() if env is None else env)
 
     def _setup_proc(self, proc, backend):
-        self._proc = proc
-        self._out_fd = proc.stdout.fileno()
-        os.set_blocking(self._out_fd, False)
-        self._active_backend = backend
-        self._buf.clear()
+        try:
+            if proc.stdout is None:
+                raise AudioError('monitor process has no stdout')
+            out_fd = proc.stdout.fileno()
+            os.set_blocking(out_fd, False)
+        except Exception:
+            self._terminate_and_reap(proc)
+            raise
+        with self._lock:
+            self._proc = proc
+            self._out_fd = out_fd
+            self._active_backend = backend
+            self._buf.clear()
+
+    def _terminate_and_reap(self, proc):
+        """Close a failed/closed subprocess's pipes and reap it."""
+        if proc is None:
+            return
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
 
     def start(self):
-        if self._proc is not None:
-            return self
+        with self._lock:
+            if self._proc is not None:
+                return self
         source = self.source or resolve_monitor_source(sink=self.sink)
         self.source = source
         errors = []
@@ -1251,13 +1560,14 @@ class MonitorTap:
                 time.sleep(0.05)
                 rc = proc.poll()
                 if rc is None:
-                    self._setup_proc(proc, 'parec')
-                    return self
-                errors.append(f'parec exited with rc={rc}')
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
+                    try:
+                        self._setup_proc(proc, 'parec')
+                        return self
+                    except Exception as exc:
+                        errors.append(f'parec: {exc}')
+                else:
+                    errors.append(f'parec exited with rc={rc}')
+                    self._terminate_and_reap(proc)
                 if self.backend == 'parec':
                     raise AudioError(
                         f'MonitorTap: parec failed for {source}: '
@@ -1278,98 +1588,125 @@ class MonitorTap:
                 time.sleep(0.05)
                 rc = proc.poll()
                 if rc is None:
-                    self._setup_proc(proc, 'pwcat')
-                    return self
-                errors.append(f'pw-cat exited with rc={rc}')
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
+                    try:
+                        self._setup_proc(proc, 'pwcat')
+                        return self
+                    except Exception as exc:
+                        errors.append(f'pw-cat: {exc}')
+                else:
+                    errors.append(f'pw-cat exited with rc={rc}')
+                    self._terminate_and_reap(proc)
         self._last_error = '; '.join(errors) if errors else 'no capture backend'
         raise AudioError(
             f'MonitorTap: cannot capture monitor source {source}: {self._last_error}')
 
     def _maybe_fallback(self):
-        if (self._active_backend == 'parec' and self.fallback
-                and self.backend == 'auto' and self.source):
-            proc = self._proc
-            if proc is not None and proc.poll() is not None and not self._buf:
-                if not pw_cat_supports_raw():
-                    return False
-                try:
-                    new_proc = self._spawn_pwcat(self.source)
-                    time.sleep(0.02)
-                    if new_proc.poll() is None:
-                        self._close_proc()
-                        self._setup_proc(new_proc, 'pwcat')
-                        return True
-                    new_proc.kill()
-                except Exception:
-                    pass
-        return False
+        with self._lock:
+            if (self._active_backend == 'parec' and self.fallback
+                    and self.backend == 'auto' and self.source):
+                proc = self._proc
+                if (proc is not None and proc.poll() is not None
+                        and not self._buf):
+                    if not pw_cat_supports_raw():
+                        return False
+                    new_proc = None
+                    try:
+                        new_proc = self._spawn_pwcat(self.source)
+                        time.sleep(0.02)
+                        if new_proc.poll() is None:
+                            self._close_proc()
+                            try:
+                                self._setup_proc(new_proc, 'pwcat')
+                            except Exception as exc:
+                                # _setup_proc already reaped the failed process
+                                # and left _proc/_out_fd detached.
+                                new_proc = None
+                                self._last_error = (
+                                    f'pw-cat setup failed: {exc}')
+                                return False
+                            return True
+                    except Exception as exc:
+                        self._last_error = (
+                            f'pw-cat fallback failed: {exc}')
+                    if new_proc is not None:
+                        try:
+                            if new_proc.poll() is not None:
+                                new_proc.kill()
+                        except Exception:
+                            pass
+                        self._terminate_and_reap(new_proc)
+            return False
 
     def read(self, n_frames, timeout=0.1):
         """Read n_frames of float32 stereo (n, 2); zero-pads on timeout."""
         n_frames = int(n_frames)
         if n_frames <= 0:
             return np.zeros((0, self.channels), dtype=np.float32)
-        if self._proc is None:
-            raise AudioError('MonitorTap is not started; call start() first')
+        with self._lock:
+            if self._proc is None:
+                raise AudioError('MonitorTap is not started; call start() first')
         frame_bytes = self.channels * 4
         need = n_frames * frame_bytes
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
-        got_eof = False
-        while len(self._buf) < need:
-            fd = self._out_fd
-            if fd is None:
-                break
-            if deadline is None:
-                wait = 0.1
-            else:
-                wait = deadline - time.monotonic()
-                if wait < 0:
-                    wait = 0.0
+        while True:
+            with self._lock:
+                if len(self._buf) >= need:
+                    break
+                proc = self._proc
+                fd = self._out_fd
+                if proc is None or fd is None:
+                    break
+                if deadline is None:
+                    wait = 0.1
+                else:
+                    wait = deadline - time.monotonic()
+                    if wait < 0:
+                        wait = 0.0
+            # Bound each select so a concurrent close() can make progress even
+            # when timeout=None (indefinite wait semantics stay intact).
+            select_wait = min(wait, 0.1)
             try:
-                ready, _, _ = select.select([fd], [], [], wait)
+                ready, _, _ = select.select([fd], [], [], select_wait)
             except (OSError, ValueError):
                 break
-            if not ready:
-                if self._proc.poll() is not None:
-                    if not self._maybe_fallback():
+            with self._lock:
+                if self._proc is not proc or self._out_fd != fd:
+                    if self._proc is None:
                         break
                     continue
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                continue
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            except OSError:
-                break
-            if not chunk:
-                got_eof = True
-                if self._maybe_fallback():
+                if not ready:
+                    if proc.poll() is not None:
+                        if not self._maybe_fallback():
+                            break
+                        continue
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                     continue
-                break
-            self._buf.extend(chunk)
-            # Bound backlog so a stalled consumer cannot accumulate stale
-            # system-audio blocks; drop whole oldest frames.
-            max_backlog = max(need * 4, frame_bytes)
-            if len(self._buf) > max_backlog:
-                excess = len(self._buf) - max_backlog
-                drop = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
-                del self._buf[:drop]
-            if deadline is not None and time.monotonic() >= deadline and len(self._buf) >= need:
-                break
-        if got_eof and self._maybe_fallback():
-            # Try to satisfy the request from the fallback backend.
-            return self.read(n_frames, timeout=max(0.05, (deadline or time.monotonic()) - time.monotonic()))
-
-        avail = min(n_frames, len(self._buf) // frame_bytes)
-        take = avail * frame_bytes
-        raw = bytes(self._buf[:take])
-        del self._buf[:take]
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    if self._maybe_fallback():
+                        continue
+                    break
+                self._buf.extend(chunk)
+                # Bound backlog so a stalled consumer cannot accumulate stale
+                # system-audio blocks; drop whole oldest frames.
+                max_backlog = max(need * 4, frame_bytes)
+                if len(self._buf) > max_backlog:
+                    excess = len(self._buf) - max_backlog
+                    drop = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
+                    del self._buf[:drop]
+                if deadline is not None and time.monotonic() >= deadline and len(self._buf) >= need:
+                    break
+        with self._lock:
+            avail = min(n_frames, len(self._buf) // frame_bytes)
+            take = avail * frame_bytes
+            raw = bytes(self._buf[:take])
+            del self._buf[:take]
         if avail:
             frames = np.frombuffer(raw, dtype='<f4').reshape(avail, self.channels)
             frames = frames.astype(np.float32, copy=True)
@@ -1381,34 +1718,20 @@ class MonitorTap:
         return frames
 
     def _close_proc(self):
-        proc = self._proc
-        self._proc = None
-        self._out_fd = None
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._out_fd = None
+            self._active_backend = None
         if proc is None:
             return
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        except Exception:
-            pass
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.5)
-                except Exception:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=0.5)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        self._terminate_and_reap(proc)
 
     def close(self):
-        self._close_proc()
-        self._buf.clear()
-        self._active_backend = None
+        with self._lock:
+            self._close_proc()
+            self._buf.clear()
+            self._active_backend = None
 
     def __enter__(self):
         return self.start()
@@ -1449,49 +1772,209 @@ def pw_node_id_by_name(name, timeout=3.0, env=None):
     return None
 
 
+def _pw_node_is_managed_null_sink(name, node_id, description=None,
+                                  timeout=3.0, env=None):
+    """Whether an existing PipeWire node is a stale sink created by this app."""
+    props = _pw_node_props_by_id(node_id, timeout=timeout, env=env)
+    if not isinstance(props, dict) or not props:
+        return False
+    if str(props.get('node.name', '')) != name:
+        return False
+    media_class = str(props.get('media.class', ''))
+    factory = str(props.get('factory.name', ''))
+    if media_class and media_class != 'Audio/Sink':
+        return False
+    if factory and factory != 'support.null-audio-sink':
+        return False
+    if not media_class and not factory:
+        return False
+    # A pulse module null sink must be unloaded through pactl, not destroyed
+    # as a raw PipeWire node.
+    if props.get('pulse.module.id') or props.get('module.id'):
+        return False
+    if str(props.get('application.name', '')).lower() == 'dualsense-linux':
+        return True
+    safe_desc = _sanitize_virtual_sink_description(description)
+    node_desc = str(props.get('node.description', ''))
+    if safe_desc and node_desc == safe_desc:
+        return True
+    if (not safe_desc and is_virtual_mic_sink(name)
+            and factory == 'support.null-audio-sink'
+            and media_class == 'Audio/Sink'):
+        return True
+    return False
+
+
+def _valid_pulse_module_id(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        module_id = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if module_id <= 0 or module_id >= 0xFFFFFFFF:
+        return None
+    return module_id
+
+
+def _module_argument_sink_name(argument):
+    text = str(argument or '')
+    match = re.search(
+        r'(?:^|\s)sink_name=(?:"([^"]*)"|\'([^\']*)\'|([^\s]+))',
+        text)
+    if not match:
+        return None
+    for group in match.groups():
+        if group is not None:
+            return group
+    return None
+
+
+def _parse_short_modules(text):
+    entries = []
+    for line in (text or '').splitlines():
+        if not line.strip():
+            continue
+        parts = line.split('\t')
+        if len(parts) < 2:
+            match = re.match(r'^\s*(\d+)\s+(\S+)(?:\s+(.*))?$', line)
+            if not match:
+                continue
+            parts = [match.group(1), match.group(2), match.group(3) or '']
+        try:
+            index = int(parts[0].strip())
+        except (TypeError, ValueError):
+            continue
+        if index <= 0:
+            continue
+        name = parts[1].strip()
+        argument = parts[2].strip() if len(parts) >= 3 else ''
+        entries.append({'index': index, 'name': name,
+                        'argument': argument})
+    return entries
+
+
+def _pulse_module_entries(env=None):
+    """Return pactl module entries with usable module ids.
+
+    Prefers JSON (PulseAudio), then falls back to the text listing because
+    pipewire-pulse's JSON module objects do not carry the Pulse module id.
+    """
+    rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', 'modules'],
+                          timeout=2.0, env=env)
+    if rc == 0:
+        try:
+            data = json.loads(out)
+        except Exception:
+            data = None
+        if isinstance(data, list):
+            entries = []
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                module = item.get('module')
+                if not isinstance(module, dict):
+                    module = {}
+                raw_index = item.get('index')
+                if raw_index is None:
+                    raw_index = module.get('index')
+                index = None
+                if raw_index is not None and not isinstance(raw_index, bool):
+                    try:
+                        parsed = int(str(raw_index).strip())
+                        if parsed > 0:
+                            index = parsed
+                    except (TypeError, ValueError):
+                        pass
+                name = str(item.get('name') or module.get('name') or '')
+                argument = item.get('argument')
+                if argument is None:
+                    argument = item.get('args', module.get('argument', ''))
+                if index is not None or name:
+                    entries.append({'index': index, 'name': name,
+                                    'argument': str(argument or '')})
+            if any(entry['index'] is not None for entry in entries):
+                return entries
+    rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'modules'],
+                          timeout=2.0, env=env)
+    if rc == 0:
+        entries = _parse_short_modules(out)
+        if entries:
+            return entries
+    rc, out, _ = _run_cmd(['pactl', 'list', 'modules'],
+                          timeout=2.0, env=env)
+    if rc != 0:
+        return []
+    entries = []
+    current = None
+    for line in (out or '').splitlines():
+        match = re.match(r'^\s*Module\s+#(\d+)\s*$', line)
+        if match:
+            if current is not None and current.get('name'):
+                entries.append(current)
+            current = {'index': int(match.group(1)), 'name': '',
+                       'argument': ''}
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if stripped.lower().startswith('name:'):
+            current['name'] = stripped.split(':', 1)[1].strip()
+        elif stripped.lower().startswith('argument:'):
+            current['argument'] = stripped.split(':', 1)[1].strip()
+    if current is not None and current.get('name'):
+        entries.append(current)
+    return entries
+
+
+def _pulse_null_sink_module_id_from_list(sink_name, env=None):
+    for entry in _pulse_module_entries(env=env):
+        if entry.get('index') is None:
+            continue
+        if entry.get('name') != 'module-null-sink':
+            continue
+        if _module_argument_sink_name(entry.get('argument')) == sink_name:
+            return int(entry['index'])
+    return None
+
+
 def _pulse_module_id_for_sink(sink_name, env=None):
     try:
         items = _pactl_json_items('sinks', env=env)
     except AudioError:
         return None
     for item in items:
+        if not isinstance(item, dict):
+            continue
         if str(item.get('name', '')) != sink_name:
             continue
-        candidates = [item.get('owner_module')]
         props = item.get('properties') or {}
-        candidates.append(props.get('pulse.module.id'))
+        if not isinstance(props, dict):
+            props = {}
+        candidates = [item.get('owner_module'),
+                      props.get('pulse.module.id')]
         for value in candidates:
-            if value is None:
-                continue
-            try:
-                module_id = int(str(value).strip())
-            except (TypeError, ValueError):
-                continue
-            if 0 < module_id < 0xFFFFFFFF:
+            module_id = _valid_pulse_module_id(value)
+            if module_id is not None:
                 return module_id
+        # pipewire-pulse reports owner_module=4294967295 and may omit
+        # pulse.module.id; identify our null sink module from modules list.
+        module_id = _pulse_null_sink_module_id_from_list(sink_name, env=env)
+        if module_id is not None:
+            return module_id
     return None
 
 
 def _pulse_module_is_null_sink(module_id, sink_name, env=None):
+    module_id = _valid_pulse_module_id(module_id)
     if module_id is None:
         return False
-    rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'modules'],
-                          timeout=2.0, env=env)
-    if rc != 0:
-        return False
-    for line in out.splitlines():
-        parts = line.split('\t')
-        if len(parts) < 2:
+    for entry in _pulse_module_entries(env=env):
+        if entry.get('index') != module_id:
             continue
-        try:
-            index = int(parts[0].strip())
-        except ValueError:
-            continue
-        if index != int(module_id):
-            continue
-        name = parts[1].strip()
-        args = parts[2].strip() if len(parts) >= 3 else ''
-        return name == 'module-null-sink' and f'sink_name={sink_name}' in args
+        return (entry.get('name') == 'module-null-sink'
+                and _module_argument_sink_name(entry.get('argument'))
+                == sink_name)
     return False
 
 
@@ -1511,6 +1994,15 @@ class PulseVirtualSink:
     """Handle for a PulseAudio/pipewire-pulse null sink module."""
 
     def __init__(self, name, module_id, env=None):
+        name = validate_virtual_sink_name(name)
+        try:
+            module_id = int(module_id)
+        except (TypeError, ValueError) as exc:
+            raise AudioError(
+                f'invalid PulseAudio module id: {module_id!r}') from exc
+        if module_id < 0 or module_id > 0x7FFFFFFF:
+            raise AudioError(f'invalid PulseAudio module id: {module_id}')
+        env = sanitize_audio_env(env)
         self.name = name
         self.module_id = module_id
         self._env = env
@@ -1533,6 +2025,14 @@ class PipeWireVirtualSink:
     """Handle for a native PipeWire runtime null sink node."""
 
     def __init__(self, name, node_id):
+        name = validate_virtual_sink_name(name)
+        try:
+            node_id = int(node_id)
+        except (TypeError, ValueError) as exc:
+            raise AudioError(
+                f'invalid PipeWire node id: {node_id!r}') from exc
+        if node_id < 0 or node_id > 0x7FFFFFFF:
+            raise AudioError(f'invalid PipeWire node id: {node_id}')
         self.name = name
         self.node_id = node_id
         self._closed = False
@@ -1542,7 +2042,8 @@ class PipeWireVirtualSink:
             return
         self._closed = True
         try:
-            destroy_pw_node(self.node_id)
+            if _pw_node_is_managed_null_sink(self.name, self.node_id):
+                destroy_pw_node(self.node_id)
         except Exception:
             pass
 
@@ -1554,14 +2055,8 @@ def create_pulse_null_sink(name, description=None, channels=2, timeout=3.0,
     Works with both PulseAudio and pipewire-pulse (no pw-cli/pw-dump needed).
     Returns a handle whose close() unloads the module.
     """
-    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
-        raise AudioError(f'invalid virtual sink name: {name!r}')
-    try:
-        channels = int(channels)
-    except (TypeError, ValueError) as exc:
-        raise AudioError(f'invalid virtual sink channels: {channels!r}') from exc
-    if channels < 1 or channels > 8:
-        raise AudioError(f'invalid virtual sink channels: {channels}')
+    validate_virtual_sink_name(name)
+    channels = validate_virtual_sink_spec(name, channels)
     # Remove a stale sink/module with the same name left by an unclean exit.
     stale_module = _pulse_module_id_for_sink(name, env=env)
     if stale_module is not None:
@@ -1580,20 +2075,19 @@ def create_pulse_null_sink(name, description=None, channels=2, timeout=3.0,
     if channels == 2:
         args += ' channel_map=front-left,front-right'
     if description:
-        safe_desc = re.sub(r'[^A-Za-z0-9_.-]+', '_',
-                           str(description).strip()).strip('_')
+        safe_desc = _sanitize_virtual_sink_description(description)
         if safe_desc:
             args += f' sink_properties=device.description={safe_desc}'
     rc, out, err = _run_cmd(
         ['pactl', 'load-module', 'module-null-sink', args],
         timeout=timeout + 2.0, env=env)
     if rc != 0:
-        raise AudioError(
+        raise PulseNullSinkUnavailable(
             f'pactl load-module module-null-sink failed (rc={rc}): '
             f'{(err or out).strip()}')
     match = re.search(r'\b(\d+)\b', out or '')
     if not match:
-        raise AudioError(
+        raise PulseNullSinkUnavailable(
             f'pactl load-module did not return a module id: {out!r}')
     module_id = int(match.group(1))
 
@@ -1609,7 +2103,7 @@ def create_pulse_null_sink(name, description=None, channels=2, timeout=3.0,
     if not ready:
         _run_cmd(['pactl', 'unload-module', str(module_id)], timeout=2.0,
                  env=env)
-        raise AudioError(
+        raise PulseNullSinkUnavailable(
             f'virtual sink {name} did not appear in PulseAudio/PipeWire')
     return PulseVirtualSink(name, module_id, env=env)
 
@@ -1621,24 +2115,28 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0,
     Uses pw-cli create-node adapter with a null-audio-sink factory and
     object.linger=true so the node survives the pw-cli client disconnecting.
     """
-    # Remove a stale node with the exact same name first.
-    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
-        raise AudioError(f'invalid virtual sink name: {name!r}')
+    name = validate_virtual_sink_name(name)
+    channels = validate_virtual_sink_spec(name, channels)
+    # Remove a stale node with the exact same name first, but never destroy
+    # a node owned by another application.
     existing = pw_node_id_by_name(name, timeout=timeout, env=env)
     if existing is not None:
+        if not _pw_node_is_managed_null_sink(
+                name, existing, description=description,
+                timeout=timeout, env=env):
+            raise AudioError(f'virtual sink name {name} is already in use')
         destroy_pw_node(existing, timeout=timeout, env=env)
 
     desc_part = ''
     if description:
-        safe_desc = re.sub(r'[^A-Za-z0-9_.-]+', '_',
-                           str(description).strip()).strip('_')
+        safe_desc = _sanitize_virtual_sink_description(description)
         if safe_desc:
             desc_part = f' node.description="{safe_desc}"'
-    position = 'FL FR' if int(channels) == 2 else ' '.join(
-        ['FL', 'FR'] + [f'AUX{i}' for i in range(int(channels) - 2)])
+    position = _virtual_sink_position(channels)
     props = (
         '{ factory.name=support.null-audio-sink '
         f'node.name={name} '
+        'application.name=dualsense-linux '
         'media.class=Audio/Sink '
         f'audio.position=[{position}]'
         f'{desc_part} '
@@ -1646,7 +2144,7 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0,
     )
     try:
         p = subprocess.run(['pw-cli', 'create-node', 'adapter', props],
-                           text=True, capture_output=True,
+                           text=True, errors='replace', capture_output=True,
                            timeout=timeout + 2.0,
                            env=host_env() if env is None else env)
     except FileNotFoundError as exc:
@@ -1689,7 +2187,8 @@ def destroy_pw_node(node_id, timeout=3.0, env=None):
         return False
     try:
         subprocess.run(['pw-cli', 'destroy', str(int(node_id))],
-                       capture_output=True, text=True, timeout=timeout,
+                       capture_output=True, text=True, errors='replace',
+                       timeout=timeout,
                        env=host_env() if env is None else env)
     except Exception:
         return False
@@ -1746,12 +2245,33 @@ class PwOut:
     channels 3-4 (haptics) of the same 4-channel device.
     """
 
+    WRITE_TIMEOUT = 0.5
+
     def __init__(self, sink, rate=RATE, channels=CHANNELS, latency_ms=20,
                  env=None, transport='auto'):
+        sink = validate_sink_target(sink)
+        try:
+            rate = int(rate)
+            channels = int(channels)
+            latency_ms = int(latency_ms)
+        except (TypeError, ValueError) as exc:
+            raise AudioError(
+                f'invalid PwOut audio parameters: rate={rate!r} '
+                f'channels={channels!r} latency_ms={latency_ms!r}') from exc
+        if not 1 <= rate <= 384000:
+            raise AudioError(f'invalid audio rate: {rate}')
+        if not 1 <= channels <= 8:
+            raise AudioError(f'invalid audio channels: {channels}')
+        if not 0 <= latency_ms <= 10000:
+            raise AudioError(f'invalid audio latency_ms: {latency_ms}')
+        if transport not in ('auto', 'pulse', 'pipewire'):
+            raise AudioError(f'invalid audio transport: {transport!r}')
+        transport = str(transport)
+        env = sanitize_audio_env(env)
         self.sink = sink
-        self.rate = int(rate)
-        self.channels = int(channels)
-        self.latency_ms = int(latency_ms)
+        self.rate = rate
+        self.channels = channels
+        self.latency_ms = latency_ms
         self.transport = transport
         self.node_name = f'ds5-haptics-{os.getpid()}'
         self._env = env
@@ -1759,10 +2279,14 @@ class PwOut:
         self._broken = False
         self._backend = None
         self._sample_format = 's16'
+        self._stdin_fd = None
+        self._lock = threading.RLock()
 
     @property
     def is_open(self):
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            proc = self._proc
+            return proc is not None and proc.poll() is None
 
     @property
     def pcm_name(self):
@@ -1803,8 +2327,9 @@ class PwOut:
         return cmd
 
     def open(self):
-        if self._proc is not None:
-            return self
+        with self._lock:
+            if self._proc is not None:
+                return self
         candidates = []
         allow_pw = self.transport in ('auto', 'pipewire')
         allow_pulse = self.transport in ('auto', 'pulse')
@@ -1825,10 +2350,21 @@ class PwOut:
             time.sleep(0.05)
             rc = proc.poll()
             if rc is None or not isinstance(rc, int):
-                self._proc = proc
-                self._backend = backend
-                self._sample_format = sample_format
-                self._broken = False
+                stdin_fd = None
+                try:
+                    if proc.stdin is not None:
+                        fd = proc.stdin.fileno()
+                        if isinstance(fd, int) and fd >= 0:
+                            os.set_blocking(fd, False)
+                            stdin_fd = fd
+                except (AttributeError, OSError, TypeError, ValueError):
+                    stdin_fd = None
+                with self._lock:
+                    self._proc = proc
+                    self._backend = backend
+                    self._sample_format = sample_format
+                    self._broken = False
+                    self._stdin_fd = stdin_fd
                 return self
             errors.append(f'{cmd[0]} exited rc={rc}')
             try:
@@ -1841,23 +2377,41 @@ class PwOut:
                     proc.stdout.close()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=0.2)
+            except Exception:
+                pass
         raise AudioError(
             f'PwOut: cannot start playback to {self.sink}: '
             f'{"; ".join(errors) if errors else "no playback backend"}')
 
     def _stream_input(self):
-        rc, out, _ = _run_cmd(['pactl', '-f', 'json', 'list', 'sink-inputs'], timeout=3.0)
-        if rc != 0:
-            return None
         try:
-            data = json.loads(out)
-        except Exception:
+            data = _pactl_json_items(
+                'sink-inputs', timeout=3.0, env=self._env)
+        except AudioError:
             return None
+        if not isinstance(data, list):
+            return None
+        exact = []
+        legacy = []
         for item in data:
+            if not isinstance(item, dict):
+                continue
             props = item.get('properties') or {}
+            if not isinstance(props, dict):
+                continue
+            # pw-cat publishes node.name=self.node_name; pacat uses
+            # media.name for --stream-name while node.name is the client name.
             if (props.get('node.name') == self.node_name
-                    or props.get('application.name') == 'dualsense-linux'):
-                return item
+                    or props.get('media.name') == self.node_name):
+                exact.append(item)
+            elif props.get('application.name') == 'dualsense-linux':
+                legacy.append(item)
+        if exact:
+            return exact[0]
+        if len(legacy) == 1:
+            return legacy[0]
         return None
 
     def ensure_target(self):
@@ -1867,7 +2421,13 @@ class PwOut:
         item = self._stream_input()
         if item is None or item.get('index') is None:
             return False
-        rc, out, _ = _run_cmd(['pactl', 'list', 'short', 'sinks'], timeout=2.0)
+        if self._env is None:
+            rc, out, _ = _run_cmd(
+                ['pactl', 'list', 'short', 'sinks'], timeout=2.0)
+        else:
+            rc, out, _ = _run_cmd(
+                ['pactl', 'list', 'short', 'sinks'], timeout=2.0,
+                env=self._env)
         if rc != 0:
             return False
         want = None
@@ -1881,48 +2441,112 @@ class PwOut:
                 break
         if want is None or item.get('sink') == want:
             return False
-        rc, _, _ = _run_cmd(['pactl', 'move-sink-input', str(item['index']), str(want)], timeout=2.0)
+        if self._env is None:
+            rc, _, _ = _run_cmd(
+                ['pactl', 'move-sink-input', str(item['index']), str(want)],
+                timeout=2.0)
+        else:
+            rc, _, _ = _run_cmd(
+                ['pactl', 'move-sink-input', str(item['index']), str(want)],
+                timeout=2.0, env=self._env)
         return rc == 0
 
-    def write_floats(self, frames):
-        if self._proc is None or self._broken:
+    def _write_stdin(self, data):
+        proc = self._proc
+        stdin = proc.stdin if proc is not None else None
+        if stdin is None:
+            self._broken = True
             raise AudioError('PwOut is not open')
-        arr = np.asarray(frames, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[1] != self.channels:
-            raise ValueError(
-                f'expected float array shape (n, {self.channels}), got {arr.shape}')
-        if self._sample_format == 'float32le':
-            arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
-            arr = np.clip(arr, -1.0, 1.0)
-            data = np.ascontiguousarray(arr, dtype='<f4').tobytes()
-        else:
-            data = float32_to_s16(arr, channels=self.channels).tobytes()
+        backend = self._backend or 'pw-cat'
+        view = memoryview(data)
+        total = len(view)
+        offset = 0
+        timeout = max(0.001, float(getattr(self, 'WRITE_TIMEOUT', 0.5)))
+        deadline = time.monotonic() + timeout
+        while offset < total:
+            try:
+                written = stdin.write(view[offset:])
+            except BlockingIOError:
+                written = 0
+            except (BrokenPipeError, OSError) as exc:
+                self._broken = True
+                raise AudioError(
+                    f'{backend} playback stream closed: {exc}') from exc
+            if written is None:
+                # RawIOBase/BufferedWriter in non-blocking mode signals EAGAIN
+                # by returning None.
+                written = 0
+            elif not isinstance(written, int):
+                # Non-standard file-like object (tests/mocks): assume complete.
+                written = total - offset
+            if written < 0:
+                written = 0
+            if written > 0:
+                offset += min(written, total - offset)
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._broken = True
+                raise AudioError(
+                    f'{backend} playback stream write timed out after '
+                    f'{timeout:.2f}s')
+            fd = self._stdin_fd
+            if fd is not None and fd >= 0:
+                try:
+                    select.select([], [fd], [], min(remaining, 0.05))
+                except (OSError, ValueError):
+                    pass
+            else:
+                time.sleep(min(0.001, remaining))
         try:
-            self._proc.stdin.write(data)
-            self._proc.stdin.flush()
+            stdin.flush()
+        except BlockingIOError:
+            pass
         except (BrokenPipeError, OSError) as exc:
             self._broken = True
-            backend = self._backend or 'pw-cat'
-            raise AudioError(f'{backend} playback stream closed: {exc}') from exc
+            raise AudioError(
+                f'{backend} playback stream closed: {exc}') from exc
+
+    def write_floats(self, frames):
+        with self._lock:
+            if self._proc is None or self._broken:
+                raise AudioError('PwOut is not open')
+            arr = np.asarray(frames, dtype=np.float32)
+            if arr.ndim != 2 or arr.shape[1] != self.channels:
+                raise ValueError(
+                    f'expected float array shape (n, {self.channels}), got {arr.shape}')
+            if self._sample_format == 'float32le':
+                arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+                arr = np.clip(arr, -1.0, 1.0)
+                data = np.ascontiguousarray(arr, dtype='<f4').tobytes()
+            else:
+                data = float32_to_s16(arr, channels=self.channels).tobytes()
+            self._write_stdin(data)
 
     def close(self):
-        proc = self._proc
-        self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._stdin_fd = None
+            if proc is None:
+                return
             try:
-                proc.kill()
+                if proc.stdin is not None:
+                    proc.stdin.close()
             except Exception:
                 pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass

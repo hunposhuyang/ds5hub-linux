@@ -1,6 +1,7 @@
 """Runtime: one DualSense, haptics pipeline, speaker, mic."""
 import fcntl
 import os
+import stat
 import threading
 import time
 
@@ -15,11 +16,22 @@ DEFAULT_SINK_RESTORE_WINDOW = 3.0
 
 
 def _finite_float(value, default=0.0):
+    if isinstance(value, bool):
+        return float(default)
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float(default)
     return number if np.isfinite(number) else float(default)
+
+
+def _thread_alive(thread):
+    if thread is None:
+        return False
+    try:
+        return thread.is_alive() is True
+    except Exception:
+        return False
 
 
 class PadLink:
@@ -29,8 +41,11 @@ class PadLink:
         self.dev = dev
         self.dev.open(nonblocking=False)
         self.lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self.seq = 0
         self.battery = None
+        self.error = None
         self.stop = threading.Event()
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
@@ -39,7 +54,9 @@ class PadLink:
         while not self.stop.is_set():
             try:
                 r = self.dev.read_report(size=78 if self.dev.bus == 'bt' else 64, timeout_ms=40)
-            except OSError:
+            except OSError as exc:
+                if not self.error:
+                    self.error = str(exc) or type(exc).__name__
                 self.stop.set()
                 return
             if not r:
@@ -70,10 +87,20 @@ class PadLink:
 
     def close(self):
         self.stop.set()
-        try:
-            self.reader.join(0.3)
-        finally:
-            self.dev.close()
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self.reader is not threading.current_thread():
+                try:
+                    self.reader.join(0.3)
+                except Exception:
+                    pass
+            try:
+                self.dev.close()
+            except Exception as exc:
+                if not self.error:
+                    self.error = str(exc) or type(exc).__name__
 
 
 class Engine:
@@ -82,6 +109,7 @@ class Engine:
         self.manage_bridge = bool(manage_bridge)
         self.link = None
         self.running = threading.Event()
+        self._lifecycle_lock = threading.RLock()
         self.status = {'device': None, 'bus': None, 'virtual': False, 'battery': None, 'haptics': False,
                        'mic': False, 'audio': False, 'monitor': False,
                        'monitor_error': None, 'audio_backend': None, 'error': None,
@@ -120,6 +148,9 @@ class Engine:
         self._default_sink = ''
         self._tap_channels = 2
         self._tap_lock = threading.Lock()
+        self._audio_io_lock = threading.RLock()
+        self._audio_local = threading.local()
+        self._retiring_audio_threads = []
         self._audio_stop = threading.Event()
         self._sink_vol = 1.0
         self._sink_mute = False
@@ -191,47 +222,167 @@ class Engine:
         self.status['event_port'] = None
 
     # ---------- lifecycle ----------
-    def start(self):
-        if self.running.is_set():
-            return True
-        lock_dir = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
-        self._lock_path = os.path.join(lock_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
-        self._lock_fd = None
+    def _record_status_error(self, message):
+        message = str(message or '').strip()
+        if not message:
+            return
+        current = str(self.status.get('error') or '').strip()
+        if not current:
+            self.status['error'] = message
+        elif message not in current:
+            self.status['error'] = f'{current}; {message}'
+
+    def _abort_start_failure(self, exc):
+        self.running.clear()
+        run_thread = getattr(self, '_run_thread', None)
+        if run_thread is not None and run_thread is not threading.current_thread():
+            try:
+                if run_thread.ident is not None:
+                    run_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        run_alive = _thread_alive(run_thread)
+        if not run_alive and getattr(self, '_run_thread', None) is run_thread:
+            self._run_thread = None
+        bridge_thread = getattr(self, '_bridge_thread', None)
+        if bridge_thread is not None and bridge_thread is not threading.current_thread():
+            try:
+                if bridge_thread.ident is not None:
+                    bridge_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        bridge_alive = _thread_alive(bridge_thread)
+        if not bridge_alive and getattr(self, '_bridge_thread', None) is bridge_thread:
+            self._bridge_thread = None
+        if not run_alive:
+            try:
+                self._teardown_pipeline()
+            except Exception:
+                pass
+        with self._bridge_lock:
+            if self._bridge is not None:
+                self._stop_bridge_locked()
+        self._stop_event_server()
+        if not run_alive:
+            self._release_lock()
+        self.status['error'] = f'引擎启动失败: {exc}'
+
+    @staticmethod
+    def _prepare_private_lock_dir(path):
         try:
-            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            self._lock_fd = fd
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            fd = self._lock_fd
-            self._lock_fd = None
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self.status['error'] = '另一个 DualSense 引擎实例正在运行'
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            st = os.lstat(path)
+        except OSError:
             return False
-        except OSError as exc:
-            fd = self._lock_fd
-            self._lock_fd = None
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self.status['error'] = f'无法获取引擎锁: {exc}'
+        if not stat.S_ISDIR(st.st_mode):
             return False
-        self.running.set()
-        self._capture_default_sink_baseline()
-        self._start_event_server()
-        self._run_thread = threading.Thread(target=self._run, daemon=True,
-                                            name='ds5-engine')
-        self._run_thread.start()
-        if self.manage_bridge:
-            self._bridge_thread = threading.Thread(target=self._bridge_loop, daemon=True,
-                                                   name='ds5-bridge')
-            self._bridge_thread.start()
+        if st.st_uid != os.getuid():
+            return False
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            return False
         return True
+
+    def _select_private_lock_dir(self):
+        home = os.environ.get('HOME') or ''
+        if not home:
+            try:
+                expanded = os.path.expanduser('~')
+            except Exception:
+                expanded = ''
+            if expanded and expanded != '~' and os.path.isabs(expanded):
+                home = expanded
+        if home and os.path.isabs(home) and home != os.sep:
+            candidates = []
+            state_home = os.environ.get('XDG_STATE_HOME') or ''
+            if state_home and os.path.isabs(state_home):
+                candidates.append(os.path.join(state_home, 'dualsense-linux'))
+            candidates.append(
+                os.path.join(home, '.local', 'state', 'dualsense-linux'))
+            cache_home = os.environ.get('XDG_CACHE_HOME') or ''
+            if cache_home and os.path.isabs(cache_home):
+                candidates.append(os.path.join(cache_home, 'dualsense-linux'))
+            candidates.append(os.path.join(home, '.cache', 'dualsense-linux'))
+            seen = set()
+            for path in candidates:
+                if path in seen:
+                    continue
+                seen.add(path)
+                if self._prepare_private_lock_dir(path):
+                    return path, None
+            return None, f'无法创建用户私有锁目录: {candidates[0]}'
+        return '/tmp', None
+
+    def start(self):
+        with self._lifecycle_lock:
+            if self.running.is_set():
+                return True
+            old_run = getattr(self, '_run_thread', None)
+            if _thread_alive(old_run):
+                self.status['error'] = '上一个引擎线程仍在退出'
+                return False
+            if getattr(self, '_lock_fd', None) is not None:
+                self._release_lock()
+                self._run_thread = None
+            runtime_dir = os.environ.get('XDG_RUNTIME_DIR')
+            if runtime_dir:
+                lock_dir, lock_dir_error = runtime_dir, None
+            else:
+                lock_dir, lock_dir_error = self._select_private_lock_dir()
+            if not lock_dir:
+                self._lock_fd = None
+                self._lock_path = None
+                self.status['error'] = f'无法获取引擎锁: {lock_dir_error}'
+                return False
+            self._lock_path = os.path.join(
+                lock_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
+            flags = os.O_CREAT | os.O_RDWR
+            flags |= getattr(os, 'O_NOFOLLOW', 0)
+            flags |= getattr(os, 'O_CLOEXEC', 0)
+            fd = None
+            try:
+                fd = os.open(self._lock_path, flags, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f'引擎锁路径不是普通文件: {self._lock_path}')
+                if st.st_uid != os.getuid():
+                    raise OSError(f'引擎锁文件属主不是当前用户: {self._lock_path}')
+                self._lock_fd = fd
+            except BlockingIOError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                self._lock_fd = None
+                self.status['error'] = '另一个 DualSense 引擎实例正在运行'
+                return False
+            except OSError as exc:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                self._lock_fd = None
+                self.status['error'] = f'无法获取引擎锁: {exc}'
+                return False
+            self.running.set()
+            try:
+                self._capture_default_sink_baseline()
+                self._start_event_server()
+                self._run_thread = threading.Thread(
+                    target=self._run, daemon=True, name='ds5-engine')
+                self._run_thread.start()
+                if self.manage_bridge:
+                    self._bridge_thread = threading.Thread(
+                        target=self._bridge_loop, daemon=True, name='ds5-bridge')
+                    self._bridge_thread.start()
+            except BaseException as exc:
+                self._abort_start_failure(exc)
+                if not isinstance(exc, Exception):
+                    raise
+                return False
+            return True
 
     def _release_lock(self):
         fd = getattr(self, '_lock_fd', None)
@@ -286,7 +437,15 @@ class Engine:
             return False
         if getattr(bridge, 'driver_state', None) == 'restore_failed':
             return True
+        if getattr(bridge, 'driver_error', None):
+            return True
+        if getattr(bridge, 'detach_error', None):
+            return True
         if getattr(bridge, 'hidden_modes', None):
+            return True
+        if getattr(bridge, '_attached', False):
+            return True
+        if getattr(bridge, 'attached_port', None) is not None:
             return True
         return False
 
@@ -295,6 +454,13 @@ class Engine:
             return
         self._capture_bridge_diagnostics(bridge)
         self._merge_bridge_error(getattr(bridge, 'error', None))
+        self._merge_bridge_error(getattr(bridge, 'detach_error', None))
+        self._merge_bridge_error(getattr(bridge, 'driver_error', None))
+        try:
+            for msg in (getattr(bridge, 'cleanup_errors', None) or []):
+                self._merge_bridge_error(msg)
+        except Exception:
+            pass
         if self._bridge_cleanup_needs_retry(bridge):
             if self._bridge_cleanup_retry is not bridge:
                 self._bridge_cleanup_retry = bridge
@@ -334,43 +500,64 @@ class Engine:
         self.status['bridge'] = 'off'
 
     def stop(self):
-        self.running.clear()
-        run_thread = getattr(self, '_run_thread', None)
-        self._join_thread(run_thread, 2.0)
-        if (getattr(self, '_run_thread', None) is run_thread
-                and (run_thread is None or not run_thread.is_alive())):
-            self._run_thread = None
-        audio_thread = getattr(self, '_audio_thread', None)
-        self._join_thread(audio_thread, 1.5)
-        self._teardown_pipeline()
-        link = self.link
-        if link is not None:
+        with self._lifecycle_lock:
+            self.running.clear()
+            run_thread = getattr(self, '_run_thread', None)
+            self._join_thread(run_thread, 2.0)
+            if (getattr(self, '_run_thread', None) is run_thread
+                    and not _thread_alive(run_thread)):
+                self._run_thread = None
+            audio_thread = getattr(self, '_audio_thread', None)
+            self._join_thread(audio_thread, 1.5)
+            self._reap_retiring_audio_threads(0.05)
             try:
-                self._apply_triggers_off()
+                self._teardown_pipeline()
             except Exception:
                 pass
-            try:
-                link.close()
-            except Exception:
-                pass
-            if self.link is link:
-                self.link = None
-        # Acquire the bridge lock so an in-flight _bridge_step() finishes and
-        # cannot start a new bridge after stop() returns.
-        with self._bridge_lock:
-            self._stop_bridge_locked()
-        bridge_thread = getattr(self, '_bridge_thread', None)
-        self._join_thread(bridge_thread, 2.0)
-        if (getattr(self, '_bridge_thread', None) is bridge_thread
-                and (bridge_thread is None or not bridge_thread.is_alive())):
-            self._bridge_thread = None
-        with self._bridge_lock:
-            if self._bridge is not None:
+            link = self.link
+            if link is not None:
+                try:
+                    self._apply_triggers_off()
+                except Exception:
+                    pass
+                close_error = None
+                try:
+                    link.close()
+                except Exception as exc:
+                    close_error = f'{type(exc).__name__}: {exc}'
+                if self.link is link:
+                    self.link = None
+                link_error = getattr(link, 'error', None) or close_error
+                if link_error:
+                    self._record_status_error(f'link: {link_error}')
+            # Acquire the bridge lock so an in-flight _bridge_step() finishes and
+            # cannot start a new bridge after stop() returns.
+            with self._bridge_lock:
                 self._stop_bridge_locked()
-            self._bridge_cleanup_retry_at = 0.0
-            self._retry_bridge_cleanup_locked()
-        self._stop_event_server()
-        self._release_lock()
+            bridge_thread = getattr(self, '_bridge_thread', None)
+            self._join_thread(bridge_thread, 2.0)
+            if (getattr(self, '_bridge_thread', None) is bridge_thread
+                    and not _thread_alive(bridge_thread)):
+                self._bridge_thread = None
+            with self._bridge_lock:
+                if self._bridge is not None:
+                    self._stop_bridge_locked()
+                self._bridge_cleanup_retry_at = 0.0
+                try:
+                    self._retry_bridge_cleanup_locked()
+                except Exception as exc:
+                    self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
+            try:
+                self._stop_event_server()
+            except Exception:
+                pass
+            run_still_alive = _thread_alive(run_thread)
+            if run_still_alive:
+                self._record_status_error('引擎线程退出超时，保留引擎锁')
+            else:
+                if getattr(self, '_run_thread', None) is run_thread:
+                    self._run_thread = None
+                self._release_lock()
 
     def _bridge_auto_on(self):
         return self.manage_bridge and bool(self.config.get('bridge_auto'))
@@ -481,23 +668,36 @@ class Engine:
         deadline = time.monotonic() + timeout
         while self.running.is_set() and time.monotonic() < deadline:
             devs = enumerate_devices()
+            with self._bridge_lock:
+                bridge_present = self._bridge is not None
+                bridge_running = self._bridge_running()
             usb = [d for d in devs if d.bus == 'usb']
+            usb_phys = [d for d in usb if not d.virtual]
+            usb_virt = [d for d in usb if d.virtual] if bridge_running else []
             bt = [d for d in devs if d.bus == 'bt']
             if want == 'usb':
-                pick = usb[0] if usb else None
-            elif want == 'bt':
-                if self._bridge_running():
-                    virt = [d for d in usb if d.virtual]
-                    pick = virt[0] if virt else None
-                else:
-                    pick = bt[0] if bt else None
-            else:
-                # prefer the physical USB pad, then the virtual USB bridge;
-                # raw BT is only used when the bridge is not running
-                cands = sorted(usb, key=lambda d: d.virtual)
-                if not cands and not self._bridge_running():
-                    cands = bt
+                cands = usb_phys + usb_virt
                 pick = cands[0] if cands else None
+            elif want == 'bt':
+                if bridge_running:
+                    pick = usb_virt[0] if usb_virt else None
+                elif not bridge_present:
+                    pick = bt[0] if bt else None
+                else:
+                    # The bridge exists but is not running (starting or
+                    # cleaning up); never race it on the raw BT hidraw.
+                    pick = None
+            else:
+                # prefer the physical USB pad, then the live virtual USB
+                # bridge; raw BT is only used when no bridge object exists
+                if usb_phys:
+                    pick = usb_phys[0]
+                elif usb_virt:
+                    pick = usb_virt[0]
+                elif not bridge_present:
+                    pick = bt[0] if bt else None
+                else:
+                    pick = None
             if pick is not None:
                 return pick
             time.sleep(0.4)
@@ -527,15 +727,21 @@ class Engine:
                 time.sleep(1.0)
                 continue
             if not self.running.is_set():
+                link = self.link
                 try:
                     self._apply_triggers_off()
                 except Exception:
                     pass
+                close_error = None
                 try:
-                    self.link.close()
-                except Exception:
-                    pass
-                self.link = None
+                    link.close()
+                except Exception as exc:
+                    close_error = f'{type(exc).__name__}: {exc}'
+                if self.link is link:
+                    self.link = None
+                link_error = getattr(link, 'error', None) or close_error
+                if link_error:
+                    self._record_status_error(f'link: {link_error}')
                 return
             self.status.update(device=dev.path, bus=dev.bus, virtual=dev.virtual, error=None)
             self._speaker_sig = None
@@ -549,15 +755,28 @@ class Engine:
             except Exception as exc:
                 self.status['error'] = f'{type(exc).__name__}: {exc}'
             finally:
-                self._teardown_pipeline()
-                if self.link is not None:
+                link = self.link
+                try:
+                    self._teardown_pipeline()
+                except Exception:
+                    pass
+                if link is not None:
                     try:
                         self._apply_triggers_off()
                     except Exception:
                         pass
-                    self.link.close()
-                    self.link = None
-                self.status.update(device=None, haptics=False, mic=False,
+                    close_error = None
+                    try:
+                        link.close()
+                    except Exception as exc:
+                        close_error = f'{type(exc).__name__}: {exc}'
+                    if self.link is link:
+                        self.link = None
+                    link_error = getattr(link, 'error', None) or close_error
+                    if link_error:
+                        self._record_status_error(f'link: {link_error}')
+                self.status.update(device=None, bus=None, virtual=False,
+                                   battery=None, haptics=False, mic=False,
                                    audio=False, monitor=False,
                                    monitor_error=None, audio_backend=None)
             time.sleep(0.5)
@@ -833,6 +1052,7 @@ class Engine:
     def _open_audio(self, dev):
         if not self.running.is_set():
             return False
+        self._retire_audio_thread()
         try:
             from .audio import list_dualsense_cards
             from .audio_backend import select_backend
@@ -858,7 +1078,8 @@ class Engine:
                 except Exception:
                     sink = None
             out = backend.open_output(card, sink)
-            self._out = out
+            with self._audio_io_lock:
+                self._out = out
             if not self.running.is_set():
                 raise RuntimeError('engine stopped while opening audio')
             self._sink = getattr(out, 'sink', None)
@@ -873,14 +1094,18 @@ class Engine:
             self._monitor_retry_at = 0.0
             if str(self.status.get('error', '')).startswith(('audio:', 'alsa:')):
                 self.status['error'] = None
-            if (not getattr(self, '_audio_thread', None)
-                    or not self._audio_thread.is_alive()):
-                audio_stop = threading.Event()
-                self._audio_stop = audio_stop
-                self._audio_thread = threading.Thread(
-                    target=self._audio_loop, daemon=True, name='ds5-audio',
-                    kwargs={'stop_event': audio_stop})
-                self._audio_thread.start()
+            audio_stop = threading.Event()
+            self._audio_stop = audio_stop
+            audio_thread = threading.Thread(
+                target=self._audio_loop, daemon=True, name='ds5-audio',
+                kwargs={'stop_event': audio_stop})
+            self._audio_thread = audio_thread
+            try:
+                audio_thread.start()
+            except Exception:
+                if self._audio_thread is audio_thread:
+                    self._audio_thread = None
+                raise
             self.status['haptics'] = True
             self._discard_pending_events()
             self._try_open_monitor(force=True)
@@ -922,15 +1147,18 @@ class Engine:
         try:
             tap = backend.open_monitor(self._sink)
         except Exception as exc:
-            with self._tap_lock:
-                current = self._tap
-                alive = (current is not None
-                         and bool(getattr(current, 'active', True)))
-                if not alive:
-                    self._tap = None
-            if not alive and current is not None:
+            stale_tap = None
+            with self._audio_io_lock:
+                with self._tap_lock:
+                    current = self._tap
+                    alive = (current is not None
+                             and bool(getattr(current, 'active', True)))
+                    if not alive:
+                        self._tap = None
+                        stale_tap = current
+            if stale_tap is not None:
                 try:
-                    current.close()
+                    stale_tap.close()
                 except Exception:
                     pass
             if not alive:
@@ -955,9 +1183,10 @@ class Engine:
         return True
 
     def _swap_tap(self, tap):
-        with self._tap_lock:
-            old = self._tap
-            self._tap = tap
+        with self._audio_io_lock:
+            with self._tap_lock:
+                old = self._tap
+                self._tap = tap
         if old is not None and old is not tap:
             try:
                 old.close()
@@ -969,7 +1198,7 @@ class Engine:
         if backend is None or self._out is None:
             return
         audio_thread = getattr(self, '_audio_thread', None)
-        if audio_thread is not None and not audio_thread.is_alive():
+        if audio_thread is not None and not _thread_alive(audio_thread):
             return
         default = self._observe_default_sink(backend=backend)
         cap = backend.capability('monitor')
@@ -992,13 +1221,17 @@ class Engine:
                 and want_channels == self._tap_channels):
             return
         if tap is not None and not tap_alive:
-            with self._tap_lock:
-                if self._tap is tap:
-                    self._tap = None
-            try:
-                tap.close()
-            except Exception:
-                pass
+            stale_tap = None
+            with self._audio_io_lock:
+                with self._tap_lock:
+                    if self._tap is tap:
+                        self._tap = None
+                        stale_tap = tap
+            if stale_tap is not None:
+                try:
+                    stale_tap.close()
+                except Exception:
+                    pass
             self.status['monitor'] = False
         self._try_open_monitor()
 
@@ -1029,20 +1262,74 @@ class Engine:
         self.status['sink_volume'] = float(self._sink_vol)
         self.status['sink_muted'] = bool(self._sink_mute)
 
+    def _track_retiring_audio_thread(self, thread):
+        if thread is None or thread is threading.current_thread():
+            return
+        moving = getattr(self, '_retiring_audio_threads', None)
+        if moving is None:
+            moving = []
+            self._retiring_audio_threads = moving
+        if not any(item is thread for item in moving):
+            moving.append(thread)
+
+    def _reap_retiring_audio_threads(self, timeout=0.05):
+        moving = list(getattr(self, '_retiring_audio_threads', []) or [])
+        remaining = []
+        for thread in moving:
+            if thread is None:
+                continue
+            if thread is not threading.current_thread():
+                try:
+                    if _thread_alive(thread):
+                        thread.join(timeout=timeout)
+                except Exception:
+                    pass
+            if _thread_alive(thread):
+                remaining.append(thread)
+        self._retiring_audio_threads = remaining
+
+    def _retire_audio_thread(self, timeout=0.3):
+        old_thread = getattr(self, '_audio_thread', None)
+        old_stop = getattr(self, '_audio_stop', None)
+        if old_thread is not None and old_stop is not None:
+            old_stop.set()
+        if old_thread is not None and old_thread is not threading.current_thread():
+            try:
+                if _thread_alive(old_thread):
+                    old_thread.join(timeout=timeout)
+            except Exception:
+                pass
+            if _thread_alive(old_thread):
+                self._track_retiring_audio_thread(old_thread)
+        if getattr(self, '_audio_thread', None) is old_thread:
+            self._audio_thread = None
+        self._reap_retiring_audio_threads(timeout=0.05)
+
     def _teardown_pipeline(self):
         audio_thread = getattr(self, '_audio_thread', None)
         stop_event = getattr(self, '_audio_stop', None)
         if stop_event is not None:
             stop_event.set()
-        with self._tap_lock:
-            tap, self._tap = self._tap, None
-        for closer in (tap, self._out):
+        if audio_thread is not None and audio_thread is not threading.current_thread():
+            try:
+                audio_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        self._reap_retiring_audio_threads(timeout=0.05)
+        # Detach only after the audio thread has been asked to stop and the
+        # audio I/O lock guarantees no in-flight read/write remains.  Closing
+        # external objects happens after releasing the lock so a slow close
+        # cannot stall the 10 ms audio loop or engine stop().
+        with self._audio_io_lock:
+            with self._tap_lock:
+                tap, self._tap = self._tap, None
+            out, self._out = self._out, None
+        for closer in (tap, out):
             if closer is not None:
                 try:
                     closer.close()
                 except Exception:
                     pass
-        self._out = None
         self._sink = None
         self._using_pw = False
         self._sink_vol = 1.0
@@ -1053,22 +1340,21 @@ class Engine:
         self._clear_restore_pending()
         self._restore_armed_key = None
         self._backend = None
+        self._default_sink = ''
         self._tap_channels = 2
+        self.status['audio'] = False
+        self.status['haptics'] = False
         self.status['monitor'] = False
         self.status['monitor_error'] = None
         self.status['audio_backend'] = None
-        if audio_thread is not None and audio_thread is not threading.current_thread():
-            try:
-                audio_thread.join(timeout=1.0)
-            except Exception:
-                pass
         if self._haptic_mixer is not None:
             try:
                 self._haptic_mixer.clear()
             except Exception:
                 pass
-        if (getattr(self, '_audio_thread', None) is audio_thread
-                and (audio_thread is None or not audio_thread.is_alive())):
+        if audio_thread is not None and _thread_alive(audio_thread):
+            self._track_retiring_audio_thread(audio_thread)
+        if getattr(self, '_audio_thread', None) is audio_thread:
             self._audio_thread = None
         mic = self._mic
         self._mic = None
@@ -1388,6 +1674,11 @@ class Engine:
     def _audio_loop(self, stop_event=None):
         if stop_event is None:
             stop_event = getattr(self, '_audio_stop', None)
+        local = getattr(self, '_audio_local', None)
+        if local is None:
+            local = threading.local()
+            self._audio_local = local
+        local.stop_event = stop_event
         period = HOP / 48000.0
         next_deadline = time.monotonic()
         while (self.running.is_set()
@@ -1395,25 +1686,31 @@ class Engine:
             link = self.link
             if link is None or link.stop.is_set():
                 return
-            with self._tap_lock:
-                tap = self._tap
             block = None
-            if tap is not None:
-                try:
-                    block = tap.read(HOP, timeout=0.005)
-                except Exception as exc:
-                    with self._tap_lock:
-                        is_current = self._tap is tap
-                        if is_current:
-                            self._tap = None
+            bad_tap = None
+            bad_tap_exc = None
+            with self._audio_io_lock:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                tap = self._tap
+                if tap is not None:
                     try:
-                        tap.close()
-                    except Exception:
-                        pass
-                    if is_current:
-                        self.status['monitor_error'] = str(exc)
-                        self.status['monitor'] = False
-                    block = None
+                        block = tap.read(HOP, timeout=0.005)
+                    except Exception as exc:
+                        with self._tap_lock:
+                            is_current = self._tap is tap
+                            if is_current:
+                                self._tap = None
+                                bad_tap = tap
+                                bad_tap_exc = exc
+                        block = None
+            if bad_tap is not None:
+                try:
+                    bad_tap.close()
+                except Exception:
+                    pass
+                self.status['monitor_error'] = str(bad_tap_exc)
+                self.status['monitor'] = False
             if (not isinstance(block, np.ndarray) or block.ndim != 2
                     or block.shape[1] < 2):
                 block = np.zeros((HOP, 2), dtype=np.float32)
@@ -1461,21 +1758,30 @@ class Engine:
         self._write_audio(wl, wr)
 
     def _write_audio(self, wl, wr):
-        out = self._out
-        if out is None:
-            return
-        n = len(wl)
-        # Speaker channels stay silent here: the pad speaker is fed only by
-        # the system output stream when the user selects the DualSense sink.
-        buf = np.zeros((n, 4), np.float32)
-        if not self._sink_mute:
-            buf[:, 2] = np.clip(wl, -1, 1)
-            buf[:, 3] = np.clip(wr, -1, 1)
-        try:
-            out.write_floats(buf)
-        except Exception as exc:
-            self.status['error'] = f'alsa: {exc}'
-            self._drop_audio_output()
+        local = getattr(self, '_audio_local', None)
+        stop_event = getattr(local, 'stop_event', None)
+        write_error = None
+        out = None
+        with self._audio_io_lock:
+            if stop_event is not None and stop_event.is_set():
+                return
+            out = self._out
+            if out is None:
+                return
+            n = len(wl)
+            # Speaker channels stay silent here: the pad speaker is fed only by
+            # the system output stream when the user selects the DualSense sink.
+            buf = np.zeros((n, 4), np.float32)
+            if not self._sink_mute:
+                buf[:, 2] = np.clip(wl, -1, 1)
+                buf[:, 3] = np.clip(wr, -1, 1)
+            try:
+                out.write_floats(buf)
+            except Exception as exc:
+                write_error = exc
+        if write_error is not None:
+            self._drop_audio_output(
+                expected=out, error=f'alsa: {write_error}')
 
     # ---------- speaker / trigger cleanup ----------
     def _apply_triggers_off(self):
@@ -1486,8 +1792,10 @@ class Engine:
 
     def _speaker_fields(self):
         enabled = bool(self.config.get('speaker_enabled'))
-        vol = max(0, min(0x64, int(round(self.config.get('speaker_volume') * 0x64 / 100))))
-        hp = max(0, min(0x7F, int(round(self.config.get('speaker_volume') * 0x7F / 100))))
+        volume = max(0.0, min(100.0, _finite_float(
+            self.config.get('speaker_volume'), 70.0)))
+        vol = max(0, min(0x64, int(round(volume * 0x64 / 100.0))))
+        hp = max(0, min(0x7F, int(round(volume * 0x7F / 100.0))))
         if not enabled:
             vol = 0
             hp = 0
@@ -1495,9 +1803,11 @@ class Engine:
             path = 0
         else:
             path = 3 << 4
+        preamp = max(0, min(7, int(round(_finite_float(
+            self.config.get('speaker_preamp'), 4.0)))))
         return dict(valid_flag0=0x10 | 0x20 | 0x80, valid_flag1=0x80,
                     headphone_volume=hp, speaker_volume=vol,
-                    audio_control=path, audio_control2=max(0, min(7, int(self.config.get('speaker_preamp')))))
+                    audio_control=path, audio_control2=preamp)
 
     def _apply_speaker(self):
         if self.link is None:
@@ -1506,54 +1816,87 @@ class Engine:
         sig = tuple(sorted(fields.items()))
         if sig == self._speaker_sig:
             return
-        self._speaker_sig = sig
-        self.link.send_output(**fields)
+        try:
+            sent = self.link.send_output(**fields)
+        except Exception:
+            return
+        if sent is True:
+            self._speaker_sig = sig
 
-    def _drop_audio_output(self):
-        out, self._out = self._out, None
-        self._sink = None
-        self._using_pw = False
-        self._sink_vol = 1.0
-        self._sink_mute = False
-        self._haptic_comp = 1.0
-        self._expose_sink_status()
-        self._reset_default_sink_state()
-        self._tap_channels = 2
-        self._default_sink = ''
-        self._audio_retry_at = time.monotonic() + 1.0
-        self.status['audio'] = False
-        self.status['haptics'] = False
-        self.status['monitor'] = False
-        self.status['monitor_error'] = None
-        self._swap_tap(None)
-        if out is not None:
-            try:
-                closer = getattr(out, 'close', None)
-                if closer is not None:
-                    closer()
-            except Exception:
-                pass
+    def _drop_audio_output(self, expected=None, error=None):
+        if expected is None:
+            stop_event = getattr(self, '_audio_stop', None)
+            if (stop_event is not None
+                    and getattr(self, '_audio_thread', None) is not None):
+                stop_event.set()
+        with self._audio_io_lock:
+            if expected is not None and self._out is not expected:
+                return False
+            if error is not None:
+                self.status['error'] = str(error)
+            if expected is not None:
+                stop_event = getattr(self, '_audio_stop', None)
+                if (stop_event is not None
+                        and getattr(self, '_audio_thread', None) is not None):
+                    stop_event.set()
+            out, self._out = self._out, None
+            with self._tap_lock:
+                tap, self._tap = self._tap, None
+            self._sink = None
+            self._using_pw = False
+            self._sink_vol = 1.0
+            self._sink_mute = False
+            self._haptic_comp = 1.0
+            self._expose_sink_status()
+            self._reset_default_sink_state()
+            self._tap_channels = 2
+            self._default_sink = ''
+            self._audio_retry_at = time.monotonic() + 1.0
+            self.status['audio'] = False
+            self.status['haptics'] = False
+            self.status['monitor'] = False
+            self.status['monitor_error'] = None
+        for closer in (tap, out):
+            if closer is not None:
+                try:
+                    closer.close()
+                except Exception:
+                    pass
+        return True
 
     def _ensure_audio_target(self):
-        out = self._out
-        if out is None:
+        failure = None
+        ensure = None
+        with self._audio_io_lock:
+            out = self._out
+            if out is None:
+                return False
+            try:
+                is_open = getattr(out, 'is_open', True)
+                if callable(is_open):
+                    is_open = is_open()
+                if not is_open:
+                    raise RuntimeError('音频输出流已关闭')
+                ensure = getattr(out, 'ensure_target', None)
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            self._drop_audio_output(expected=out, error=f'audio: {failure}')
             return False
-        try:
-            is_open = getattr(out, 'is_open', True)
-            if callable(is_open):
-                is_open = is_open()
-            if not is_open:
-                raise RuntimeError('音频输出流已关闭')
-            ensure = getattr(out, 'ensure_target', None)
-            if ensure is not None:
-                if ensure() is False and hasattr(out, 'is_open'):
-                    if not out.is_open:
+        if ensure is not None:
+            try:
+                result = ensure()
+                if result is False and hasattr(out, 'is_open'):
+                    is_open = out.is_open
+                    if callable(is_open):
+                        is_open = is_open()
+                    if not is_open:
                         raise RuntimeError('音频输出流已关闭')
-            return True
-        except Exception as exc:
-            self.status['error'] = f'audio: {exc}'
-            self._drop_audio_output()
-            return False
+            except Exception as exc:
+                self._drop_audio_output(expected=out, error=f'audio: {exc}')
+                return False
+        with self._audio_io_lock:
+            return self._out is out
 
     def _tick(self):
         if not self.running.is_set() or self.link is None:

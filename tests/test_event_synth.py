@@ -635,5 +635,72 @@ class EventSynthTests(unittest.TestCase):
         self.assertFalse(synth.active())
 
 
+    def test_fading_layers_share_capacity_with_active_layers(self):
+        # Burst-on/off layers without rendering must stay bounded; previously
+        # fading layers were uncounted and could accumulate without limit.
+        synth = HapticSynth()
+        for i in range(200):
+            synth.handle_layer(1, layer_on(f'burst{i}', 'ambience.weather',
+                                           'rain'), lease_ms=5000)
+            synth.handle_layer(1, layer_off(f'burst{i}'))
+            self.assertLessEqual(len(synth._layers), MAX_LAYERS)
+        self.assertLessEqual(len(synth._layers), MAX_LAYERS_PER_SESSION)
+        self.assertEqual(synth.status()['layers'], len(synth._layers))
+
+        # Across many sessions the total cap also includes fading layers.
+        multi = HapticSynth()
+        for i in range(120):
+            sid = (i % 7) + 1
+            ident = f's{i}'
+            multi.handle_layer(sid, layer_on(ident, 'ambience.weather', 'rain'),
+                               lease_ms=5000)
+            multi.handle_layer(sid, layer_off(ident))
+            self.assertLessEqual(len(multi._layers), MAX_LAYERS)
+        self.assertLessEqual(multi.layer_count, MAX_LAYERS)
+
+    def test_new_layer_evicts_oldest_fading_and_keeps_active(self):
+        synth = HapticSynth()
+        for i in range(MAX_LAYERS_PER_SESSION):
+            synth.handle_layer(1, layer_on(f'old{i}', 'ambience.weather',
+                                           'rain', 0.3), lease_ms=5000)
+        active_before = sum(1 for layer in synth._layers.values() if layer.on)
+        self.assertEqual(active_before, MAX_LAYERS_PER_SESSION)
+        for i in range(MAX_LAYERS_PER_SESSION):
+            synth.handle_layer(1, layer_off(f'old{i}'))
+        self.assertEqual(synth.layer_count, MAX_LAYERS_PER_SESSION)
+
+        synth.handle_layer(1, layer_on('brandnew', 'ambience.weather',
+                                       'rain', 0.4), lease_ms=5000)
+        self.assertEqual(synth.layer_count, MAX_LAYERS_PER_SESSION)
+        keys = set(synth._layers)
+        self.assertIn((1, 'brandnew'), keys)
+        self.assertNotIn((1, 'old0'), keys)  # oldest fading layer evicted
+        self.assertEqual(
+            sum(1 for _, ident in keys if ident.startswith('old')),
+            MAX_LAYERS_PER_SESSION - 1)
+        self.assertTrue(synth.has_active_layers())
+
+    def test_layer_churn_with_processing_bounded_and_fast(self):
+        synth = HapticSynth()
+        started = time.perf_counter()
+        for i in range(120):
+            synth.handle_layer(1, layer_on(f'c{i}', 'ambience.weather',
+                                           'rain', 0.3), lease_ms=5000)
+            synth.process(HOP)
+            synth.handle_layer(1, layer_off(f'c{i}'))
+            if i % 2 == 0:
+                wl, wr = synth.process(HOP)
+                self.assertTrue(np.isfinite(wl).all())
+                self.assertTrue(np.isfinite(wr).all())
+            self.assertLessEqual(len(synth._layers), MAX_LAYERS_PER_SESSION)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 2.0,
+                        f'layer churn render took {elapsed:.3f}s')
+        self.assertLessEqual(synth.layer_count, MAX_LAYERS)
+        wl, wr = synth.process(HOP)
+        self.assertTrue(np.isfinite(wl).all())
+        self.assertTrue(np.isfinite(wr).all())
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

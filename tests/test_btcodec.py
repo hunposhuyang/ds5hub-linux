@@ -89,6 +89,21 @@ class TestBtCodec(unittest.TestCase):
         with self.assertRaises(ValueError):
             bc.s16_bytes_to_stereo(b"\x00\x01\x02")
 
+    def test_non_stereo_channels_are_rejected(self):
+        for cls in (bc.OpusEncoder, bc.OpusDecoder):
+            for channels in (0, 1, 3, 6):
+                with self.subTest(cls=cls.__name__, channels=channels):
+                    with self.assertRaises(ValueError):
+                        cls(channels=channels)
+
+    def test_invalid_packet_decode_raises_cleanly(self):
+        dec = bc.OpusDecoder()
+        try:
+            with self.assertRaises(RuntimeError):
+                dec.decode(b"\xff" * 10)
+        finally:
+            dec.close()
+
     def test_encoder_decoder_roundtrip_snr(self):
         left = _tone(1000.0, 0.4, amp=0.5)
         right = _tone(1000.0, 0.4, amp=0.4, phase=0.3)

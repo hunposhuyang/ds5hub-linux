@@ -147,8 +147,10 @@ class RNNoiseLibraryLoadingTests(unittest.TestCase):
         else:
             env['DS5_LIB_DIR'] = env_value
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.multiple(rnnoise, _loaded=False, _lib=None,
-                                    _load_error=None), \
+                mock.patch.multiple(
+                    rnnoise, _loaded=False, _lib=None, _load_error=None,
+                    _load_retry_at=0.0,
+                    _load_retry_delay=rnnoise._LOAD_RETRY_MIN), \
                 mock.patch.object(ctypes, 'CDLL',
                                   side_effect=cdll_side_effect), \
                 mock.patch.object(ctypes.util, 'find_library',
@@ -203,6 +205,125 @@ class RNNoiseLibraryLoadingTests(unittest.TestCase):
         ])
         self.assertIsNotNone(error)
         self.assertIn('librnnoise.so.0', error)
+
+    def test_transient_load_failure_is_retried_and_success_is_cached(self):
+        fake = _FakeLibrary()
+        available = {'value': False}
+        calls = []
+        clock = {'now': 100.0}
+
+        def fake_cdll(path):
+            calls.append(path)
+            if not available['value']:
+                raise OSError('library directory not ready')
+            return fake
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.multiple(
+                    rnnoise, _loaded=False, _lib=None, _load_error=None,
+                    _load_retry_at=0.0,
+                    _load_retry_delay=rnnoise._LOAD_RETRY_MIN), \
+                mock.patch.object(rnnoise.time, 'monotonic',
+                                  side_effect=lambda: clock['now']), \
+                mock.patch.object(ctypes, 'CDLL', side_effect=fake_cdll), \
+                mock.patch.object(ctypes.util, 'find_library',
+                                  return_value='/system/librnnoise.so.0'):
+            lib1, error1 = rnnoise._load()
+            self.assertIsNone(lib1)
+            self.assertIsNotNone(error1)
+            self.assertFalse(rnnoise._loaded)
+            first_calls = len(calls)
+            self.assertGreater(first_calls, 0)
+            # Within the cooldown the cached failure is returned without
+            # invoking find_library/CDLL again.
+            lib_cached, error_cached = rnnoise._load()
+            self.assertIsNone(lib_cached)
+            self.assertEqual(error_cached, error1)
+            self.assertEqual(len(calls), first_calls)
+            available['value'] = True
+            clock['now'] += rnnoise._LOAD_RETRY_MIN - 0.1
+            lib_early, _ = rnnoise._load()
+            self.assertIsNone(lib_early)
+            self.assertEqual(len(calls), first_calls)
+            clock['now'] += 0.2
+            lib2, error2 = rnnoise._load()
+            self.assertIs(lib2, fake)
+            self.assertIsNone(error2)
+            self.assertTrue(rnnoise._loaded)
+            calls_after_success = len(calls)
+            self.assertGreater(calls_after_success, first_calls)
+            lib3, error3 = rnnoise._load()
+            self.assertIs(lib3, fake)
+            self.assertIsNone(error3)
+            self.assertEqual(len(calls), calls_after_success)
+
+    def test_failed_loads_back_off_and_refresh_retries_immediately(self):
+        clock = {'now': 1000.0}
+        calls = []
+
+        def fake_cdll(path):
+            calls.append(path)
+            raise OSError('missing library')
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.multiple(
+                    rnnoise, _loaded=False, _lib=None, _load_error=None,
+                    _load_retry_at=0.0,
+                    _load_retry_delay=rnnoise._LOAD_RETRY_MIN), \
+                mock.patch.object(rnnoise.time, 'monotonic',
+                                  side_effect=lambda: clock['now']), \
+                mock.patch.object(ctypes, 'CDLL', side_effect=fake_cdll), \
+                mock.patch.object(ctypes.util, 'find_library',
+                                  return_value=None):
+            rnnoise._load()
+            first = len(calls)
+            self.assertGreater(first, 0)
+            rnnoise._load()
+            self.assertEqual(len(calls), first)
+            clock['now'] += 5.0
+            rnnoise._load()
+            second = len(calls)
+            self.assertGreater(second, first)
+            # Backoff doubles to 10 s after the first retry.
+            clock['now'] += 5.1
+            rnnoise._load()
+            self.assertEqual(len(calls), second)
+            clock['now'] += 5.0
+            rnnoise._load()
+            third = len(calls)
+            self.assertGreater(third, second)
+            # Explicit refresh bypasses the cooldown without sleeping.
+            rnnoise._load(refresh=True)
+            self.assertGreater(len(calls), third)
+
+    def test_disabled_mic_does_not_hammer_loader_within_cooldown(self):
+        find_calls = []
+        cdll_calls = []
+        clock = {'now': 500.0}
+
+        def fake_find(name):
+            find_calls.append(name)
+            return None
+
+        def fake_cdll(name):
+            cdll_calls.append(name)
+            raise OSError('missing')
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.multiple(
+                    rnnoise, _loaded=False, _lib=None, _load_error=None,
+                    _load_retry_at=0.0,
+                    _load_retry_delay=rnnoise._LOAD_RETRY_MIN), \
+                mock.patch.object(rnnoise.time, 'monotonic',
+                                  side_effect=lambda: clock['now']), \
+                mock.patch.object(ctypes, 'CDLL', side_effect=fake_cdll), \
+                mock.patch.object(ctypes.util, 'find_library',
+                                  side_effect=fake_find):
+            dn = MicDenoise(enabled=False, threshold_db=-80.0, rnnoise=False)
+            for _ in range(100):
+                self.assertFalse(dn.rnnoise_available)
+            self.assertEqual(len(find_calls), 1)
+            self.assertEqual(len(cdll_calls), 2)
 
     def test_ds5_lib_dir_unset_or_empty_falls_back_to_system_lookup(self):
         for label, value in (('unset', None), ('empty', '')):

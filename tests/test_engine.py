@@ -1,6 +1,8 @@
 """Engine routing and monitor-tap tests (no hardware)."""
+import fcntl
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -19,7 +21,7 @@ from ds5 import audio  # noqa: E402
 from ds5.audio import MonitorTap, PwOut  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5 import engine as engine_mod  # noqa: E402
-from ds5.engine import Engine, HOP  # noqa: E402
+from ds5.engine import Engine, HOP, PadLink, _thread_alive  # noqa: E402
 
 
 class _FakeDsp:
@@ -204,7 +206,10 @@ class EngineStopAndFallbackTests(unittest.TestCase):
 
     def test_start_refuses_and_closes_fd_when_flock_fails_with_oserror(self):
         eng = Engine(self._config({'mic_denoise': False}), manage_bridge=False)
-        with mock.patch.object(engine_mod.os, 'open', return_value=123) as open_mock, \
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp},
+                                 clear=False), \
+                mock.patch.object(engine_mod.os, 'open', return_value=123) as open_mock, \
                 mock.patch.object(engine_mod.os, 'close') as close_mock, \
                 mock.patch.object(engine_mod.fcntl, 'flock',
                                   side_effect=OSError('flock unavailable')):
@@ -1007,21 +1012,21 @@ class EngineMonitorPlanTests(unittest.TestCase):
 
     def test_default_sink_switches_builtin_dualsense_builtin(self):
         eng = self._engine()
-        eng._sink = 'ds-sink'
+        eng._sink = 'dualsense-sink'
         backend = _PlanMonitorBackend(
             default_sink='builtin-sink',
-            sinks=['builtin-sink', 'ds-sink'],
-            channel_map={'builtin-sink': 2, 'ds-sink': 4})
+            sinks=['builtin-sink', 'dualsense-sink'],
+            channel_map={'builtin-sink': 2, 'dualsense-sink': 4})
         eng._backend = backend
         self.assertTrue(eng._try_open_monitor(force=True))
         self.assertEqual([t.channels for t in backend.taps], [2])
         self.assertEqual(eng._default_sink, 'builtin-sink')
 
-        backend.default_sink_value = 'ds-sink'
+        backend.default_sink_value = 'dualsense-sink'
         eng._refresh_tap_if_needed()
         self.assertEqual([t.channels for t in backend.taps], [2, 4])
         self.assertEqual(eng._tap_channels, 4)
-        self.assertEqual(eng._default_sink, 'ds-sink')
+        self.assertEqual(eng._default_sink, 'dualsense-sink')
 
         backend.default_sink_value = 'builtin-sink'
         eng._refresh_tap_if_needed()
@@ -1442,6 +1447,1062 @@ class PwOutPinTests(unittest.TestCase):
         with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
             self.assertTrue(out.ensure_target())
         self.assertIn(['pactl', 'move-sink-input', '7', '2'], calls)
+
+
+class _PadFakeDev:
+    def __init__(self, read_error=None, close_error=None):
+        self.bus = 'usb'
+        self.path = '/dev/fake'
+        self.read_error = read_error
+        self.close_error = close_error
+        self.close_calls = 0
+        self.opened = False
+
+    def open(self, nonblocking=False):
+        self.opened = True
+        return self
+
+    def read_report(self, size=64, timeout_ms=40):
+        if self.read_error is not None:
+            raise self.read_error
+        time.sleep(0.005)
+        return None
+
+    def close(self):
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class EngineHardeningTests(unittest.TestCase):
+    def _config(self, values=None):
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        try:
+            json.dump(values or {}, tmp)
+            tmp.close()
+            return Config(tmp.name)
+        finally:
+            os.unlink(tmp.name)
+
+    def _engine(self, values=None, manage_bridge=False):
+        eng = Engine(self._config(values), manage_bridge=manage_bridge)
+        eng._engine = _FakeDsp()
+        return eng
+
+    def test_padlink_read_error_recorded_and_close_is_idempotent(self):
+        dev = _PadFakeDev(read_error=OSError('read boom'))
+        link = PadLink(dev)
+        deadline = time.monotonic() + 1.0
+        while not link.stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(link.stop.is_set())
+        self.assertIn('read boom', link.error or '')
+        link.close()
+        link.close()
+        self.assertEqual(dev.close_calls, 1)
+        self.assertFalse(link.reader.is_alive())
+
+    def test_padlink_close_isolates_dev_close_error(self):
+        dev = _PadFakeDev(close_error=OSError('close boom'))
+        link = PadLink(dev)
+        link.close()
+        link.close()
+        self.assertEqual(dev.close_calls, 1)
+        self.assertIn('close boom', link.error or '')
+        self.assertFalse(link.reader.is_alive())
+
+    def test_run_finally_isolates_cleanup_errors_and_resets_status(self):
+        eng = self._engine()
+        order = []
+
+        class RaisingLink:
+            def __init__(self):
+                self.stop = threading.Event()
+                self.error = None
+
+            def send_output(self, **fields):
+                order.append('trigger')
+                return True
+
+            def close(self):
+                order.append('close')
+                raise OSError('close boom')
+
+        link = RaisingLink()
+        dev = types.SimpleNamespace(path='/dev/fake', bus='usb',
+                                    virtual=False)
+
+        def setup_pipeline(_dev):
+            eng.running.clear()
+            eng.status.update(device='/dev/fake', bus='usb', haptics=True,
+                              audio=True, monitor=True)
+            raise RuntimeError('setup boom')
+
+        def teardown_pipeline():
+            order.append('teardown')
+            raise RuntimeError('teardown boom')
+
+        eng._pick_device = lambda timeout: dev
+        eng._setup_pipeline = setup_pipeline
+        eng._teardown_pipeline = teardown_pipeline
+        eng.running.set()
+        with mock.patch.object(engine_mod, 'PadLink', return_value=link), \
+                mock.patch.object(engine_mod.time, 'sleep'):
+            eng._run()
+        self.assertEqual(order, ['teardown', 'trigger', 'close'])
+        self.assertIsNone(eng.link)
+        self.assertIsNone(eng.status['device'])
+        self.assertIsNone(eng.status['bus'])
+        self.assertFalse(eng.status['haptics'])
+        self.assertFalse(eng.status['audio'])
+        self.assertFalse(eng.status['monitor'])
+        self.assertIn('setup boom', eng.status['error'] or '')
+        self.assertIn('close boom', eng.status['error'] or '')
+
+    def test_padlink_error_is_written_to_engine_status_after_run(self):
+        eng = self._engine()
+
+        class ErrorLink:
+            def __init__(self):
+                self.stop = threading.Event()
+                self.error = 'reader exploded'
+
+            def send_output(self, **fields):
+                return True
+
+            def close(self):
+                pass
+
+        link = ErrorLink()
+        dev = types.SimpleNamespace(path='/dev/fake', bus='usb',
+                                    virtual=False)
+
+        def setup_pipeline(_dev):
+            eng.running.clear()
+            raise RuntimeError('pipeline broke')
+
+        eng._pick_device = lambda timeout: dev
+        eng._setup_pipeline = setup_pipeline
+        eng.running.set()
+        with mock.patch.object(engine_mod, 'PadLink', return_value=link), \
+                mock.patch.object(engine_mod.time, 'sleep'):
+            eng._run()
+        self.assertIsNone(eng.link)
+        self.assertIn('reader exploded', eng.status['error'] or '')
+
+    def test_start_rolls_back_lock_event_server_and_running_on_thread_failure(
+            self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine()
+            fake_server = mock.Mock()
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+
+            def fake_start_server():
+                eng._event_server = fake_server
+                eng.status['event_port'] = 4321
+
+            class FailingThread:
+                def __init__(self, *args, **kwargs):
+                    self.ident = None
+
+                def start(self):
+                    raise RuntimeError('thread start boom')
+
+                def is_alive(self):
+                    return False
+
+                def join(self, timeout=None):
+                    return None
+
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp},
+                                 clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server',
+                                      side_effect=fake_start_server), \
+                    mock.patch.object(engine_mod.threading, 'Thread',
+                                      FailingThread):
+                self.assertFalse(eng.start())
+            self.assertFalse(eng.running.is_set())
+            self.assertIsNone(eng._lock_fd)
+            self.assertIsNone(eng._run_thread)
+            self.assertTrue(fake_server.stop.called)
+            self.assertIsNone(eng._event_server)
+            self.assertIsNone(eng.status['event_port'])
+            self.assertIn('thread start boom', eng.status['error'] or '')
+            # The single-instance lock is releasable after rollback.
+            fd = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+
+    def test_start_uses_nofollow_and_cloexec_lock_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine()
+            real_open = os.open
+            calls = []
+
+            def recording_open(path, flags, mode=0o777):
+                calls.append((path, flags, mode))
+                return real_open(path, flags, mode)
+
+            class FailingThread:
+                def __init__(self, *args, **kwargs):
+                    self.ident = None
+
+                def start(self):
+                    raise RuntimeError('no thread')
+
+                def is_alive(self):
+                    return False
+
+                def join(self, timeout=None):
+                    return None
+
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp},
+                                 clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.threading, 'Thread',
+                                      FailingThread), \
+                    mock.patch.object(engine_mod.os, 'open',
+                                      side_effect=recording_open):
+                self.assertFalse(eng.start())
+            flags = calls[0][1]
+            self.assertTrue(flags & getattr(os, 'O_NOFOLLOW', 0))
+            self.assertTrue(flags & getattr(os, 'O_CLOEXEC', 0))
+
+    def test_start_rejects_symlink_nonexistent_owner_and_non_regular_lock(
+            self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            fd, target = tempfile.mkstemp(dir=tmp, prefix='target-')
+            os.write(fd, b'x')
+            os.close(fd)
+            os.symlink(target, lock_path)
+            eng = self._engine()
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp},
+                                 clear=False):
+                self.assertFalse(eng.start())
+            self.assertIsNone(eng._lock_fd)
+            self.assertIn('无法获取引擎锁', eng.status['error'] or '')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine()
+            dir_fd = os.open(tmp, os.O_RDONLY)
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp},
+                                 clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.os, 'open',
+                                      return_value=dir_fd):
+                self.assertFalse(eng.start())
+            self.assertIsNone(eng._lock_fd)
+            self.assertIn('普通文件', eng.status['error'] or '')
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            eng = self._engine()
+            fake_stat = types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_uid=os.getuid() + 1)
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp},
+                                 clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.os, 'open',
+                                      return_value=fd), \
+                    mock.patch.object(engine_mod.os, 'fstat',
+                                      return_value=fake_stat):
+                self.assertFalse(eng.start())
+            self.assertIsNone(eng._lock_fd)
+            self.assertIn('属主', eng.status['error'] or '')
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_stop_retains_lock_until_run_thread_exits_then_releases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine()
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            eng._lock_fd = fd
+            eng.running.set()
+            release = threading.Event()
+
+            def slow_runner():
+                release.wait(2.0)
+
+            thread = threading.Thread(target=slow_runner, daemon=True)
+            thread.start()
+            eng._run_thread = thread
+            eng._join_thread = lambda _thread, _timeout: None
+            eng.stop()
+            self.assertIs(eng._lock_fd, fd)
+            self.assertIs(eng._run_thread, thread)
+            self.assertTrue(thread.is_alive())
+            self.assertIn('保留', eng.status['error'] or '')
+
+            probe = os.open(lock_path, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+            release.set()
+            thread.join(1.0)
+            eng.stop()
+            self.assertIsNone(eng._lock_fd)
+            self.assertIsNone(eng._run_thread)
+            probe = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+    def test_concurrent_stop_calls_are_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine()
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            eng._lock_fd = fd
+            eng.running.set()
+            link = FakeLink()
+            eng.link = link
+            server = mock.Mock()
+            eng._event_server = server
+            eng.status['event_port'] = 1234
+            errors = []
+            barrier = threading.Barrier(2)
+
+            def call_stop():
+                barrier.wait()
+                try:
+                    eng.stop()
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=call_stop, daemon=True)
+                       for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(2.0)
+            self.assertFalse(errors)
+            for thread in threads:
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(server.stop.call_count, 1)
+            self.assertIsNone(eng._event_server)
+            self.assertIsNone(eng.status['event_port'])
+            self.assertTrue(link.closed)
+            self.assertIsNone(eng._lock_fd)
+
+    def test_bridge_cleanup_needs_retry_covers_cleanup_states(self):
+        eng = self._engine(manage_bridge=True)
+        base = {'driver_state': 'restored', 'hidden_modes': {},
+                'driver_error': None, 'detach_error': None,
+                'cleanup_errors': [], '_attached': False,
+                'attached_port': None}
+        self.assertFalse(eng._bridge_cleanup_needs_retry(
+            types.SimpleNamespace(**base)))
+        for extra in (
+                {'detach_error': 'vhci detach failed'},
+                {'_attached': True},
+                {'attached_port': '1-1'},
+                {'driver_state': 'restore_failed'},
+                {'driver_error': 'restore failed'},
+                {'hidden_modes': {'/dev/input/event9': 0o600}},
+        ):
+            values = dict(base)
+            values.update(extra)
+            self.assertTrue(eng._bridge_cleanup_needs_retry(
+                types.SimpleNamespace(**values)))
+        one_shot = dict(base)
+        one_shot['cleanup_errors'] = [
+            'backend stop_all failed', 'dev.close failed']
+        self.assertFalse(eng._bridge_cleanup_needs_retry(
+            types.SimpleNamespace(**one_shot)))
+
+    def test_stop_retries_failed_cleanup_once_and_keeps_visible_errors(self):
+        eng = self._engine(manage_bridge=True)
+        eng.running.set()
+
+        class DetachFailBridge:
+            def __init__(self, recover=False):
+                self.running = False
+                self._attached = True
+                self.detach_error = 'vhci detach failed (1-1)'
+                self.cleanup_errors = ['vhci detach failed (1-1)']
+                self.driver_state = 'bound'
+                self.driver_error = None
+                self.hidden_modes = {}
+                self.error = 'vhci detach failed (1-1)'
+                self.stop_calls = 0
+                self.recover = recover
+
+            def stop(self):
+                self.stop_calls += 1
+                self.running = False
+                if self.recover and self.stop_calls >= 2:
+                    self._attached = False
+                    self.detach_error = None
+                    self.cleanup_errors = []
+                    self.error = None
+
+        failing = DetachFailBridge()
+        eng._bridge = failing
+        eng.stop()
+        self.assertEqual(failing.stop_calls, 2)
+        self.assertIn('vhci detach failed',
+                      eng.status['bridge_error'] or '')
+        self.assertTrue(any('vhci detach failed' in msg
+                            for msg in eng.status['bridge_cleanup_errors']))
+        self.assertIs(eng._bridge_cleanup_retry, failing)
+        eng._bridge_cleanup_retry = None
+
+        eng2 = self._engine(manage_bridge=True)
+        eng2.running.set()
+        recovering = DetachFailBridge(recover=True)
+        eng2._bridge = recovering
+        eng2.stop()
+        self.assertEqual(recovering.stop_calls, 2)
+        self.assertEqual(eng2.status['bridge_cleanup_errors'], [])
+        self.assertIsNone(eng2._bridge_cleanup_retry)
+
+    def test_teardown_waits_for_audio_thread_before_closing_and_resets_state(
+            self):
+        eng = self._engine()
+        eng.running.set()
+        order = []
+
+        class RaisingTap:
+            def close(self):
+                order.append('tap.close')
+                raise RuntimeError('tap close boom')
+
+        class Out:
+            def close(self):
+                order.append('out.close')
+
+        stop_event = threading.Event()
+
+        def audio_worker():
+            stop_event.wait(1.0)
+            order.append('audio.exit')
+
+        thread = threading.Thread(target=audio_worker, daemon=True)
+        thread.start()
+        eng._audio_stop = stop_event
+        eng._audio_thread = thread
+        eng._tap = RaisingTap()
+        eng._out = Out()
+        eng._backend = object()
+        eng._default_sink = 'hdmi-sink'
+        eng._tap_channels = 4
+        eng.status.update(audio=True, haptics=True, monitor=True,
+                          monitor_error='bad', audio_backend='pulse')
+        eng._teardown_pipeline()
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(stop_event.is_set())
+        self.assertEqual(order[0], 'audio.exit')
+        self.assertEqual(order[1:], ['tap.close', 'out.close'])
+        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._out)
+        self.assertIsNone(eng._backend)
+        self.assertEqual(eng._default_sink, '')
+        self.assertEqual(eng._tap_channels, 2)
+        self.assertFalse(eng.status['audio'])
+        self.assertFalse(eng.status['haptics'])
+        self.assertFalse(eng.status['monitor'])
+        self.assertIsNone(eng.status['monitor_error'])
+        self.assertIsNone(eng.status['audio_backend'])
+        self.assertIsNone(eng._audio_thread)
+
+    def test_write_audio_skips_new_output_when_thread_stop_event_is_set(self):
+        eng = self._engine()
+        out = _FakeOut()
+        eng._out = out
+        stop_event = threading.Event()
+        stop_event.set()
+        eng._audio_local.stop_event = stop_event
+        eng._write_audio(np.ones(HOP, dtype=np.float32),
+                         np.ones(HOP, dtype=np.float32))
+        self.assertIsNone(out.buf)
+
+    def test_teardown_timeout_prevents_old_audio_thread_touching_new_output(
+            self):
+        eng = self._engine()
+        eng.running.set()
+        link = FakeLink()
+        eng.link = link
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowDsp:
+            def process(self, left, right):
+                entered.set()
+                release.wait(2.0)
+                return left, right
+
+        eng._engine = SlowDsp()
+        old_out = _FakeOut()
+        eng._out = old_out
+        stop_event = threading.Event()
+        eng._audio_stop = stop_event
+        old_thread = threading.Thread(
+            target=eng._audio_loop, kwargs={'stop_event': stop_event},
+            daemon=True)
+        eng._audio_thread = old_thread
+        old_thread.start()
+        self.assertTrue(entered.wait(1.0))
+
+        started = time.monotonic()
+        eng._teardown_pipeline()
+        self.assertLess(time.monotonic() - started, 1.8)
+        self.assertTrue(old_thread.is_alive())
+        self.assertIn(old_thread, eng._retiring_audio_threads)
+        self.assertIsNone(eng._out)
+        self.assertIsNone(eng._audio_thread)
+
+        new_out = _FakeOut()
+        eng._out = new_out
+        release.set()
+        old_thread.join(1.0)
+        self.assertFalse(old_thread.is_alive())
+        self.assertIsNone(new_out.buf)
+        eng.running.clear()
+
+    def test_open_audio_replaces_alive_old_audio_thread(self):
+        eng = self._engine()
+        eng.running.set()
+        link = FakeLink()
+        link.dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                         virtual=True)
+        eng.link = link
+        old_stop = threading.Event()
+        old_stop.set()
+        release = threading.Event()
+
+        def stubborn_old():
+            release.wait(2.0)
+
+        old_thread = threading.Thread(target=stubborn_old, daemon=True)
+        old_thread.start()
+        eng._audio_stop = old_stop
+        eng._audio_thread = old_thread
+        out = _FakeOut()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(out=out, monitor_cap=False)
+        dev = types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                    virtual=True)
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/vhci/card4'}
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[card]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertTrue(eng._open_audio(dev))
+        new_thread = eng._audio_thread
+        try:
+            self.assertIsNot(new_thread, old_thread)
+            self.assertIsNot(eng._audio_stop, old_stop)
+            self.assertTrue(_thread_alive(new_thread))
+            self.assertTrue(old_stop.is_set())
+            self.assertFalse(eng._audio_stop.is_set())
+            self.assertIn(old_thread, eng._retiring_audio_threads)
+            release.set()
+            old_thread.join(1.0)
+            eng._reap_retiring_audio_threads(0.1)
+            self.assertNotIn(old_thread, eng._retiring_audio_threads)
+        finally:
+            release.set()
+            eng._audio_stop.set()
+            eng.running.clear()
+            new_thread.join(1.0)
+
+    def _pick_device(self, eng, devices, timeout=0.02):
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=devices), \
+                mock.patch.object(engine_mod.time, 'sleep'):
+            return eng._pick_device(timeout=timeout)
+
+    def test_pick_device_avoids_raw_bt_while_bridge_exists_not_running(self):
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        virt = types.SimpleNamespace(bus='usb', virtual=True,
+                                     path='/dev/virt')
+        for connection in ('bt', 'auto'):
+            for devs in ([raw], [raw, virt], [virt]):
+                with self.subTest(connection=connection, devs=devs):
+                    eng = self._engine({'connection': connection},
+                                       manage_bridge=True)
+                    eng.running.set()
+                    bridge = FakeBridge()
+                    bridge.running = False
+                    eng._bridge = bridge
+                    self.assertIsNone(self._pick_device(eng, devs))
+
+    def test_pick_device_ignores_stale_virtual_usb_without_running_bridge(self):
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        virt = types.SimpleNamespace(bus='usb', virtual=True,
+                                     path='/dev/virt')
+        eng = self._engine({'connection': 'auto'}, manage_bridge=True)
+        eng.running.set()
+        eng._bridge = None
+        self.assertIsNone(self._pick_device(eng, [virt]))
+        self.assertIs(self._pick_device(eng, [virt, raw]), raw)
+
+        eng.config.data['connection'] = 'usb'
+        self.assertIsNone(self._pick_device(eng, [virt]))
+
+        eng.config.data['connection'] = 'auto'
+        eng._bridge_cleanup_retry = object()
+        eng._bridge_cleanup_retry_at = time.monotonic() + 100.0
+        self.assertIs(self._pick_device(eng, [raw]), raw)
+
+    def test_apply_speaker_caches_signature_only_after_successful_send(self):
+        eng = self._engine()
+
+        class Link:
+            def __init__(self):
+                self.ok = False
+                self.calls = []
+
+            def send_output(self, **fields):
+                self.calls.append(fields)
+                return self.ok
+
+        link = Link()
+        eng.link = link
+        eng._apply_speaker()
+        self.assertEqual(len(link.calls), 1)
+        self.assertIsNone(eng._speaker_sig)
+        link.ok = True
+        eng._apply_speaker()
+        self.assertEqual(len(link.calls), 2)
+        self.assertIsNotNone(eng._speaker_sig)
+        eng._apply_speaker()
+        self.assertEqual(len(link.calls), 2)
+
+        old_sig = eng._speaker_sig
+        eng.config.data['speaker_volume'] = 40
+        link.ok = False
+        eng._apply_speaker()
+        self.assertEqual(len(link.calls), 3)
+        self.assertEqual(eng._speaker_sig, old_sig)
+        link.ok = True
+        eng._apply_speaker()
+        self.assertEqual(len(link.calls), 4)
+        self.assertNotEqual(eng._speaker_sig, old_sig)
+
+    def test_speaker_fields_tolerate_corrupted_config_values(self):
+        eng = self._engine()
+        for bad in (None, 'loud', float('nan'), float('inf'), [], True,
+                    10 ** 400):
+            with self.subTest(bad=bad):
+                eng.config.data['speaker_volume'] = bad
+                eng.config.data['speaker_preamp'] = bad
+                fields = eng._speaker_fields()
+                self.assertEqual(fields['speaker_volume'], 70)
+                self.assertEqual(fields['headphone_volume'], 89)
+                self.assertEqual(fields['audio_control2'], 4)
+                self.assertEqual(fields['audio_control'], 3 << 4)
+        eng.config.data['speaker_volume'] = 999
+        eng.config.data['speaker_preamp'] = 99
+        fields = eng._speaker_fields()
+        self.assertEqual(fields['speaker_volume'], 100)
+        self.assertEqual(fields['headphone_volume'], 0x7F)
+        self.assertEqual(fields['audio_control2'], 7)
+        eng.config.data['speaker_volume'] = -20
+        fields = eng._speaker_fields()
+        self.assertEqual(fields['speaker_volume'], 0)
+        self.assertEqual(fields['headphone_volume'], 0)
+
+    def test_one_shot_cleanup_errors_do_not_block_new_bridge(self):
+        eng = self._engine({'connection': 'auto', 'bridge_auto': True},
+                           manage_bridge=True)
+        eng.running.set()
+
+        class OneShotCleanupBridge(FakeBridge):
+            def __init__(self):
+                super().__init__()
+                self.running = True
+                self.driver_state = 'restored'
+                self.driver_error = None
+                self.hidden_modes = {}
+                self.cleanup_errors = ['backend stop_all failed']
+                self._attached = False
+                self.attached_port = None
+                self.detach_error = None
+
+            def stop(self):
+                self.stop_calls += 1
+                self.running = False
+
+        old = OneShotCleanupBridge()
+        eng._bridge = old
+        eng._stop_bridge_locked()
+        self.assertIsNone(eng._bridge_cleanup_retry)
+        self.assertIn('backend stop_all failed',
+                      ' '.join(eng.status['bridge_cleanup_errors']))
+        self.assertIn('backend stop_all failed',
+                      eng.status['bridge_error'] or '')
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        created = []
+
+        def make_bridge():
+            b = FakeBridge()
+            created.append(b)
+            return b
+
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device',
+                                  return_value=raw), \
+                mock.patch('ds5.bridge.Bridge', side_effect=make_bridge):
+            eng._bridge_step()
+        self.assertEqual(len(created), 1)
+        self.assertIs(eng._bridge, created[0])
+        self.assertTrue(eng._bridge.running)
+        self.assertEqual(eng.status['bridge'], 'running')
+
+    def test_private_lock_dir_fallback_without_xdg_runtime_dir(self):
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+
+            def start(self):
+                raise RuntimeError('thread start boom')
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        with tempfile.TemporaryDirectory() as home:
+            eng = self._engine()
+            env = {
+                'HOME': home,
+                'XDG_RUNTIME_DIR': '',
+                'XDG_STATE_HOME': '',
+                'XDG_CACHE_HOME': '',
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.threading, 'Thread',
+                                      FailingThread):
+                self.assertFalse(eng.start())
+            lock_dir = os.path.join(
+                home, '.local', 'state', 'dualsense-linux')
+            lock_path = os.path.join(
+                lock_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
+            self.assertEqual(eng._lock_path, lock_path)
+            self.assertEqual(stat.S_IMODE(os.stat(lock_dir).st_mode), 0o700)
+            self.assertEqual(os.stat(lock_dir).st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(os.stat(lock_path).st_mode), 0o600)
+            self.assertNotEqual(
+                os.path.dirname(lock_path), '/tmp')
+
+    def test_private_lock_dir_ignores_symlink_state_and_falls_back_to_cache(
+            self):
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+
+            def start(self):
+                raise RuntimeError('thread start boom')
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as other:
+            state_parent = os.path.join(home, '.local', 'state')
+            os.makedirs(state_parent)
+            os.symlink(other, os.path.join(state_parent, 'dualsense-linux'))
+            eng = self._engine()
+            env = {
+                'HOME': home,
+                'XDG_RUNTIME_DIR': '',
+                'XDG_STATE_HOME': '',
+                'XDG_CACHE_HOME': '',
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.threading, 'Thread',
+                                      FailingThread):
+                self.assertFalse(eng.start())
+            cache_dir = os.path.join(home, '.cache', 'dualsense-linux')
+            self.assertEqual(
+                eng._lock_path,
+                os.path.join(
+                    cache_dir,
+                    f'dualsense-linux-engine-{os.getuid()}.lock'))
+            self.assertEqual(
+                stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700)
+
+    def test_private_lock_dir_uses_xdg_state_home_when_set(self):
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+
+            def start(self):
+                raise RuntimeError('thread start boom')
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as state_home:
+            eng = self._engine()
+            env = {
+                'HOME': home,
+                'XDG_RUNTIME_DIR': '',
+                'XDG_STATE_HOME': state_home,
+                'XDG_CACHE_HOME': '',
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.threading, 'Thread',
+                                      FailingThread):
+                self.assertFalse(eng.start())
+            lock_dir = os.path.join(state_home, 'dualsense-linux')
+            self.assertEqual(
+                eng._lock_path,
+                os.path.join(
+                    lock_dir,
+                    f'dualsense-linux-engine-{os.getuid()}.lock'))
+            self.assertEqual(stat.S_IMODE(os.stat(lock_dir).st_mode), 0o700)
+
+    def test_lock_uses_tmp_fallback_only_when_home_unavailable(self):
+        eng = self._engine()
+        env = {
+            'HOME': '',
+            'XDG_RUNTIME_DIR': '',
+            'XDG_STATE_HOME': '',
+            'XDG_CACHE_HOME': '',
+        }
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(engine_mod.os, 'open',
+                                  return_value=123) as open_mock, \
+                mock.patch.object(engine_mod.os, 'close'), \
+                mock.patch.object(engine_mod.fcntl, 'flock',
+                                  side_effect=OSError('flock unavailable')):
+            self.assertFalse(eng.start())
+        open_mock.assert_called_once()
+        self.assertEqual(
+            eng._lock_path,
+            f'/tmp/dualsense-linux-engine-{os.getuid()}.lock')
+
+    def test_private_lock_dir_rejects_insecure_mode_and_falls_back_to_cache(
+            self):
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+
+            def start(self):
+                raise RuntimeError('thread start boom')
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        with tempfile.TemporaryDirectory() as home:
+            state_dir = os.path.join(
+                home, '.local', 'state', 'dualsense-linux')
+            os.makedirs(state_dir)
+            os.chmod(state_dir, 0o755)
+            eng = self._engine()
+            env = {
+                'HOME': home,
+                'XDG_RUNTIME_DIR': '',
+                'XDG_STATE_HOME': '',
+                'XDG_CACHE_HOME': '',
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_start_event_server'), \
+                    mock.patch.object(engine_mod.threading, 'Thread',
+                                      FailingThread):
+                self.assertFalse(eng.start())
+            cache_dir = os.path.join(home, '.cache', 'dualsense-linux')
+            self.assertEqual(
+                eng._lock_path,
+                os.path.join(
+                    cache_dir,
+                    f'dualsense-linux-engine-{os.getuid()}.lock'))
+            self.assertEqual(stat.S_IMODE(os.stat(state_dir).st_mode), 0o755)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700)
+
+    def test_audio_close_operations_release_io_lock_before_close(self):
+        def guarded_closer(eng):
+            entered = threading.Event()
+            acquired = threading.Event()
+            result = []
+
+            def probe():
+                entered.wait(1.0)
+                with eng._audio_io_lock:
+                    acquired.set()
+
+            thread = threading.Thread(target=probe, daemon=True)
+            thread.start()
+
+            def close():
+                entered.set()
+                result.append(acquired.wait(0.5))
+
+            return (types.SimpleNamespace(close=close), result, thread)
+
+        # _swap_tap
+        eng = self._engine()
+        closer, result, thread = guarded_closer(eng)
+        eng._tap = closer
+        eng._swap_tap(None)
+        thread.join(1.0)
+        self.assertIsNone(eng._tap)
+        self.assertEqual(result, [True])
+
+        # _drop_audio_output
+        eng = self._engine()
+        closer, result, thread = guarded_closer(eng)
+        eng._out = closer
+        eng._drop_audio_output()
+        thread.join(1.0)
+        self.assertIsNone(eng._out)
+        self.assertEqual(result, [True])
+
+        # _teardown_pipeline
+        eng = self._engine()
+        tap_closer, tap_result, tap_thread = guarded_closer(eng)
+        out_closer, out_result, out_thread = guarded_closer(eng)
+        eng._tap = tap_closer
+        eng._out = out_closer
+        eng._teardown_pipeline()
+        tap_thread.join(1.0)
+        out_thread.join(1.0)
+        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._out)
+        self.assertEqual(tap_result, [True])
+        self.assertEqual(out_result, [True])
+
+    def test_ensure_audio_target_does_not_hold_io_lock_during_external_io(
+            self):
+        eng = self._engine()
+        entered = threading.Event()
+        release = threading.Event()
+        wrote = threading.Event()
+
+        class BlockingEnsureOut(_FakeOut):
+            is_open = True
+
+            def write_floats(self, frames):
+                super().write_floats(frames)
+                wrote.set()
+
+            def ensure_target(self):
+                entered.set()
+                release.wait(1.0)
+                return True
+
+            def close(self):
+                pass
+
+        out = BlockingEnsureOut()
+        eng._out = out
+        eng._using_pw = True
+        result = {}
+        worker = threading.Thread(
+            target=lambda: result.setdefault(
+                'ok', eng._ensure_audio_target()),
+            daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        # The 10 ms audio path must keep running while ensure_target blocks.
+        eng._write_audio(np.ones(HOP, dtype=np.float32),
+                         np.ones(HOP, dtype=np.float32))
+        self.assertTrue(wrote.is_set())
+        lock_free = threading.Event()
+
+        def probe():
+            with eng._audio_io_lock:
+                lock_free.set()
+
+        probe_thread = threading.Thread(target=probe, daemon=True)
+        probe_thread.start()
+        self.assertTrue(lock_free.wait(0.5))
+        probe_thread.join(0.5)
+        release.set()
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(result.get('ok'))
+        self.assertIs(eng._out, out)
+
+    def test_ensure_audio_target_ignores_stale_failure_after_output_dropped(
+            self):
+        eng = self._engine()
+        entered = threading.Event()
+        release = threading.Event()
+        closed = []
+
+        class BlockingFailureOut:
+            is_open = True
+
+            def ensure_target(self):
+                entered.set()
+                release.wait(1.0)
+                raise RuntimeError('old stream closed')
+
+            def close(self):
+                closed.append(True)
+
+        old = BlockingFailureOut()
+        new = _FakeOut()
+        eng._out = old
+        eng._using_pw = True
+        result = {}
+        worker = threading.Thread(
+            target=lambda: result.setdefault(
+                'ok', eng._ensure_audio_target()),
+            daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        self.assertTrue(eng._drop_audio_output(expected=old))
+        self.assertEqual(closed, [True])
+        with eng._audio_io_lock:
+            eng._out = new
+        release.set()
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(result.get('ok'))
+        self.assertIs(eng._out, new)
+        self.assertNotIn('old stream closed', eng.status['error'] or '')
 
 
 if __name__ == '__main__':

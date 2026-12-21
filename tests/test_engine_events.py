@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -171,6 +172,34 @@ class EngineEventIntegrationTests(unittest.TestCase):
             self.assertIsNone(eng._event_server)
             self.assertIsNone(eng._haptic_mixer)
             self.assertIsNone(eng.status['event_port'])
+
+    def test_stop_cleans_event_server_even_if_link_close_raises(self):
+        eng = self._engine()
+        eng.running.set()
+        server = mock.Mock()
+        eng._event_server = server
+        eng.status['event_port'] = 4567
+
+        class BadLink:
+            def __init__(self):
+                self.stop = threading.Event()
+                self.sent = []
+
+            def send_output(self, **fields):
+                self.sent.append(fields)
+                return True
+
+            def close(self):
+                raise OSError('link close boom')
+
+        eng.link = BadLink()
+        eng.stop()
+        server.stop.assert_called_once_with()
+        self.assertIsNone(eng._event_server)
+        self.assertIsNone(eng._haptic_mixer)
+        self.assertIsNone(eng.status['event_port'])
+        self.assertIsNone(eng.link)
+        self.assertIn('close boom', eng.status['error'] or '')
 
 
 if __name__ == '__main__':

@@ -56,6 +56,8 @@ class MicStream:
         self.last_packet_at = 0.0
         self.peak = 0.0
         self.pcm_peak = 0.0
+        self.decode_error = None
+        self.last_error = None
 
     @property
     def target_frames(self):
@@ -67,8 +69,29 @@ class MicStream:
         with self._lock:
             return int(self._buf.size)
 
+    def _close_decoder_locked(self):
+        old_decoder = self._decoder
+        self._decoder = None
+        if old_decoder is not None:
+            closer = getattr(old_decoder, 'close', None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+    def close(self):
+        """Release the owned Opus decoder under the stream lock.
+
+        Thread-safe and idempotent: a concurrent ``packet()``/``read()``
+        serializes on the same lock, and a second ``close()`` is a no-op.
+        """
+        with self._lock:
+            self._close_decoder_locked()
+
     def reset(self):
         with self._lock:
+            self._close_decoder_locked()
             self._buf = np.zeros(0, dtype=np.int16)
             self._last_counter = None
             self._playing = False
@@ -79,16 +102,25 @@ class MicStream:
             self.lost = 0
             self.underruns = 0
             self.dropped = 0
+            self.last_packet_at = 0.0
+            self.peak = 0.0
+            self.pcm_peak = 0.0
+            self.decode_error = None
+            self.last_error = None
 
     def _decode(self, packet: bytes):
-        if self._decoder is None:
-            self._decoder = OpusDecoder()
         try:
+            if self._decoder is None:
+                self._decoder = OpusDecoder()
             arr = self._decoder.decode(packet)   # (2, n) float32
-        except Exception:
+        except Exception as exc:
+            self.decode_error = str(exc)
+            self.last_error = str(exc)
             return None
         if arr is None or arr.size == 0:
             return None
+        self.decode_error = None
+        self.last_error = None
         mono = (arr[0].astype(np.float32) + arr[1].astype(np.float32)) * 0.5
         pcm = np.clip(mono * 32767.0, -32768, 32767).astype(np.int16)
         if pcm.size:
@@ -170,4 +202,5 @@ class MicStream:
             return out
 
     def has_signal(self, window=0.5) -> bool:
-        return (time.monotonic() - self.last_packet_at) < window
+        return (self.last_packet_at > 0.0
+                and (time.monotonic() - self.last_packet_at) < window)

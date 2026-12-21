@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -209,6 +211,79 @@ class AlsaOutFormattingTests(unittest.TestCase):
         np.testing.assert_array_equal(
             arr[1], np.array([16384, -16384, 32767, -32768], dtype=np.int16))
 
+    def test_close_always_closes_native_handle_if_drain_raises(self):
+        class DrainFailLib:
+            def __init__(self):
+                self.closed = False
+
+            def snd_pcm_drain(self, pcm):
+                raise RuntimeError('drain boom')
+
+            def snd_pcm_close(self, pcm):
+                self.closed = True
+                return 0
+
+        out = AlsaOut(card=99)
+        fake = DrainFailLib()
+        out._lib = fake
+        out._pcm = object()
+        out.close()
+        self.assertTrue(fake.closed)
+        self.assertFalse(out.is_open)
+        with self.assertRaises(AudioError):
+            out.write_interleaved(np.zeros((1, 4), dtype=np.int16))
+
+    def test_close_serializes_with_inflight_write(self):
+        class BlockingLib:
+            def __init__(self):
+                self.started = threading.Event()
+                self.release = threading.Event()
+                self.events = []
+
+            def snd_pcm_writei(self, pcm, ptr, frames):
+                self.events.append('write-start')
+                self.started.set()
+                self.release.wait(2.0)
+                self.events.append('write-end')
+                return int(frames)
+
+            def snd_pcm_drain(self, pcm):
+                self.events.append('drain')
+                return 0
+
+            def snd_pcm_close(self, pcm):
+                self.events.append('close')
+                return 0
+
+        out = AlsaOut(card=99)
+        fake = BlockingLib()
+        out._lib = fake
+        out._pcm = object()
+        write_errors = []
+
+        def writer():
+            try:
+                out.write_interleaved(np.zeros((4, 4), dtype=np.int16))
+            except BaseException as exc:  # pragma: no cover
+                write_errors.append(exc)
+
+        wt = threading.Thread(target=writer, daemon=True)
+        wt.start()
+        self.assertTrue(fake.started.wait(1.0))
+        ct = threading.Thread(target=out.close, daemon=True)
+        ct.start()
+        time.sleep(0.02)
+        self.assertTrue(ct.is_alive())
+        self.assertNotIn('close', fake.events)
+        fake.release.set()
+        wt.join(timeout=1.0)
+        ct.join(timeout=1.0)
+        self.assertFalse(wt.is_alive())
+        self.assertFalse(ct.is_alive())
+        self.assertEqual(write_errors, [])
+        self.assertEqual(fake.events,
+                         ['write-start', 'write-end', 'drain', 'close'])
+
     def test_busy_open_error_is_informative(self):
         class BusyLib:
             def snd_pcm_open(self, pcm, name, stream, mode):
@@ -363,6 +438,513 @@ class MonitorTapTests(unittest.TestCase):
                     pass
 
 
+class MonitorTapCleanupTests(unittest.TestCase):
+    def test_failed_fallback_reaps_new_process_and_closes_stdout(self):
+        class OldProc:
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        class NewProc:
+            def __init__(self):
+                self.stdout = mock.Mock()
+                self.poll_rc = 1
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = []
+
+            def poll(self):
+                return self.poll_rc
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                return self.poll_rc
+
+        tap = MonitorTap(source='fake.monitor', fallback=True, backend='auto')
+        tap._proc = OldProc()
+        tap._out_fd = 99
+        tap._active_backend = 'parec'
+        new_proc = NewProc()
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(tap, '_spawn_pwcat',
+                                  return_value=new_proc), \
+                mock.patch.object(audio.time, 'sleep'):
+            self.assertFalse(tap._maybe_fallback())
+        new_proc.stdout.close.assert_called_once_with()
+        self.assertTrue(new_proc.wait_calls)
+        self.assertEqual(tap._active_backend, 'parec')
+
+    def test_fallback_setup_failure_terminates_kills_and_reaps(self):
+        class OldProc:
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        class BadStdout:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+            def fileno(self):
+                raise OSError('bad fd')
+
+        class NewProc:
+            def __init__(self):
+                self.stdout = BadStdout()
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if not self.killed:
+                    raise subprocess.TimeoutExpired('pw-cat', timeout)
+                return 0
+
+        tap = MonitorTap(source='fake.monitor', fallback=True, backend='auto')
+        tap._proc = OldProc()
+        tap._out_fd = 99
+        tap._active_backend = 'parec'
+        new_proc = NewProc()
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(tap, '_spawn_pwcat',
+                                  return_value=new_proc), \
+                mock.patch.object(audio.time, 'sleep'):
+            self.assertFalse(tap._maybe_fallback())
+        self.assertTrue(new_proc.terminated)
+        self.assertTrue(new_proc.killed)
+        self.assertEqual(len(new_proc.wait_calls), 2)
+        self.assertTrue(new_proc.stdout.closed)
+        self.assertIsNone(tap._proc)
+        self.assertIsNone(tap._out_fd)
+        self.assertIsNone(tap._active_backend)
+
+    def test_setup_proc_failure_reaps_and_does_not_commit_partial_state(self):
+        class BadStdout:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+            def fileno(self):
+                raise OSError('bad fd')
+
+        class BadProc:
+            def __init__(self):
+                self.stdout = BadStdout()
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if not self.killed:
+                    raise subprocess.TimeoutExpired('parec', timeout)
+                return 0
+
+        proc = BadProc()
+        tap = MonitorTap(source='fake.monitor')
+        with self.assertRaises(OSError):
+            tap._setup_proc(proc, 'parec')
+        self.assertTrue(proc.terminated)
+        self.assertTrue(proc.killed)
+        self.assertEqual(len(proc.wait_calls), 2)
+        self.assertTrue(proc.stdout.closed)
+        self.assertIsNone(tap._proc)
+        self.assertIsNone(tap._out_fd)
+        self.assertIsNone(tap._active_backend)
+
+    def test_setup_proc_failure_leaves_previous_proc_and_fd_consistent(self):
+        class NewProc:
+            def __init__(self):
+                self.stdout = mock.Mock()
+                self.stdout.fileno.return_value = 42
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        old_proc = mock.Mock()
+        tap = MonitorTap(source='fake.monitor')
+        tap._proc = old_proc
+        tap._out_fd = 7
+        tap._active_backend = 'parec'
+        new_proc = NewProc()
+        with mock.patch.object(audio.os, 'set_blocking',
+                               side_effect=OSError('set_blocking failed')):
+            with self.assertRaises(OSError):
+                tap._setup_proc(new_proc, 'pwcat')
+        self.assertTrue(new_proc.terminated)
+        new_proc.stdout.close.assert_called_once_with()
+        self.assertIs(tap._proc, old_proc)
+        self.assertEqual(tap._out_fd, 7)
+        self.assertEqual(tap._active_backend, 'parec')
+
+    def test_start_reaps_parec_setup_failure_and_uses_pwcat_fallback(self):
+        class BadStdout:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+            def fileno(self):
+                raise OSError('bad parec fd')
+
+        class BadProc:
+            def __init__(self):
+                self.stdout = BadStdout()
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if not self.killed:
+                    raise subprocess.TimeoutExpired('parec', timeout)
+                return 0
+
+        rfd, wfd = os.pipe()
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+
+        class GoodProc:
+            stdout = read_file
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        bad = BadProc()
+        good = GoodProc()
+        tap = MonitorTap(source='fake.monitor', backend='auto', fallback=True)
+        try:
+            with mock.patch.object(tap, '_spawn_parec',
+                                   return_value=bad), \
+                    mock.patch.object(tap, '_spawn_pwcat',
+                                      return_value=good), \
+                    mock.patch.object(audio, 'pw_cat_supports_raw',
+                                      return_value=True), \
+                    mock.patch.object(audio.time, 'sleep'):
+                tap.start()
+            self.assertIs(tap._proc, good)
+            self.assertEqual(tap._active_backend, 'pwcat')
+            self.assertTrue(bad.terminated)
+            self.assertTrue(bad.killed)
+            self.assertEqual(len(bad.wait_calls), 2)
+            self.assertTrue(bad.stdout.closed)
+        finally:
+            tap.close()
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+            try:
+                read_file.close()
+            except Exception:
+                pass
+
+    def test_close_kills_and_waits_when_terminate_is_ignored(self):
+        class StubbornProc:
+            def __init__(self):
+                self.stdout = mock.Mock()
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if not self.killed:
+                    raise subprocess.TimeoutExpired('parec', timeout)
+                return 0
+
+        proc = StubbornProc()
+        tap = MonitorTap(source='fake.monitor')
+        tap._proc = proc
+        tap._out_fd = 99
+        tap._active_backend = 'parec'
+        tap.close()
+        self.assertTrue(proc.terminated)
+        self.assertTrue(proc.killed)
+        self.assertEqual(len(proc.wait_calls), 2)
+        proc.stdout.close.assert_called_once_with()
+        self.assertIsNone(tap._proc)
+
+    def test_read_timeout_none_survives_eof_fallback(self):
+        old_r, old_w = os.pipe()
+        os.close(old_w)
+        old_file = os.fdopen(old_r, 'rb', buffering=0)
+        new_r, new_w = os.pipe()
+        new_file = os.fdopen(new_r, 'rb', buffering=0)
+
+        class OldProc:
+            stdout = old_file
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        class NewProc:
+            stdout = new_file
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tap = MonitorTap(source='fake.monitor', fallback=True, backend='auto')
+        old_proc = OldProc()
+        new_proc = NewProc()
+        tap._proc = old_proc
+        tap._out_fd = old_file.fileno()
+        os.set_blocking(tap._out_fd, False)
+        tap._active_backend = 'parec'
+        calls = {'n': 0}
+
+        def fake_fallback():
+            calls['n'] += 1
+            tap._close_proc()
+            tap._setup_proc(new_proc, 'pwcat')
+            return True
+
+        tap._maybe_fallback = fake_fallback
+        result = {}
+
+        def reader():
+            try:
+                result['frames'] = tap.read(1, timeout=None)
+            except BaseException as exc:  # pragma: no cover
+                result['error'] = exc
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            time.sleep(0.15)
+            self.assertEqual(calls['n'], 1)
+            self.assertTrue(
+                thread.is_alive(),
+                'timeout=None must not collapse to a short timeout')
+            frame = np.array([[0.25, -0.5]], dtype='<f4')
+            os.write(new_w, frame.tobytes())
+            thread.join(timeout=1.5)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn('error', result)
+            self.assertEqual(calls['n'], 1)
+            np.testing.assert_allclose(result['frames'], frame)
+        finally:
+            try:
+                os.close(new_w)
+            except OSError:
+                pass
+            try:
+                new_file.close()
+            except Exception:
+                pass
+            try:
+                old_file.close()
+            except Exception:
+                pass
+            tap.close()
+
+    def test_eof_fallback_is_attempted_once_per_read(self):
+        rfd, wfd = os.pipe()
+        os.close(wfd)
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+
+        class FakeProc:
+            stdout = read_file
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tap = MonitorTap(source='fake.monitor', fallback=True)
+        tap._proc = FakeProc()
+        tap._out_fd = read_file.fileno()
+        os.set_blocking(tap._out_fd, False)
+        calls = {'n': 0}
+
+        def fake_fallback():
+            calls['n'] += 1
+            return False
+
+        tap._maybe_fallback = fake_fallback
+        try:
+            frames = tap.read(1, timeout=0.0)
+            self.assertEqual(calls['n'], 1)
+            self.assertEqual(frames.shape, (1, 2))
+            np.testing.assert_allclose(frames, 0.0)
+        finally:
+            try:
+                read_file.close()
+            except Exception:
+                pass
+            tap.close()
+
+    def test_close_interrupts_indefinite_read(self):
+        rfd, wfd = os.pipe()
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+
+        class FakeProc:
+            stdout = read_file
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tap = MonitorTap(source='fake.monitor')
+        tap._proc = FakeProc()
+        tap._out_fd = read_file.fileno()
+        os.set_blocking(tap._out_fd, False)
+        tap._active_backend = 'parec'
+        result = {}
+
+        def reader():
+            try:
+                result['frames'] = tap.read(2, timeout=None)
+            except BaseException as exc:  # pragma: no cover
+                result['error'] = exc
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            time.sleep(0.05)
+            tap.close()
+            thread.join(timeout=1.0)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn('error', result)
+            self.assertEqual(result['frames'].shape, (2, 2))
+            np.testing.assert_array_equal(
+                result['frames'], np.zeros((2, 2), dtype=np.float32))
+        finally:
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+            try:
+                read_file.close()
+            except Exception:
+                pass
+
+    def test_read_zero_or_negative_frames_returns_empty(self):
+        tap = MonitorTap(source='fake.monitor')
+        for n in (0, -1, -480):
+            out = tap.read(n, timeout=0.01)
+            self.assertEqual(out.shape, (0, 2))
+            self.assertEqual(out.dtype, np.float32)
+
+
 class DiscoveryTests(unittest.TestCase):
     def test_card_absent_raises_clear_error(self):
         with tempfile.TemporaryDirectory() as d:
@@ -417,6 +999,28 @@ class DiscoveryTests(unittest.TestCase):
             finally:
                 audio.SYS_SOUND, audio.PROC_ASOUND_CARDS = old_sys, old_cards
 
+    def test_proc_asound_cards_bluetooth_detection_uses_word_boundary(self):
+        with tempfile.TemporaryDirectory() as d:
+            cards_file = os.path.join(d, 'cards')
+            Path(cards_file).write_text(
+                ' 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n'
+                '                      BTRFS Audio Controller at pci-0000:00:1f.3\n'
+                ' 1 [BT             ]: BT - Headset\n'
+                '                      BT Audio at pci-0000:00:2\n'
+                ' 2 [Headset        ]: Bluetooth - Headset\n'
+                '                      Sony Bluetooth Audio at pci-0000:00:3\n'
+                ' 3 [BZ             ]: Audio - BlueZ\n'
+                '                      BlueZ HFP Audio at pci-0000:00:4\n'
+                ' 4 [BTUSB          ]: btusb - Bluetooth USB\n'
+                '                      Bluetooth USB Audio at pci-0000:00:5\n',
+                encoding='utf-8')
+            cards = audio._parse_proc_asound_cards(cards_file)
+        self.assertNotEqual(cards[0]['bus'], 'bt')
+        self.assertEqual(cards[1]['bus'], 'bt')
+        self.assertEqual(cards[2]['bus'], 'bt')
+        self.assertEqual(cards[3]['bus'], 'bt')
+        self.assertEqual(cards[4]['bus'], 'bt')
+
     def test_list_endpoints_filters_dualsense(self):
         cards = [{
             'index': 10,
@@ -466,10 +1070,55 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(eps['sources'][1]['is_monitor'])
 
 
+    def test_endpoints_text_fallback_for_old_pactl(self):
+        card_text = (
+            'Card #10\n'
+            '\tName: alsa_card.usb-Sony_DualSense-00\n'
+            '\tDriver: module-alsa-card.c\n'
+            '\tProperties:\n'
+            '\t\tdevice.description = "DualSense"\n')
+        sink_text = (
+            'Sink #20\n'
+            '\tName: alsa_output.usb-Sony_DualSense-00.analog\n'
+            '\tDescription: DualSense sink\n'
+            '\tProperties:\n'
+            '\t\tdevice.description = "DualSense"\n')
+        source_text = (
+            'Source #21\n'
+            '\tName: alsa_input.usb-Sony_DualSense-00.mic\n'
+            '\tDescription: DualSense mic\n'
+            '\tProperties:\n'
+            '\t\tdevice.description = "DualSense"\n'
+            '\t\tdevice.class = "sound"\n')
+
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            if cmd[:2] == ['pactl', '-f']:
+                return 1, '', 'unknown option'
+            if cmd == ['pactl', 'list', 'cards']:
+                return 0, card_text, ''
+            if cmd == ['pactl', 'list', 'sinks']:
+                return 0, sink_text, ''
+            if cmd == ['pactl', 'list', 'sources']:
+                return 0, source_text, ''
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            eps = audio.list_dualsense_endpoints()
+        self.assertEqual([c['name'] for c in eps['cards']],
+                         ['alsa_card.usb-Sony_DualSense-00'])
+        self.assertEqual(eps['sinks'][0]['monitor'],
+                         'alsa_output.usb-Sony_DualSense-00.analog.monitor')
+        self.assertEqual([s['name'] for s in eps['sources']],
+                         ['alsa_input.usb-Sony_DualSense-00.mic'])
+        self.assertFalse(eps['sources'][0]['is_monitor'])
+
+
 class NullSinkHelperTests(unittest.TestCase):
     def test_create_null_sink_replaces_stale_and_returns_node_id(self):
         with mock.patch.object(audio, 'pw_node_id_by_name',
                                side_effect=[55, 77]) as find, \
+                mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                                  return_value=True) as managed, \
                 mock.patch.object(audio, 'destroy_pw_node') as destroy, \
                 mock.patch.object(
                     audio.subprocess, 'run',
@@ -481,6 +1130,8 @@ class NullSinkHelperTests(unittest.TestCase):
             node_id = audio.create_null_sink('ds5-test', description='desc',
                                              channels=2, timeout=0.5)
         self.assertEqual(node_id, 77)
+        managed.assert_called_once_with(
+            'ds5-test', 55, description='desc', timeout=0.5, env=None)
         destroy.assert_called_once_with(55, timeout=0.5, env=None)
         self.assertEqual(find.call_args_list[0],
                          mock.call('ds5-test', timeout=0.5, env=None))
@@ -503,6 +1154,167 @@ class NullSinkHelperTests(unittest.TestCase):
             with self.assertRaises(AudioError):
                 audio.create_null_sink('ds5-test', timeout=0.05)
         destroy.assert_called_once_with(66, timeout=0.05, env=None)
+
+
+    def test_create_null_sink_rejects_foreign_existing_node(self):
+        with mock.patch.object(audio, 'pw_node_id_by_name',
+                               return_value=55), \
+                mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                                  return_value=False) as managed, \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy, \
+                mock.patch.object(audio.subprocess, 'run') as run:
+            with self.assertRaises(AudioError) as cm:
+                audio.create_null_sink('ds5-test', description='desc',
+                                       channels=2, timeout=0.5)
+        self.assertIn('already in use', str(cm.exception))
+        destroy.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(managed.call_count, 1)
+
+    def test_pw_node_is_managed_null_sink_checks_type_and_ownership(self):
+        managed_props = {
+            'node.name': 'ds5-test',
+            'media.class': 'Audio/Sink',
+            'factory.name': 'support.null-audio-sink',
+            'node.description': 'desc',
+            'application.name': 'dualsense-linux',
+        }
+        with mock.patch.object(audio, '_pw_node_props_by_id',
+                               return_value=managed_props):
+            self.assertTrue(audio._pw_node_is_managed_null_sink(
+                'ds5-test', 55, description='desc'))
+        with mock.patch.object(audio, '_pw_node_props_by_id',
+                               return_value={
+                                   'node.name': 'ds5-test',
+                                   'media.class': 'Audio/Sink',
+                                   'factory.name': 'support.null-audio-sink',
+                                   'node.description': 'other'}):
+            self.assertFalse(audio._pw_node_is_managed_null_sink(
+                'ds5-test', 55, description='desc'))
+        with mock.patch.object(audio, '_pw_node_props_by_id',
+                               return_value={
+                                   'node.name': 'ds5-test',
+                                   'media.class': 'Audio/Sink',
+                                   'factory.name': 'support.null-audio-sink',
+                                   'node.description': 'desc',
+                                   'pulse.module.id': '42'}):
+            self.assertFalse(audio._pw_node_is_managed_null_sink(
+                'ds5-test', 55, description='desc'))
+        with mock.patch.object(audio, '_pw_node_props_by_id',
+                               return_value={
+                                   'node.name': 'ds5-test',
+                                   'media.class': 'Stream/Output/Audio',
+                                   'node.description': 'desc'}):
+            self.assertFalse(audio._pw_node_is_managed_null_sink(
+                'ds5-test', 55, description='desc'))
+
+    def test_pw_node_props_by_id_merges_pw_cli_info_when_pw_dump_fails(self):
+        env = {'X': '1'}
+        sparse = {'node.name': 'ds5-test', 'media.class': 'Audio/Sink'}
+        full = {
+            'node.name': 'ds5-test',
+            'media.class': 'Audio/Sink',
+            'factory.name': 'support.null-audio-sink',
+            'application.name': 'dualsense-linux',
+        }
+        with mock.patch.object(audio, '_pw_dump_objects',
+                               return_value=None), \
+                mock.patch.object(audio, '_pw_cli_nodes',
+                                  return_value=[(55, sparse)]) as nodes, \
+                mock.patch.object(audio, '_pw_cli_info_props',
+                                  return_value=full) as info:
+            props = audio._pw_node_props_by_id(55, timeout=1.5, env=env)
+        self.assertEqual(props, full)
+        nodes.assert_called_once_with(timeout=1.5, env=env)
+        info.assert_called_once_with(55, timeout=1.5, env=env)
+        with mock.patch.object(audio, '_pw_node_props_by_id',
+                               return_value=props):
+            self.assertTrue(audio._pw_node_is_managed_null_sink(
+                'ds5-test', 55, description='desc', timeout=1.5, env=env))
+
+    def test_create_null_sink_replaces_managed_stale_via_pw_cli_fallback(self):
+        sparse = {'node.name': 'ds5-test'}
+        full = {
+            'node.name': 'ds5-test',
+            'media.class': 'Audio/Sink',
+            'factory.name': 'support.null-audio-sink',
+            'application.name': 'dualsense-linux',
+        }
+        with mock.patch.object(audio, '_pw_dump_objects',
+                               return_value=None), \
+                mock.patch.object(audio, '_pw_cli_nodes',
+                                  return_value=[(55, sparse)]), \
+                mock.patch.object(audio, '_pw_cli_info_props',
+                                  return_value=full), \
+                mock.patch.object(audio, 'pw_node_id_by_name',
+                                  side_effect=[55, 77]), \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy, \
+                mock.patch.object(
+                    audio.subprocess, 'run',
+                    return_value=mock.Mock(returncode=0, stdout='',
+                                           stderr='')), \
+                mock.patch.object(
+                    audio, '_run_cmd',
+                    return_value=(0, '1\tds5-test\tsink\n', '')):
+            node_id = audio.create_null_sink(
+                'ds5-test', description='desc', channels=2, timeout=0.5)
+        self.assertEqual(node_id, 77)
+        destroy.assert_called_once_with(55, timeout=0.5, env=None)
+
+    def test_pipewire_virtual_sink_close_checks_owned_node_first(self):
+        handle = audio.PipeWireVirtualSink('ds5-mic-dn', 88)
+        with mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                               return_value=False) as managed, \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy:
+            handle.close()
+        managed.assert_called_once_with('ds5-mic-dn', 88)
+        destroy.assert_not_called()
+
+        handle = audio.PipeWireVirtualSink('ds5-mic-dn', 89)
+        with mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                               return_value=True) as managed, \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy:
+            handle.close()
+            handle.close()
+        managed.assert_called_once_with('ds5-mic-dn', 89)
+        destroy.assert_called_once_with(89)
+
+        handle = audio.PipeWireVirtualSink('ds5-mic-dn', 90)
+        with mock.patch.object(
+                audio, '_pw_node_props_by_id',
+                return_value={'node.name': 'other-app',
+                              'media.class': 'Audio/Sink',
+                              'factory.name': 'support.null-audio-sink',
+                              'application.name': 'other'}), \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy:
+            handle.close()
+        destroy.assert_not_called()
+
+    def test_create_null_sink_validates_channels_and_builds_position(self):
+        for bad in (0, 9, -1, 'abc'):
+            with self.subTest(bad=bad):
+                with mock.patch.object(audio, 'pw_node_id_by_name') as find:
+                    with self.assertRaises(AudioError):
+                        audio.create_null_sink('ds5-test', channels=bad)
+                find.assert_not_called()
+
+        cases = {1: 'MONO', 2: 'FL FR', 3: 'FL FR AUX0',
+                 8: 'FL FR AUX0 AUX1 AUX2 AUX3 AUX4 AUX5'}
+        for channels, position in cases.items():
+            with self.subTest(channels=channels):
+                proc = mock.Mock(returncode=0, stdout='', stderr='')
+                with mock.patch.object(audio, 'pw_node_id_by_name',
+                                       side_effect=[None, 77]), \
+                        mock.patch.object(audio.subprocess, 'run',
+                                          return_value=proc) as run, \
+                        mock.patch.object(
+                            audio, '_run_cmd',
+                            return_value=(0, '1\tds5-test\tsink\n', '')):
+                    node_id = audio.create_null_sink(
+                        'ds5-test', channels=str(channels), timeout=0.05)
+                self.assertEqual(node_id, 77)
+                props = run.call_args.args[0][3]
+                self.assertIn(f'audio.position=[{position}]', props)
 
 
 class MicBridgeDegradeTests(unittest.TestCase):
@@ -607,6 +1419,14 @@ class HostEnvTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['env'], {'EXPLICIT': '1'})
 
 
+    def test_run_cmd_requests_replacement_decoding(self):
+        result = mock.Mock(returncode=0, stdout='ok', stderr='')
+        with mock.patch.object(audio.subprocess, 'run',
+                               return_value=result) as run:
+            audio._run_cmd(['tool'])
+        self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
+
+
 class PwCatCapabilityTests(unittest.TestCase):
     def setUp(self):
         self._old_cache = audio._PW_CAT_RAW_SUPPORT
@@ -662,13 +1482,21 @@ def _pw_node(media_class, name, props=None):
 
 
 class CardNodeLookupTests(unittest.TestCase):
-    def _lookup(self, func, card, nodes, rc=0, out=None):
+    def _lookup(self, func, card, nodes, rc=0, out=None,
+                expect_pw_cli=False):
         if out is None:
             out = json.dumps(nodes)
         with mock.patch.object(audio, '_run_cmd',
                                return_value=(rc, out, '')) as run:
             result = func(card)
-        run.assert_called_once_with(['pw-dump'], timeout=5.0)
+        if expect_pw_cli:
+            self.assertEqual(run.call_args_list[0],
+                             mock.call(['pw-dump'], timeout=5.0))
+            self.assertEqual(run.call_args_list[1],
+                             mock.call(['pw-cli', 'ls', 'Node'], timeout=5.0))
+            self.assertEqual(run.call_count, 2)
+        else:
+            run.assert_called_once_with(['pw-dump'], timeout=5.0)
         return result
 
     def test_source_matches_dict_by_path_and_props(self):
@@ -751,9 +1579,36 @@ class CardNodeLookupTests(unittest.TestCase):
         self.assertIsNone(
             self._lookup(audio.find_source_for_card, card, [node]))
         self.assertIsNone(
-            self._lookup(audio.find_source_for_card, card, [], rc=1))
+            self._lookup(audio.find_source_for_card, card, [], rc=1,
+                         expect_pw_cli=True))
         self.assertIsNone(
-            self._lookup(audio.find_source_for_card, card, [], out='not-json'))
+            self._lookup(audio.find_source_for_card, card, [], out='not-json',
+                         expect_pw_cli=True))
+
+    def test_pw_cli_fallback_queries_info_when_ls_props_are_sparse(self):
+        calls = []
+
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            calls.append(list(cmd))
+            if cmd == ['pw-dump']:
+                return 1, '', 'pw-dump failed'
+            if cmd == ['pw-cli', 'ls', 'Node']:
+                return 0, (
+                    '\tid 81, type PipeWire:Interface:Node/3\n'
+                    '\t\tnode.name = "sink.full"\n'
+                    '\t\tmedia.class = "Audio/Sink"\n'), ''
+            if cmd == ['pw-cli', 'info', '81']:
+                return 0, (
+                    '*\tproperties:\n'
+                    '*\t\tapi.alsa.card = "4"\n'
+                    '*\t\tnode.name = "sink.full"\n'
+                    '*\t\tmedia.class = "Audio/Sink"\n'), ''
+            return 1, '', 'unexpected'
+
+        card = {'id': 'Controller', 'index': 4}
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            self.assertEqual(audio.find_sink_for_card(card), 'sink.full')
+        self.assertIn(['pw-cli', 'info', '81'], calls)
 
     def test_strong_card_mismatch_does_not_fall_back_to_shared_name(self):
         # Two DualSense cards share the product name; a node with a strong
@@ -956,6 +1811,206 @@ class PwOutBackendTests(unittest.TestCase):
                 audio.PwOut('dualsense-sink').open()
 
 
+class PwOutStreamInputTests(unittest.TestCase):
+    def test_prefers_unique_stream_id_and_ignores_ambiguous_legacy_streams(self):
+        out = audio.PwOut('dualsense-sink')
+        out.node_name = 'ds5-haptics-123'
+        legacy = [
+            {'index': 1, 'sink': 10,
+             'properties': {'application.name': 'dualsense-linux'}},
+            {'index': 2, 'sink': 10,
+             'properties': {'application.name': 'dualsense-linux'}},
+        ]
+        with mock.patch.object(audio, '_pactl_json_items',
+                               return_value=legacy) as helper:
+            self.assertIsNone(out._stream_input())
+        helper.assert_called_once_with(
+            'sink-inputs', timeout=3.0, env=None)
+
+        mixed = [
+            legacy[0],
+            {'index': 3, 'sink': 10,
+             'properties': {'application.name': 'dualsense-linux',
+                            'media.name': 'ds5-haptics-123'}},
+        ]
+        with mock.patch.object(audio, '_pactl_json_items',
+                               return_value=mixed):
+            item = out._stream_input()
+        self.assertEqual(item['index'], 3)
+
+        pwcat = [
+            legacy[0],
+            {'index': 4, 'sink': 10,
+             'properties': {'node.name': 'ds5-haptics-123'}},
+        ]
+        with mock.patch.object(audio, '_pactl_json_items',
+                               return_value=pwcat):
+            item = out._stream_input()
+        self.assertEqual(item['index'], 4)
+
+    def test_text_fallback_retains_env_and_parses_sink_input_fields(self):
+        out = audio.PwOut('dualsense-sink', env={'CUSTOM_ENV': '1'})
+        out.node_name = 'ds5-haptics-123'
+        calls = []
+
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            calls.append((list(cmd), dict(kwargs)))
+            if cmd[:2] == ['pactl', '-f']:
+                return 1, '', 'unknown option'
+            if cmd == ['pactl', 'list', 'sink-inputs']:
+                return 0, (
+                    'Sink Input #7\n'
+                    '\tClient: 3\n'
+                    '\tSink: 54\n'
+                    '\tProperties:\n'
+                    '\t\tapplication.name = "dualsense-linux"\n'
+                    '\t\tmedia.name = "ds5-haptics-123"\n'), ''
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            item = out._stream_input()
+        self.assertIsNotNone(item)
+        self.assertEqual(item['index'], 7)
+        self.assertEqual(item['sink'], 54)
+        self.assertEqual(item['properties']['media.name'], 'ds5-haptics-123')
+        self.assertTrue(calls)
+        for _cmd, kwargs in calls:
+            self.assertEqual(kwargs.get('env', {}).get('CUSTOM_ENV'), '1')
+
+
+class PwOutWriteTests(unittest.TestCase):
+    class _Proc:
+        def __init__(self, stdin=None, wait_effects=None):
+            self.stdin = stdin
+            self.stdout = None
+            self.returncode = None
+            self._wait_effects = list(wait_effects or [])
+            self.terminated = 0
+            self.killed = 0
+            self.wait_calls = []
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated += 1
+
+        def kill(self):
+            self.killed += 1
+
+        def wait(self, timeout=None):
+            self.wait_calls.append(timeout)
+            if self._wait_effects:
+                effect = self._wait_effects.pop(0)
+                if isinstance(effect, BaseException):
+                    raise effect
+                return effect
+            return self.returncode
+
+    def test_stalled_pipe_write_times_out_and_raises_audio_error(self):
+        rfd, wfd = os.pipe()
+        writer = os.fdopen(wfd, 'wb', buffering=0)
+        os.set_blocking(wfd, False)
+        try:
+            while True:
+                try:
+                    os.write(wfd, b'\x00' * 4096)
+                except BlockingIOError:
+                    break
+            proc = self._Proc(stdin=writer)
+            with mock.patch.object(audio, 'pw_cat_supports_raw',
+                                   return_value=True), \
+                    mock.patch.object(audio.subprocess, 'Popen',
+                                      return_value=proc), \
+                    mock.patch.object(audio.time, 'sleep'):
+                out = audio.PwOut('dualsense-sink')
+                out.WRITE_TIMEOUT = 0.05
+                out.open()
+                start = time.monotonic()
+                with self.assertRaises(AudioError):
+                    out.write_floats(np.zeros((10, 4), dtype=np.float32))
+                elapsed = time.monotonic() - start
+                self.assertGreaterEqual(elapsed, 0.03)
+                self.assertLess(elapsed, 1.0)
+                out.close()
+                with self.assertRaises(AudioError):
+                    out.write_floats(np.zeros((10, 4), dtype=np.float32))
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+
+    def test_short_writes_are_completed_and_stdin_set_nonblocking(self):
+        class ShortWriter:
+            def __init__(self):
+                self.data = bytearray()
+                self.calls = 0
+                self.flushed = 0
+                self.closed = False
+
+            def fileno(self):
+                return 42
+
+            def write(self, payload):
+                self.calls += 1
+                raw = bytes(payload)
+                if not raw:
+                    return 0
+                chunk = raw[:3]
+                self.data.extend(chunk)
+                return len(chunk)
+
+            def flush(self):
+                self.flushed += 1
+
+            def close(self):
+                self.closed = True
+
+        stdin = ShortWriter()
+        proc = self._Proc(stdin=stdin)
+        frames = np.array([
+            [0.0, 0.5, -0.5, 1.0],
+            [-1.0, 0.25, 0.0, -0.25],
+        ], dtype=np.float32)
+        expected = float32_to_s16(frames).tobytes()
+        with mock.patch.object(audio, 'pw_cat_supports_raw',
+                               return_value=True), \
+                mock.patch.object(audio.subprocess, 'Popen',
+                                  return_value=proc), \
+                mock.patch.object(audio.os, 'set_blocking') as set_blocking, \
+                mock.patch.object(audio.time, 'sleep'):
+            out = audio.PwOut('dualsense-sink')
+            out.open()
+            set_blocking.assert_called_once_with(42, False)
+            out.write_floats(frames)
+            self.assertEqual(bytes(stdin.data), expected)
+            self.assertGreater(stdin.calls, 1)
+            self.assertEqual(stdin.flushed, 1)
+            out.close()
+        self.assertTrue(stdin.closed)
+        self.assertEqual(proc.wait_calls, [1.0])
+
+    def test_close_kills_and_waits_after_timeout(self):
+        stdin = mock.Mock()
+        proc = self._Proc(
+            stdin=stdin,
+            wait_effects=[subprocess.TimeoutExpired('pw-cat', 1.0), 0])
+        out = audio.PwOut('dualsense-sink')
+        out._proc = proc
+        out.close()
+        stdin.close.assert_called_once_with()
+        self.assertEqual(proc.terminated, 1)
+        self.assertEqual(proc.killed, 1)
+        self.assertEqual(len(proc.wait_calls), 2)
+        with self.assertRaises(AudioError):
+            out.write_floats(np.zeros((1, 4), dtype=np.float32))
+
+
 class PulseSinkHelpersTests(unittest.TestCase):
     def test_list_pulse_sinks_parses_short_listing(self):
         calls = []
@@ -1019,16 +2074,28 @@ class MonitorPlanTests(unittest.TestCase):
 
     def test_dualsense_target_requires_four_channels(self):
         plan = audio.resolve_monitor_plan(
-            'ds-sink', 'ds-sink', lambda _name: 4)
-        self.assertEqual(plan.target, 'ds-sink')
+            'usb-DualSense-controller', 'usb-DualSense-controller',
+            lambda _name: 4)
+        self.assertEqual(plan.target, 'usb-DualSense-controller')
         self.assertEqual(plan.channels, 4)
         self.assertEqual(plan.channel_map, audio.DEFAULT_4CH_CHANNEL_MAP)
         with self.assertRaises(AudioError):
-            audio.resolve_monitor_plan('ds-sink', 'ds-sink', lambda _n: 2)
+            audio.resolve_monitor_plan(
+                'usb-DualSense-controller', 'usb-DualSense-controller',
+                lambda _n: 2)
         with self.assertRaises(AudioError):
             audio.resolve_monitor_plan(
-                'ds-sink', 'ds-sink',
+                'usb-DualSense-controller', 'usb-DualSense-controller',
                 lambda _n: (_ for _ in ()).throw(RuntimeError('boom')))
+
+    def test_non_dualsense_sink_equal_default_is_captured_as_two_channels(self):
+        for detected in (2, 4, 6):
+            plan = audio.resolve_monitor_plan(
+                'hdmi-sink', 'hdmi-sink', lambda _name: detected)
+            self.assertEqual(plan.target, 'hdmi-sink')
+            self.assertEqual(plan.channels, 2)
+            self.assertIsNone(plan.channel_map)
+            self.assertFalse(plan.is_dualsense)
 
     def test_missing_default_sink_raises(self):
         with self.assertRaises(AudioError):

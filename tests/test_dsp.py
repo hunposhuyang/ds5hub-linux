@@ -1,9 +1,11 @@
+import math
 import time
 import unittest
 
 import numpy as np
 
-from ds5.dsp import HOP, HapticEngine, RATE
+from ds5.dsp import (AutoGain, GRIP_PROFILE, HOP, HapticEngine, NFFT, RATE,
+                     SideAnalyzer)
 
 
 def make_mix(seconds, seed=7):
@@ -80,6 +82,53 @@ class DSPTests(unittest.TestCase):
         b_l, b_r = run_engine(HapticEngine(), left, right)
         self.assertTrue(np.array_equal(a_l, b_l))
         self.assertTrue(np.array_equal(a_r, b_r))
+
+    def test_nonfinite_input_does_not_poison_engine_and_recovers(self):
+        engine = HapticEngine()
+        bad_left = np.full(HOP, np.nan, dtype=np.float32)
+        bad_left[0] = np.inf
+        bad_left[1] = -np.inf
+        bad_right = np.full(HOP, -np.inf, dtype=np.float32)
+        bad_right[2] = np.nan
+        wl, wr = engine.process(bad_left, bad_right)
+        self.assertTrue(np.isfinite(wl).all())
+        self.assertTrue(np.isfinite(wr).all())
+        self.assertIsNotNone(engine.gl.H)
+        self.assertTrue(np.isfinite(engine.gl.H).all())
+        self.assertTrue(np.isfinite(engine.gr.H).all())
+
+        left, right = make_mix(0.8, seed=19)
+        wl, wr = run_engine(engine, left, right)
+        self.assertTrue(np.isfinite(wl).all())
+        self.assertTrue(np.isfinite(wr).all())
+        self.assertGreater(float(np.max(np.abs(wl))), 0.05)
+        self.assertGreater(float(np.max(np.abs(wr))), 0.05)
+
+        zero = np.zeros(HOP, dtype=np.float32)
+        for _ in range(300):
+            wl, wr = engine.process(zero, zero)
+            self.assertTrue(np.isfinite(wl).all())
+            self.assertTrue(np.isfinite(wr).all())
+        self.assertTrue(engine._idle)
+
+    def test_side_analyzer_and_autogain_reject_nonfinite_state(self):
+        sa = SideAnalyzer(GRIP_PROFILE)
+        mag = np.full(NFFT // 2 + 1, np.nan, dtype=np.float64)
+        out = sa.step(mag)
+        self.assertTrue(np.isfinite(out).all())
+        self.assertIsNotNone(sa.H)
+        self.assertTrue(np.isfinite(sa.H).all())
+        out = sa.step(np.full(NFFT // 2 + 1, np.inf, dtype=np.float64))
+        self.assertTrue(np.isfinite(out).all())
+        self.assertTrue(np.isfinite(sa.H).all())
+
+        ag = AutoGain()
+        for bad in (float('nan'), float('inf'), float('-inf')):
+            self.assertTrue(math.isfinite(ag.update(bad)))
+        for _ in range(120):
+            self.assertTrue(math.isfinite(ag.update(-20.0)))
+        self.assertTrue(math.isfinite(ag.gain_db))
+        self.assertTrue(math.isfinite(ag._peak))
 
     def test_realtime_budget(self):
         left, right = make_mix(2.0, seed=47)

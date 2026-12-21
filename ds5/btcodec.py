@@ -265,9 +265,12 @@ class OpusEncoder:
                  vbr: bool = False, signal: int = OPUS_SIGNAL_MUSIC,
                  frame_size: int = OPUS_FRAME_SAMPLES,
                  max_packet_bytes: int = OPUS_PAYLOAD_BYTES):
+        channels = int(channels)
+        if channels != 2:
+            raise ValueError("OpusEncoder only supports stereo (2 channels)")
         self._lib = _load_libopus()
         self.sample_rate = int(sample_rate)
-        self.channels = int(channels)
+        self.channels = channels
         self.bitrate = int(bitrate)
         self.complexity = int(complexity)
         self.vbr = bool(vbr)
@@ -395,9 +398,12 @@ class OpusDecoder:
     """Minimal ctypes wrapper around a 48 kHz stereo Opus decoder."""
 
     def __init__(self, sample_rate: int = OPUS_RATE, channels: int = 2):
+        channels = int(channels)
+        if channels != 2:
+            raise ValueError("OpusDecoder only supports stereo (2 channels)")
         self._lib = _load_libopus()
         self.sample_rate = int(sample_rate)
-        self.channels = int(channels)
+        self.channels = channels
         self._handle = None
         self._closed = False
         err = ctypes.c_int(0)
@@ -424,7 +430,7 @@ class OpusDecoder:
         else:
             in_buf = None
             in_ptr = None
-        out = np.empty((frame_size, 2), dtype=np.float32)
+        out = np.zeros((frame_size, 2), dtype=np.float32)
         ret = self._lib.opus_decode_float(
             self._handle,
             in_ptr,
@@ -436,6 +442,10 @@ class OpusDecoder:
         if ret < 0:
             raise RuntimeError(
                 f"opus_decode_float failed ({ret}): {_opus_error(self._lib, ret)}"
+            )
+        if ret > frame_size:
+            raise RuntimeError(
+                f"opus_decode_float returned {ret} frames, expected <= {frame_size}"
             )
         if ret != frame_size:
             out = out[:ret]

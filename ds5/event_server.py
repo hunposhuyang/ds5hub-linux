@@ -8,6 +8,7 @@ the host engine to consume.
 from __future__ import annotations
 
 import json
+import math
 import os
 import select
 import socket
@@ -292,6 +293,10 @@ class EventServer:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((self._host, self._config_port))
                 sock.listen(max(5, self._max_clients * 2))
+                # Non-blocking accept avoids a select/accept race where a
+                # reset connection leaves accept() blocked forever (and
+                # stop() closing the fd fails to wake it).
+                sock.setblocking(False)
                 bound_port = int(sock.getsockname()[1])
             except Exception as exc:  # bind failure must not escape start()
                 if sock is not None:
@@ -337,9 +342,12 @@ class EventServer:
     def stop(self, timeout: float = 1.5) -> None:
         """Stop the server, close all sessions, and release the port safely."""
         try:
-            tmo = max(0.0, float(timeout))
+            tmo = float(timeout)
         except (TypeError, ValueError):
             tmo = 1.5
+        if not math.isfinite(tmo):
+            tmo = 1.5
+        tmo = max(0.0, tmo)
         with self._lifecycle_lock:
             with self._lock:
                 self._running = False
@@ -429,6 +437,11 @@ class EventServer:
         with self._lock:
             self._errors += 1
 
+    def _record_error(self, msg) -> None:
+        with self._lock:
+            self._errors += 1
+            self._error = str(msg)
+
     @staticmethod
     def _encode_outbound(payload) -> bytes:
         if isinstance(payload, (bytes, bytearray)):
@@ -492,6 +505,8 @@ class EventServer:
                     continue
                 try:
                     conn, _addr = listen.accept()
+                except (BlockingIOError, InterruptedError, socket.timeout):
+                    continue
                 except OSError:
                     if stop_event.is_set():
                         break
@@ -549,8 +564,9 @@ class EventServer:
                     self._clients[sid] = client
                 try:
                     thread.start()
-                except Exception:
-                    self._inc_errors()
+                except Exception as exc:
+                    self._record_error(
+                        f'failed to start client thread {sid}: {exc}')
                     try:
                         conn.close()
                     except OSError:
@@ -571,8 +587,10 @@ class EventServer:
     def _client_entry(self, client: _ClientConn) -> None:
         try:
             self._handle_client(client)
-        except Exception:
-            self._inc_errors()
+        except Exception as exc:
+            self._record_error(
+                f'client session {client.sid} failed: '
+                f'{type(exc).__name__}: {exc}')
         finally:
             try:
                 client.sock.close()
@@ -590,7 +608,10 @@ class EventServer:
             self._inc_errors()
             self._send_error(conn, error_bucket, exc.code, exc.msg, force=True)
             return False
-        if not self._send_payload(conn, make_welcome(sid, self._lease_ms)):
+        if not self._send_payload(
+                conn, make_welcome(sid, self._lease_ms,
+                                   max_clients=self._max_clients,
+                                   max_line=MAX_LINE_BYTES)):
             return False
         return True
 
@@ -680,7 +701,12 @@ class EventServer:
         conn = client.sock
         try:
             conn.settimeout(_POLL_TIMEOUT)
-        except OSError:
+        except (OSError, ValueError) as exc:
+            self._record_error(f'client {sid} socket setup failed: {exc}')
+            try:
+                conn.close()
+            except OSError:
+                pass
             return
 
         error_capacity = max(_MAX_PENDING_ERRORS, self._send_rate_limit_per_s)

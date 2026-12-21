@@ -1,6 +1,7 @@
 """Settings store: a flat JSON dict with defaults, saved under XDG config."""
 import copy
 import json
+import math
 import os
 import tempfile
 import threading
@@ -26,8 +27,64 @@ DEFAULTS = {
     'minimize_to_tray': False,
 }
 
-CONFIG_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'dualsense-linux')
+def _config_dir():
+    raw = os.environ.get('XDG_CONFIG_HOME')
+    if raw and isinstance(raw, str) and os.path.isabs(raw) and '..' not in raw:
+        if not any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in raw):
+            return os.path.join(raw, 'dualsense-linux')
+    return os.path.join(os.path.expanduser('~/.config'), 'dualsense-linux')
+
+
+CONFIG_DIR = _config_dir()
 CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.json')
+
+
+def _reject_json_constant(value):
+    raise ValueError(f'unsupported JSON constant: {value}')
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _sanitize_value(key, value):
+    default = DEFAULTS[key]
+    if key == 'connection':
+        return value if value in ('auto', 'usb', 'bt') else default
+    if key in ('bridge_auto', 'haptics_enabled', 'speaker_enabled',
+               'mic_denoise', 'mic_rnnoise', 'minimize_to_tray'):
+        return value if isinstance(value, bool) else default
+    if key == 'speaker_volume':
+        number = _finite_number(value)
+        if number is None:
+            return default
+        return max(0, min(100, int(round(number))))
+    if key == 'speaker_preamp':
+        number = _finite_number(value)
+        if number is None:
+            return default
+        return max(0, min(7, int(round(number))))
+    if key == 'speaker_output':
+        return value if value in ('扬声器', '耳机') else default
+    if key == 'mic_denoise_strength':
+        number = _finite_number(value)
+        if number is None:
+            return default
+        return max(0.0, min(1.0, number))
+    if key == 'mic_gate_threshold_db':
+        number = _finite_number(value)
+        if number is None:
+            return default
+        return max(-80.0, min(-10.0, number))
+    return default
 
 
 class Config:
@@ -40,12 +97,13 @@ class Config:
     def load(self):
         try:
             with open(self.path, encoding='utf-8') as f:
-                stored = json.load(f)
+                stored = json.load(f, parse_constant=_reject_json_constant)
             if isinstance(stored, dict):
-                for k, v in stored.items():
-                    if k in DEFAULTS:
-                        self.data[k] = v
-        except (OSError, ValueError):
+                with self.lock:
+                    for k, v in stored.items():
+                        if k in DEFAULTS:
+                            self.data[k] = _sanitize_value(k, v)
+        except (OSError, ValueError, RecursionError):
             pass
 
     def save(self):
@@ -57,7 +115,8 @@ class Config:
                 prefix='.dualsense-config-', suffix='.tmp', dir=directory)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                    json.dump(self.data, f, ensure_ascii=False, indent=2,
+                              allow_nan=False)
                 os.replace(tmp, target)
             except BaseException:
                 try:
@@ -72,15 +131,30 @@ class Config:
 
     def set(self, key, value, save=True):
         with self.lock:
+            missing = object()
+            old = self.data.get(key, missing)
             self.data[key] = value
-        if save:
-            self.save()
+            if save:
+                try:
+                    self.save()
+                except BaseException:
+                    if old is missing:
+                        self.data.pop(key, None)
+                    else:
+                        self.data[key] = old
+                    raise
 
     def update(self, values, save=True):
         with self.lock:
+            previous = self.data.copy()
             self.data.update(values)
-        if save:
-            self.save()
+            if save:
+                try:
+                    self.save()
+                except BaseException:
+                    self.data.clear()
+                    self.data.update(previous)
+                    raise
 
     def reset(self):
         """Restore all defaults and persist them atomically."""

@@ -60,11 +60,13 @@ class MicDenoise:
                  threshold_db=-38.0, rnnoise=False):
         self.sample_rate = int(sample_rate)
         self.frame_size = int(frame_size)
-        self.hop_size = int(hop_size) if hop_size is not None else self.frame_size // 2
+        if self.sample_rate <= 0:
+            raise ValueError('sample_rate must be positive')
         if self.frame_size < 8 or self.frame_size % 2:
             raise ValueError('frame_size must be an even number >= 8')
-        if not (0 < self.hop_size <= self.frame_size):
-            raise ValueError('hop_size must be in 1..frame_size')
+        self.hop_size = int(hop_size) if hop_size is not None else self.frame_size // 2
+        if self.hop_size != self.frame_size // 2:
+            raise ValueError('hop_size must equal frame_size // 2 (50% overlap)')
         self._bins = self.frame_size // 2 + 1
         # Periodic Hann analysis/synthesis pair (sqrt-Hann); w^2 sums to 1
         # exactly with 50% overlap, giving perfect OLA reconstruction.
@@ -121,7 +123,12 @@ class MicDenoise:
     # -- public control ----------------------------------------------------
     def set_strength(self, strength):
         with self._lock:
-            s = float(strength)
+            try:
+                s = float(strength)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('strength must be a finite number') from exc
+            if not np.isfinite(s):
+                raise ValueError('strength must be finite')
             if s < 0.0:
                 s = 0.0
             elif s > 1.0:
@@ -212,6 +219,26 @@ class MicDenoise:
         if self._rnnoise is not None:
             return self._rnnoise.error
         return rnnoise_load_error()
+
+    def close(self):
+        """Release native resources (RNNoise state) and reset streaming buffers."""
+        with self._lock:
+            rn = self._rnnoise
+            self._rnnoise = None
+            self._rnnoise_enabled = False
+            if rn is not None:
+                try:
+                    rn.close()
+                except Exception:
+                    pass
+            self._reset_state()
+        return self
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     # -- internal state ----------------------------------------------------
     def _reset_gate_state(self):
@@ -849,6 +876,8 @@ class MicBridge:
         try:
             cap_fd = cap.stdout.fileno()
             os.set_blocking(cap_fd, False)
+            play_fd = play.stdin.fileno()
+            os.set_blocking(play_fd, False)
             in_bytes = bytearray()
             while not stop_event.is_set():
                 if not self._check_children(cap, play, stop_event, generation):
@@ -939,6 +968,10 @@ class MicBridge:
             stop_event = self._stop
         if play is None:
             play = self._play
+        try:
+            os.set_blocking(fd, False)
+        except (AttributeError, OSError):
+            pass
         view = memoryview(data)
         while view:
             if stop_event.is_set():
@@ -949,8 +982,19 @@ class MicBridge:
                     raise BrokenPipeError(f'playback exited rc={rc}')
             try:
                 n = os.write(fd, view)
+            except InterruptedError:
+                continue
             except BlockingIOError:
-                select.select([], [fd], [], 0.05)
+                try:
+                    _ready, writable, _err = select.select([], [fd], [], 0.05)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    if stop_event.is_set():
+                        return
+                    raise
+                if not writable:
+                    continue
                 continue
             if n <= 0:
                 raise BrokenPipeError('playback pipe closed')
@@ -1059,6 +1103,10 @@ class MicBridge:
                 if self._thread is thread:
                     self._thread = None
                 self._active = False
+        try:
+            self.denoise.close()
+        except Exception:
+            pass
 
     def status(self):
         with self._lock:

@@ -302,6 +302,105 @@ class PulseVirtualSinkTests(unittest.TestCase):
                 audio.create_pulse_null_sink('ds5-mic-dn', timeout=0.05)
         self.assertFalse(any(c[:2] == ['pactl', 'unload-module'] for c in calls))
 
+    def test_pipewire_sentinel_owner_module_resolves_from_module_list(self):
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            if cmd[:2] == ['pactl', '-f'] and cmd[-1] == 'sinks':
+                return 0, json.dumps([{
+                    'name': 'ds5-mic-dn',
+                    'owner_module': 4294967295,
+                    'properties': {},
+                }]), ''
+            if cmd == ['pactl', '-f', 'json', 'list', 'modules']:
+                # pipewire-pulse JSON module samples carry no module index.
+                return 0, json.dumps([{
+                    'name': 'module-null-sink',
+                    'argument': 'sink_name=ds5-mic-dn rate=48000 channels=2',
+                }]), ''
+            if cmd == ['pactl', 'list', 'short', 'modules']:
+                return (0, '42\tmodule-null-sink\t'
+                           'sink_name=ds5-mic-dn rate=48000 channels=2\n', '')
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            self.assertEqual(
+                audio._pulse_module_id_for_sink('ds5-mic-dn'), 42)
+
+    def test_pipewire_json_modules_with_index_are_recognized(self):
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            if cmd == ['pactl', '-f', 'json', 'list', 'modules']:
+                return 0, json.dumps([{
+                    'index': 536870916,
+                    'name': 'module-null-sink',
+                    'argument': 'sink_name=ds5-mic-dn channels=2',
+                }]), ''
+            if cmd == ['pactl', 'list', 'short', 'modules']:
+                return 1, '', 'unavailable'
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run):
+            self.assertTrue(audio._pulse_module_is_null_sink(
+                536870916, 'ds5-mic-dn'))
+
+    def test_pipewire_sentinel_stale_sink_is_unloaded_and_replaced(self):
+        state = {'stale': True, 'loaded': False}
+        unloaded = []
+
+        def fake_run(cmd, timeout=3.0, **kwargs):
+            if cmd[:2] == ['pactl', '-f'] and cmd[-1] == 'sinks':
+                if state['stale']:
+                    return 0, json.dumps([{
+                        'name': 'ds5-mic-dn',
+                        'owner_module': 4294967295,
+                        'properties': {},
+                    }]), ''
+                if state['loaded']:
+                    return 0, json.dumps([{
+                        'name': 'ds5-mic-dn',
+                        'owner_module': 99,
+                        'properties': {'pulse.module.id': '99'},
+                    }]), ''
+                return 0, '[]', ''
+            if cmd == ['pactl', '-f', 'json', 'list', 'modules']:
+                return 0, json.dumps([{
+                    'name': 'module-null-sink',
+                    'argument': 'sink_name=ds5-mic-dn channels=2',
+                }]), ''
+            if cmd == ['pactl', 'list', 'short', 'modules']:
+                if state['stale']:
+                    return (0, '42\tmodule-null-sink\t'
+                               'sink_name=ds5-mic-dn channels=2\n', '')
+                if state['loaded']:
+                    return (0, '99\tmodule-null-sink\t'
+                               'sink_name=ds5-mic-dn channels=2\n', '')
+                return 0, '', ''
+            if cmd[:3] == ['pactl', 'load-module', 'module-null-sink']:
+                state['loaded'] = True
+                return 0, '99\n', ''
+            if cmd[:3] == ['pactl', 'unload-module', '42']:
+                state['stale'] = False
+                unloaded.append(42)
+                return 0, '', ''
+            if cmd[:3] == ['pactl', 'unload-module', '99']:
+                state['loaded'] = False
+                unloaded.append(99)
+                return 0, '', ''
+            if cmd[:3] == ['pactl', 'list', 'short']:
+                if state['stale'] and cmd[3] == 'sinks':
+                    return 0, '1\tds5-mic-dn\tPipeWire\n', ''
+                if state['loaded'] and cmd[3] == 'sinks':
+                    return 0, '2\tds5-mic-dn\tPipeWire\n', ''
+                if state['loaded'] and cmd[3] == 'sources':
+                    return 0, '3\tds5-mic-dn.monitor\tPipeWire\n', ''
+                return 0, '', ''
+            return 1, '', 'unexpected'
+
+        with mock.patch.object(audio, '_run_cmd', side_effect=fake_run), \
+                mock.patch.object(audio.time, 'sleep'):
+            handle = audio.create_pulse_null_sink('ds5-mic-dn', timeout=0.5)
+            self.assertEqual(handle.module_id, 99)
+            handle.close()
+        self.assertEqual(unloaded, [42, 99])
+
     def test_text_listing_fallback_when_json_unavailable(self):
         calls = []
 
@@ -377,13 +476,14 @@ class PulseBackendTests(unittest.TestCase):
         tap.channels = 4
         with mock.patch.object(audio, 'MonitorTap', return_value=tap) as ctor, \
                 mock.patch.object(self.backend, 'default_sink',
-                                  return_value='ds-sink'), \
+                                  return_value='usb-DualSense-controller'), \
                 mock.patch.object(self.backend, 'sink_channels',
                                   return_value=4):
-            self.assertIs(self.backend.open_monitor('ds-sink'), tap)
+            self.assertIs(
+                self.backend.open_monitor('usb-DualSense-controller'), tap)
         ctor.assert_called_once_with(
-            source='ds-sink.monitor', channels=4, backend='parec',
-            fallback=False,
+            source='usb-DualSense-controller.monitor', channels=4,
+            backend='parec', fallback=False,
             channel_map='front-left,front-right,rear-left,rear-right')
         tap.start.assert_called_once_with()
 
@@ -445,11 +545,11 @@ class PulseBackendTests(unittest.TestCase):
     def test_open_monitor_refuses_two_channel_downmix_for_dualsense_sink(self):
         with mock.patch.object(audio, 'MonitorTap') as ctor, \
                 mock.patch.object(self.backend, 'default_sink',
-                                  return_value='ds-sink'), \
+                                  return_value='usb-DualSense-controller'), \
                 mock.patch.object(self.backend, 'sink_channels',
                                   return_value=2):
             with self.assertRaises(AudioError) as ctx:
-                self.backend.open_monitor('ds-sink')
+                self.backend.open_monitor('usb-DualSense-controller')
         ctor.assert_not_called()
         self.assertIn('4 声道', str(ctx.exception))
 
@@ -459,11 +559,11 @@ class PulseBackendTests(unittest.TestCase):
         with mock.patch.object(audio, 'MonitorTap',
                                return_value=tap) as ctor, \
                 mock.patch.object(self.backend, 'default_sink',
-                                  return_value='ds-sink'), \
+                                  return_value='usb-DualSense-controller'), \
                 mock.patch.object(self.backend, 'sink_channels',
                                   return_value=4):
             with self.assertRaises(AudioError):
-                self.backend.open_monitor('ds-sink')
+                self.backend.open_monitor('usb-DualSense-controller')
         ctor.assert_called_once()
         tap.start.assert_called_once()
 
@@ -512,6 +612,143 @@ class PulseBackendTests(unittest.TestCase):
                 'ds5-mic-dn', description='desc', channels=2)
         self.assertIs(got, handle)
         create.assert_called_once_with(
+            'ds5-mic-dn', description='desc', channels=2)
+
+    def test_create_virtual_sink_falls_back_to_native_on_recoverable_error(self):
+        recoverable = (
+            audio.PulseNullSinkUnavailable('module-null-sink unavailable'),
+            AudioError('pactl load-module module-null-sink failed (rc=1): '
+                       'unknown module'),
+        )
+        for exc in recoverable:
+            with self.subTest(exc=str(exc)):
+                with mock.patch.object(
+                        audio, 'create_pulse_null_sink',
+                        side_effect=exc), \
+                        mock.patch.object(audio, 'pw_node_id_by_name',
+                                          return_value=None), \
+                        mock.patch.object(audio, 'create_null_sink',
+                                          return_value=88) as create_native, \
+                        mock.patch.object(self.backend, 'default_sink',
+                                          return_value='desk-sink'):
+                    handle = self.backend.create_virtual_sink(
+                        'ds5-mic-dn', description='desc', channels=2)
+                self.assertIsInstance(handle, audio.PipeWireVirtualSink)
+                self.assertEqual(handle.node_id, 88)
+                create_native.assert_called_once_with(
+                    'ds5-mic-dn', description='desc', channels=2)
+
+    def test_create_virtual_sink_native_fallback_failure_reports_both(self):
+        with mock.patch.object(
+                audio, 'create_pulse_null_sink',
+                side_effect=audio.PulseNullSinkUnavailable(
+                    'pulse rejected module-null-sink')), \
+                mock.patch.object(audio, 'pw_node_id_by_name',
+                                  return_value=None), \
+                mock.patch.object(audio, 'create_null_sink',
+                                  side_effect=AudioError('native failed')), \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='desk-sink'):
+            with self.assertRaises(AudioError) as ctx:
+                self.backend.create_virtual_sink('ds5-mic-dn')
+        message = str(ctx.exception)
+        self.assertIn('pulse rejected module-null-sink', message)
+        self.assertIn('native failed', message)
+
+    def test_create_virtual_sink_safety_error_never_falls_back(self):
+        errors = (
+            AudioError('virtual sink name ds5-mic-dn is already used by '
+                       'another module'),
+            RuntimeError('unexpected pulse failure'),
+        )
+        for exc in errors:
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(
+                        audio, 'create_pulse_null_sink',
+                        side_effect=exc), \
+                        mock.patch.object(audio, 'create_null_sink') as native:
+                    with self.assertRaises(type(exc)):
+                        self.backend.create_virtual_sink('ds5-mic-dn')
+                native.assert_not_called()
+
+    def test_create_virtual_sink_pulse_unsafe_recoverable_subclass_no_fallback(
+            self):
+        errors = (
+            audio.PulseNullSinkUnavailable(
+                'pactl load-module module-null-sink failed (rc=1): '
+                'Permission denied'),
+            audio.PulseNullSinkUnavailable(
+                'pactl load-module module-null-sink failed (rc=1): '
+                'Access denied'),
+            audio.PulseNullSinkUnavailable(
+                'virtual sink name ds5-mic-dn is already in use'),
+        )
+        for exc in errors:
+            with self.subTest(exc=str(exc)):
+                with mock.patch.object(
+                        audio, 'create_pulse_null_sink',
+                        side_effect=exc), \
+                        mock.patch.object(audio, 'create_null_sink') as native:
+                    with self.assertRaises(audio.AudioError):
+                        self.backend.create_virtual_sink('ds5-mic-dn')
+                native.assert_not_called()
+
+    def test_create_virtual_sink_validates_name_and_channels(self):
+        cases = (
+            ('bad name', 2),
+            ('..', 2),
+            ('ds5-mic-dn', 0),
+            ('ds5-mic-dn', 9),
+            ('ds5-mic-dn', 'abc'),
+        )
+        for name, channels in cases:
+            with self.subTest(name=name, channels=channels):
+                with mock.patch.object(
+                        audio, 'create_pulse_null_sink') as pulse, \
+                        mock.patch.object(audio, 'create_null_sink') as native:
+                    with self.assertRaises(AudioError):
+                        self.backend.create_virtual_sink(name, channels=channels)
+                pulse.assert_not_called()
+                native.assert_not_called()
+
+    def test_create_virtual_sink_blocks_foreign_node_before_native_fallback(self):
+        with mock.patch.object(
+                audio, 'create_pulse_null_sink',
+                side_effect=audio.PulseNullSinkUnavailable(
+                    'module-null-sink unavailable')), \
+                mock.patch.object(audio, 'pw_node_id_by_name',
+                                  return_value=55), \
+                mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                                  return_value=False) as managed, \
+                mock.patch.object(audio, 'create_null_sink') as native, \
+                mock.patch.object(audio, 'destroy_pw_node') as destroy, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='desk-sink'):
+            with self.assertRaises(AudioError) as ctx:
+                self.backend.create_virtual_sink(
+                    'ds5-mic-dn', description='desc', channels=2)
+        self.assertIn('already in use', str(ctx.exception))
+        managed.assert_called_once()
+        native.assert_not_called()
+        destroy.assert_not_called()
+
+    def test_create_virtual_sink_allows_replacing_managed_native_sink(self):
+        with mock.patch.object(
+                audio, 'create_pulse_null_sink',
+                side_effect=audio.PulseNullSinkUnavailable(
+                    'module-null-sink unavailable')), \
+                mock.patch.object(audio, 'pw_node_id_by_name',
+                                  return_value=55), \
+                mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                                  return_value=True), \
+                mock.patch.object(audio, 'create_null_sink',
+                                  return_value=88) as native, \
+                mock.patch.object(self.backend, 'default_sink',
+                                  return_value='desk-sink'):
+            handle = self.backend.create_virtual_sink(
+                'ds5-mic-dn', description='desc', channels=2)
+        self.assertEqual(handle.node_id, 88)
+        native.assert_called_once_with(
             'ds5-mic-dn', description='desc', channels=2)
 
     def test_create_virtual_sink_restores_default_sink_after_null_switch(self):
@@ -639,6 +876,8 @@ class PipeWireBackendTests(unittest.TestCase):
     def test_create_virtual_sink_skips_pulse_confirmation(self):
         backend = self._backend()
         with mock.patch.object(audio, 'create_null_sink', return_value=88) as create, \
+                mock.patch.object(audio, '_pw_node_is_managed_null_sink',
+                                  return_value=True) as managed, \
                 mock.patch.object(audio, 'destroy_pw_node') as destroy:
             handle = backend.create_virtual_sink(
                 'ds5-mic-dn', description='desc', channels=2)
@@ -649,6 +888,7 @@ class PipeWireBackendTests(unittest.TestCase):
                 confirm_sink=False)
             handle.close()
             handle.close()
+        managed.assert_called_once_with('ds5-mic-dn', 88)
         destroy.assert_called_once_with(88)
 
     def test_create_virtual_sink_restores_default_sink_after_native_switch(self):

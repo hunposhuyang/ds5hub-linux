@@ -52,6 +52,15 @@ class AutoGain:
         self._gain = 1.0
 
     def update(self, level_db):
+        try:
+            level_db = float(level_db)
+        except (TypeError, ValueError):
+            return self._gain
+        if not math.isfinite(level_db):
+            return self._gain
+        if not math.isfinite(self.gain_db) or not math.isfinite(self._gain):
+            self.gain_db = 0.0
+            self._gain = 1.0
         if level_db > -90:
             self.hist.append(level_db)
             self._buf[self._idx] = level_db
@@ -63,9 +72,15 @@ class AutoGain:
             return self._gain
         if self._dirty >= 8 or self._peak <= -90.0:
             view = self._buf[:self._count] if self._count < self._maxlen else self._buf
-            self._peak = float(np.percentile(view, 97.5))
+            peak = float(np.percentile(view, 97.5))
+            if math.isfinite(peak):
+                self._peak = peak
+            elif not math.isfinite(self._peak):
+                self._peak = -90.0
             self._dirty = 0
         want = max(-self.max_cut, min(self.max_boost, self.target - self._peak))
+        if not math.isfinite(want):
+            return self._gain
         if abs(want - self.gain_db) < 1e-9:
             return self._gain
         step = self.rise * HOP / RATE
@@ -138,6 +153,15 @@ class SideAnalyzer:
         return (self.H is None or float(np.max(self.H)) < 1e-9) and self.enhance < 1e-7 and self.lock == 0
 
     def step(self, mag, P=None, is_zero=False):
+        mag = np.asarray(mag)
+        if mag.size and not np.all(np.isfinite(mag)):
+            mag = np.nan_to_num(mag, nan=0.0, posinf=0.0, neginf=0.0)
+        if P is not None:
+            P = np.asarray(P)
+            if P.size and not np.all(np.isfinite(P)):
+                P = np.nan_to_num(P, nan=0.0, posinf=0.0, neginf=0.0)
+        if self.H is not None and not np.all(np.isfinite(self.H)):
+            self.H = np.zeros_like(mag, dtype=np.float64)
         if is_zero and self.settled():
             if self.H is None:
                 self.H = np.zeros_like(mag, dtype=np.float64)
@@ -166,8 +190,16 @@ class SideAnalyzer:
             perc = mag * mask
             # onset (spectral flux, 1.5-11 kHz) -> short accent
             logm = np.log1p(mag[self.flux_lo:self.flux_hi] * 100)
+            if not np.all(np.isfinite(logm)):
+                logm = np.nan_to_num(logm, nan=0.0, posinf=0.0, neginf=0.0)
             flux = float(np.sum(np.maximum(0, logm - self.prev_log))) if self.prev_log is not None else 0.0
+            if not math.isfinite(flux):
+                flux = 0.0
             self.prev_log = logm
+        if not math.isfinite(flux):
+            flux = 0.0
+        if not math.isfinite(self.enhance):
+            self.enhance = 0.0
         self.flux_hist.append(flux)
         self.enhance *= self._enhance_decay
         if self.lock > 0:
@@ -206,13 +238,36 @@ class BandMapper:
         out = np.empty(len(self.bands), dtype=np.float64)
         for i, ((a, b), (lo, hi, thr, gdb, rel_ms, car)) in enumerate(zip(self.idx, self.bands)):
             sl = spec[a:b]
-            rms = math.sqrt(float(np.dot(sl, sl)) / (b - a)) * gain
+            if not np.all(np.isfinite(sl)):
+                sl = np.nan_to_num(sl, nan=0.0, posinf=0.0, neginf=0.0)
+            energy = float(np.dot(sl, sl))
+            rms = math.sqrt(max(0.0, energy) / (b - a)) * gain
+            if not math.isfinite(rms):
+                rms = 0.0
             level = 20.0 * math.log10(rms if rms > 1e-9 else 1e-9)
             over = level - thr
             target = 0.0 if over <= 0 else min(1.0, 10 ** ((over + gdb - 30) / 20))
-            self.env[i] = target if target > self.env[i] else max(target, self.env[i] * self.rel[i])
-            out[i] = self.env[i]
+            if not math.isfinite(target):
+                target = 0.0
+            env = target if target > self.env[i] else max(target, self.env[i] * self.rel[i])
+            if not math.isfinite(env):
+                env = 0.0
+            self.env[i] = env
+            out[i] = env
         return out
+
+
+def _sanitize_audio_block(block):
+    """Clean non-finite samples and clamp audio to [-1, 1] without mutating."""
+    arr = np.asarray(block)
+    if arr.size == 0:
+        return arr
+    if np.all(np.isfinite(arr)):
+        if float(np.min(arr)) >= -1.0 and float(np.max(arr)) <= 1.0:
+            return arr
+        return np.clip(arr, -1.0, 1.0)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.clip(arr, -1.0, 1.0)
 
 
 class HapticEngine:
@@ -248,6 +303,8 @@ class HapticEngine:
                 and float(np.max(np.abs(self.prev_amp_r))) < 1e-6)
 
     def process(self, left, right):
+        left = _sanitize_audio_block(left)
+        right = _sanitize_audio_block(right)
         n = len(left)
         if n:
             hi_l, lo_l = float(left.max()), float(left.min())
