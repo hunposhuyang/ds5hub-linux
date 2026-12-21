@@ -1,0 +1,1600 @@
+"""Pure-logic UI tests using a minimal fake gi toolkit (no real GTK)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+
+class FakeGlibError(Exception):
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
+class FakeActionRow:
+    def __init__(self, title=None, subtitle=None, **kwargs):
+        self.title = title
+        self.subtitle = subtitle
+        self.suffixes = []
+        self.markup_updates = []
+        self.active_widget = None
+
+    def set_title_lines(self, *_args):
+        pass
+
+    def set_subtitle_lines(self, *_args):
+        pass
+
+    def add_suffix(self, widget):
+        self.suffixes.append(widget)
+
+    def set_activatable_widget(self, widget):
+        self.active_widget = widget
+
+    def set_subtitle(self, text):
+        self.subtitle = text
+
+    def set_use_markup(self, value):
+        self.markup_updates.append(value)
+
+
+class FakeSwitch:
+    def __init__(self):
+        self._active = False
+        self.handlers = []
+
+    def set_valign(self, _value):
+        pass
+
+    def set_active(self, value):
+        value = bool(value)
+        if value == self._active:
+            return
+        self._active = value
+        for callback in list(self.handlers):
+            callback(self, None)
+
+    def get_active(self):
+        return self._active
+
+    def connect(self, signal, callback):
+        if signal == 'notify::active':
+            self.handlers.append(callback)
+
+
+class FakeButton:
+    def __init__(self, label=None):
+        self.label = label
+        self.handlers = {}
+        self.sensitive = True
+        self.visible = True
+
+    def set_valign(self, _value):
+        pass
+
+    def set_focus_on_click(self, _value):
+        pass
+
+    def set_tooltip_text(self, _value):
+        pass
+
+    def connect(self, signal, callback):
+        self.handlers.setdefault(signal, []).append(callback)
+
+    def set_sensitive(self, value):
+        self.sensitive = bool(value)
+
+    def get_sensitive(self):
+        return self.sensitive
+
+    def set_visible(self, value):
+        self.visible = bool(value)
+
+    def click(self):
+        for callback in list(self.handlers.get('clicked', [])):
+            callback(self)
+
+
+class FakeScale:
+    def __init__(self, lo=0, hi=100, step=1):
+        self.lo = lo
+        self.hi = hi
+        self.step = step
+        self.value = float(lo)
+        self.handlers = {}
+
+    @classmethod
+    def new_with_range(cls, _orientation, lo, hi, step):
+        return cls(lo, hi, step)
+
+    def set_hexpand(self, _value):
+        pass
+
+    def set_valign(self, _value):
+        pass
+
+    def set_size_request(self, *_args):
+        pass
+
+    def set_digits(self, _value):
+        pass
+
+    def set_draw_value(self, _value):
+        pass
+
+    def set_value(self, value):
+        value = float(value)
+        if value == self.value:
+            return
+        self.value = value
+        for callback in list(self.handlers.get('value-changed', [])):
+            callback(self)
+
+    def get_value(self):
+        return self.value
+
+    def connect(self, signal, callback):
+        self.handlers.setdefault(signal, []).append(callback)
+
+
+class FakeEntry:
+    def __init__(self):
+        self.text = ''
+        self.handlers = {}
+        self.controller = None
+
+    def set_width_chars(self, _value):
+        pass
+
+    def set_max_width_chars(self, _value):
+        pass
+
+    def set_alignment(self, _value):
+        pass
+
+    def set_valign(self, _value):
+        pass
+
+    def set_tooltip_text(self, _value):
+        pass
+
+    def set_text(self, text):
+        self.text = str(text)
+
+    def get_text(self):
+        return self.text
+
+    def connect(self, signal, callback):
+        self.handlers.setdefault(signal, []).append(callback)
+
+    def add_controller(self, controller):
+        self.controller = controller
+
+    def activate(self):
+        for callback in list(self.handlers.get('activate', [])):
+            callback(self)
+
+    def leave(self):
+        if self.controller is not None:
+            self.controller.leave()
+
+
+class FakeEventControllerFocus:
+    def __init__(self):
+        self.leave_callbacks = []
+
+    def connect(self, signal, callback):
+        if signal == 'leave':
+            self.leave_callbacks.append(callback)
+
+    def leave(self):
+        for callback in list(self.leave_callbacks):
+            callback(self)
+
+
+class FakeLabel:
+    def __init__(self, label=None):
+        self.label = label
+        self.css_classes = []
+
+    def add_css_class(self, name):
+        self.css_classes.append(name)
+
+    def set_valign(self, _value):
+        pass
+
+
+class FakeBox:
+    def __init__(self, orientation=None, spacing=0):
+        self.orientation = orientation
+        self.spacing = spacing
+        self.children = []
+
+    def set_valign(self, _value):
+        pass
+
+    def append(self, widget):
+        self.children.append(widget)
+
+
+class FakeMessageDialogButton:
+    def __init__(self, label=None):
+        self.label = label
+        self.css_classes = []
+
+    def add_css_class(self, name):
+        self.css_classes.append(name)
+
+
+class FakeGtkMessageDialog:
+    """Only the real Gtk.MessageDialog API (no Adw.ResponseAppearance)."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.buttons = []
+        self.button_widgets = []
+        self.signals = {}
+        self.presented = False
+        self.closed = False
+        self.default_response = None
+        dialogs = getattr(type(self), 'dialogs', None)
+        if dialogs is not None:
+            dialogs.append(self)
+
+    def add_button(self, label, response_id):
+        self.buttons.append((label, response_id))
+        widget = FakeMessageDialogButton(label)
+        self.button_widgets.append(widget)
+        return widget
+
+    def set_default_response(self, response_id):
+        self.default_response = response_id
+
+    def connect(self, signal, callback):
+        self.signals.setdefault(signal, []).append(callback)
+
+    def present(self):
+        self.presented = True
+
+    def close(self):
+        self.closed = True
+
+    def respond(self, response_id):
+        for callback in list(self.signals.get('response', [])):
+            callback(self, response_id)
+
+
+class FakeAdwMessageDialog:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.responses = []
+        self.appearances = {}
+        self.signals = {}
+        self.presented = False
+        self.closed = False
+        self.default_response = None
+        self.close_response = None
+
+    def add_response(self, response_id, label):
+        self.responses.append((response_id, label))
+
+    def set_response_appearance(self, response_id, appearance):
+        self.appearances[response_id] = appearance
+
+    def set_default_response(self, response_id):
+        self.default_response = response_id
+
+    def set_close_response(self, response_id):
+        self.close_response = response_id
+
+    def connect(self, signal, callback):
+        self.signals.setdefault(signal, []).append(callback)
+
+    def present(self):
+        self.presented = True
+
+    def close(self):
+        self.closed = True
+
+
+class FakeApplicationBase:
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        self.quit_calls = 0
+        self.base_shutdown_calls = 0
+
+    def quit(self):
+        self.quit_calls += 1
+
+    @classmethod
+    def do_shutdown(cls, app):
+        app.base_shutdown_calls += 1
+
+
+class FakeWindowBase:
+    def __init__(self, *args, **kwargs):
+        pass
+
+
+class FakeGlib:
+    Variant = type('Variant', (), {'__init__': lambda self, *a, **k: None})
+    Error = FakeGlibError
+    PRIORITY_DEFAULT = 0
+
+    def __init__(self):
+        self.idle_calls = []
+        self.timeouts = []
+        self.removed_sources = []
+        self.markup_escape_calls = []
+        self.quark_calls = []
+        self._next_id = 100
+
+    def _next(self):
+        self._next_id += 1
+        return self._next_id
+
+    def idle_add(self, callback, *args):
+        self.idle_calls.append((callback, args))
+        return self._next()
+
+    def timeout_add(self, msec, callback):
+        source_id = self._next()
+        self.timeouts.append((source_id, msec, callback))
+        return source_id
+
+    def source_remove(self, source_id):
+        self.removed_sources.append(source_id)
+        return True
+
+    def unix_signal_add(self, priority, signum, callback):
+        return self._next()
+
+    def markup_escape_text(self, text):
+        self.markup_escape_calls.append(text)
+        return (str(text).replace('&', '&amp;').replace('<', '&lt;')
+                .replace('>', '&gt;'))
+
+    def quark_from_string(self, text):
+        self.quark_calls.append(text)
+        return 152 if text == 'g-dbus-error-quark' else 0
+
+
+class FakeGtk:
+    def __init__(self):
+        self.Orientation = types.SimpleNamespace(HORIZONTAL=0)
+        self.Align = types.SimpleNamespace(CENTER=0)
+        self.ButtonsType = types.SimpleNamespace(NONE=0)
+        self.ResponseType = types.SimpleNamespace(
+            OK=-5, CANCEL=-6, CLOSE=-7, DELETE_EVENT=-4)
+        self.message_dialogs = []
+        dialog_cls = type('FakeGtkMessageDialog', (FakeGtkMessageDialog,), {
+            'dialogs': self.message_dialogs})
+        self.MessageDialog = dialog_cls
+        self.Switch = FakeSwitch
+        self.Button = FakeButton
+        self.Scale = FakeScale
+        self.Entry = FakeEntry
+        self.Label = FakeLabel
+        self.Box = FakeBox
+        self.EventControllerFocus = FakeEventControllerFocus
+
+
+class FakeConfig:
+    def __init__(self, **values):
+        self.data = dict(values)
+        self.calls = []
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def set(self, key, value, save=True):
+        self.calls.append((key, value, bool(save)))
+        self.data[key] = value
+
+    def reset(self):
+        self.data.clear()
+        self.calls.append(('__reset__', None, True))
+
+
+class FakeThread:
+    instances = []
+
+    def __init__(self, target=None, daemon=None, name=None):
+        self.target = target
+        self.daemon = daemon
+        self.name = name
+        self.started = False
+        self.joined = False
+        self.alive = False
+        FakeThread.instances.append(self)
+
+    def start(self):
+        self.started = True
+        self.alive = True
+
+    def run(self):
+        self.started = True
+        self.alive = True
+        try:
+            self.target()
+        finally:
+            self.alive = False
+
+    def join(self, timeout=None):
+        self.joined = True
+        self.alive = False
+
+    def is_alive(self):
+        return self.alive
+
+
+class FakeGILayer(unittest.TestCase):
+    adw_message_dialog = False
+
+    def setUp(self):
+        self._saved = {name: sys.modules.get(name)
+                       for name in ('gi', 'gi.repository', 'ui.app',
+                                    'ui.tray')}
+        self.glib = FakeGlib()
+        self.gtk = FakeGtk()
+        adw = types.SimpleNamespace(
+            Application=FakeApplicationBase,
+            ApplicationWindow=FakeWindowBase,
+            ActionRow=FakeActionRow)
+        if self.adw_message_dialog:
+            adw.MessageDialog = FakeAdwMessageDialog
+            adw.ResponseAppearance = types.SimpleNamespace(
+                DESTRUCTIVE='destructive', SUGGESTED='suggested')
+        self.adw = adw
+        fake_repo = types.ModuleType('gi.repository')
+        fake_repo.Adw = adw
+        fake_repo.Gtk = self.gtk
+        fake_repo.GdkPixbuf = types.SimpleNamespace()
+        fake_repo.GLib = self.glib
+        fake_repo.Gio = types.SimpleNamespace(
+            DBusSignalFlags=types.SimpleNamespace(NONE=0),
+            DBusCallFlags=types.SimpleNamespace(NONE=0),
+            DBusError=types.SimpleNamespace(
+                UNKNOWN_PROPERTY=43, UNKNOWN_METHOD=41,
+                UNKNOWN_INTERFACE=42, UNKNOWN_OBJECT=44,
+                NOT_SUPPORTED=45, NO_REPLY=4))
+        fake_gi = types.ModuleType('gi')
+        fake_gi.require_version = lambda *args, **kwargs: None
+        fake_gi.repository = fake_repo
+        for name in ('ui.app', 'ui.tray'):
+            sys.modules.pop(name, None)
+        sys.modules['gi'] = fake_gi
+        sys.modules['gi.repository'] = fake_repo
+        import ui.app as app_mod
+        import ui.tray as tray_mod
+        self.app_mod = app_mod
+        self.tray_mod = tray_mod
+        FakeThread.instances = []
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if value is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = value
+
+    def _new_app(self, engine=None):
+        with mock.patch.object(self.app_mod, 'Config',
+                               return_value=FakeConfig()), \
+                mock.patch.object(self.app_mod, 'Engine',
+                                  return_value=engine or mock.Mock()):
+            return self.app_mod.App()
+
+
+class AppDialogFallbackTests(FakeGILayer):
+    adw_message_dialog = False
+
+    def test_adw_dialog_fallback_uses_gtk_path(self):
+        seen = []
+        dialog = self.app_mod._present_message_dialog(
+            'parent', '标题', '正文',
+            (('cancel', '取消', None),
+             ('go', '执行', 'DESTRUCTIVE')),
+            default_response='go', close_response='cancel',
+            on_response=lambda dlg, response: seen.append(response))
+        self.assertIsNotNone(dialog)
+        self.assertEqual(len(self.gtk.message_dialogs), 1)
+        self.assertEqual(dialog.kwargs['transient_for'], 'parent')
+        self.assertTrue(dialog.kwargs['modal'])
+        self.assertEqual(dialog.kwargs['text'], '标题')
+        self.assertEqual(dialog.kwargs['secondary_text'], '正文')
+        self.assertEqual(dialog.buttons, [('取消', 1), ('执行', 2)])
+        self.assertEqual(dialog.default_response, 2)
+        self.assertFalse(hasattr(dialog, 'set_response_appearance'))
+        self.assertFalse(hasattr(dialog, 'set_close_response'))
+        self.assertIn('destructive-action',
+                      dialog.button_widgets[1].css_classes)
+        self.assertNotIn('destructive-action',
+                         dialog.button_widgets[0].css_classes)
+        self.assertTrue(dialog.presented)
+        dialog.respond(2)
+        self.assertEqual(seen, ['go'])
+        self.assertTrue(dialog.closed)
+
+    def test_gtk_fallback_maps_close_responses_to_close_response(self):
+        seen = []
+        dialog = self.app_mod._present_message_dialog(
+            'parent', '标题', '正文',
+            (('cancel', '取消', None),
+             ('configure', '立即配置', 'SUGGESTED')),
+            default_response='configure', close_response='later',
+            on_response=lambda dlg, response: seen.append(response))
+        self.assertIsNotNone(dialog)
+        self.assertIn('suggested-action', dialog.button_widgets[1].css_classes)
+        # Real Gtk.ResponseType.DELETE_EVENT/CLOSE, Escape-like CANCEL and an
+        # arbitrary unknown response all map to close_response.
+        for code in (self.gtk.ResponseType.DELETE_EVENT,
+                     self.gtk.ResponseType.CLOSE,
+                     self.gtk.ResponseType.CANCEL,
+                     999):
+            dialog.closed = False
+            dialog.respond(code)
+            self.assertTrue(dialog.closed)
+        self.assertEqual(seen, ['later', 'later', 'later', 'later'])
+        dialog.respond(1)
+        self.assertEqual(seen[-1], 'cancel')
+        dialog.respond(2)
+        self.assertEqual(seen[-1], 'configure')
+
+        cancel_seen = []
+        cancel_dialog = self.app_mod._present_message_dialog(
+            'parent', '卸载系统权限？', '正文',
+            (('cancel', '取消', None), ('uninstall', '卸载', 'DESTRUCTIVE')),
+            default_response='cancel', close_response='cancel',
+            on_response=lambda dlg, response: cancel_seen.append(response))
+        cancel_dialog.respond(self.gtk.ResponseType.DELETE_EVENT)
+        self.assertEqual(cancel_seen, ['cancel'])
+
+    def test_app_dialogs_work_without_adw_message_dialog(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        dialog = app._present_result_dialog('标题', '正文')
+        self.assertIs(app._setup_result_dialog, dialog)
+        self.assertEqual(dialog.kwargs['text'], '标题')
+        self.assertEqual(dialog.buttons, [('好的', 1)])
+        self.assertTrue(dialog.presented)
+
+        callback = mock.Mock()
+        stub = types.SimpleNamespace(
+            _confirm_dialog=None, _on_uninstall_response=callback)
+        self.app_mod.MainWindow._on_uninstall_permissions(stub)
+        self.assertIs(stub._confirm_dialog,
+                      self.gtk.message_dialogs[-1])
+        self.assertEqual(
+            [label for label, _rid in stub._confirm_dialog.buttons],
+            ['取消', '卸载'])
+
+    def test_setup_prompt_dialog_fallback(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'should_offer_setup_prompt',
+                return_value=True):
+            self.assertFalse(app._maybe_prompt_system_setup())
+        dialog = app._setup_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.kwargs['text'], '需要配置系统权限')
+        self.assertEqual(
+            [label for label, _rid in dialog.buttons],
+            ['稍后', '立即配置'])
+        self.assertTrue(dialog.presented)
+
+
+class SwitchSyncTests(FakeGILayer):
+    def test_duplicate_config_switches_stay_in_sync(self):
+        config = FakeConfig(speaker_enabled=True)
+        registry = {}
+        row1 = self.app_mod._switch_row(
+            '扬声器', 'desc', config, 'speaker_enabled', registry=registry)
+        row2 = self.app_mod._switch_row(
+            '扬声器2', 'desc', config, 'speaker_enabled', registry=registry)
+        sw1 = row1.suffixes[0]
+        sw2 = row2.suffixes[0]
+        self.assertTrue(sw1.get_active())
+        self.assertTrue(sw2.get_active())
+        sw1.set_active(False)
+        self.assertFalse(sw2.get_active())
+        self.assertFalse(config.get('speaker_enabled'))
+        save_calls = [c for c in config.calls if c[0] == 'speaker_enabled']
+        self.assertEqual(len(save_calls), 1)
+        sw2.set_active(True)
+        self.assertTrue(sw1.get_active())
+        self.assertTrue(config.get('speaker_enabled'))
+
+        other = self.app_mod._switch_row(
+            '其他', 'desc', config, 'mic_denoise', registry=registry)
+        other.suffixes[0].set_active(False)
+        self.assertTrue(sw1.get_active())
+
+
+class NumericDebounceTests(FakeGILayer):
+    def _make_row(self, config, on_change, flush_calls):
+        row = self.app_mod._numeric_row(
+            '音量', 'desc', config, 'speaker_volume', 0, 100, 1,
+            on_change=on_change, flush_callbacks=flush_calls)
+        box = row.suffixes[0]
+        return box.children[0], box.children[1], box.children[2], box.children[3]
+
+    def test_scale_drag_debounces_save_and_apply(self):
+        config = FakeConfig(speaker_volume=50)
+        on_change = mock.Mock()
+        flush_calls = []
+        minus, scale, plus, entry = self._make_row(
+            config, on_change, flush_calls)
+        self.assertEqual(len(flush_calls), 1)
+        self.assertEqual(config.calls, [])
+
+        scale.set_value(60)
+        scale.set_value(70)
+        self.assertEqual(
+            config.calls,
+            [('speaker_volume', 60, False),
+             ('speaker_volume', 70, False)])
+        self.assertFalse(on_change.called)
+        self.assertEqual(len(self.glib.timeouts), 1)
+        source_id, msec, callback = self.glib.timeouts[0]
+        self.assertGreaterEqual(msec, 200)
+        self.assertLessEqual(msec, 300)
+        # Repeating the drag does not schedule duplicate timers.
+        scale.set_value(75)
+        self.assertEqual(len(self.glib.timeouts), 1)
+        callback()
+        self.assertEqual(config.calls[-1], ('speaker_volume', 75, True))
+        self.assertEqual(on_change.call_count, 1)
+        self.assertEqual(entry.get_text(), '75')
+
+    def test_flush_pending_persists_on_close_without_duplicate_apply(self):
+        config = FakeConfig(speaker_volume=50)
+        on_change = mock.Mock()
+        flush_calls = []
+        _minus, scale, plus, _entry = self._make_row(
+            config, on_change, flush_calls)
+        scale.set_value(80)
+        self.assertFalse(on_change.called)
+        flush_calls[0]()
+        self.assertIn(self.glib.timeouts[0][0], self.glib.removed_sources)
+        self.assertEqual(config.calls[-1], ('speaker_volume', 80, True))
+        self.assertEqual(on_change.call_count, 1)
+        saves = [c for c in config.calls if c[2]]
+        self.assertEqual(len(saves), 1)
+        # Flushing again is idempotent.
+        flush_calls[0]()
+        self.assertEqual(on_change.call_count, 1)
+        self.assertEqual(len([c for c in config.calls if c[2]]), 1)
+
+        # Dragging away and back to the persisted value causes no write/apply.
+        scale.set_value(90)
+        scale.set_value(80)
+        callback = self.glib.timeouts[-1][2]
+        callback()
+        self.assertEqual(on_change.call_count, 1)
+        self.assertEqual(len([c for c in config.calls if c[2]]), 1)
+
+        # A discrete button click applies immediately.
+        plus.click()
+        self.assertEqual(config.calls[-1], ('speaker_volume', 81, True))
+        self.assertEqual(on_change.call_count, 2)
+
+
+class MarkupTests(FakeGILayer):
+    def test_dynamic_subtitle_escapes_or_disables_markup(self):
+        plain = types.SimpleNamespace(subtitle='')
+        plain.set_subtitle = lambda text: setattr(plain, 'subtitle', text)
+        self.app_mod._set_row_subtitle(plain, '坏 <b>&数据</b>')
+        self.assertEqual(plain.subtitle, '坏 &lt;b&gt;&amp;数据&lt;/b&gt;')
+        self.assertTrue(self.glib.markup_escape_calls)
+
+        row = FakeActionRow()
+        self.app_mod._set_row_subtitle(row, '坏 <b>&数据</b>')
+        self.assertEqual(row.subtitle, '坏 <b>&数据</b>')
+        self.assertEqual(row.markup_updates, [False])
+
+    def test_update_status_uses_safe_subtitle_updates(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.lbl_dev = FakeActionRow()
+        win.lbl_batt = FakeActionRow()
+        win.lbl_audio = FakeActionRow()
+        win.lbl_sink = FakeActionRow()
+        win.lbl_bridge = FakeActionRow()
+        win.lbl_mic = FakeActionRow()
+        win.btn_sink = FakeButton()
+        win.config = FakeConfig(haptics_enabled=True)
+        win.engine = types.SimpleNamespace(
+            link=None,
+            status={
+                'audio': True,
+                'monitor': False,
+                'monitor_error': 'bad <x> & y',
+                'haptics': False,
+                'error': 'err <z> & q',
+                'mic': False,
+                'mic_error': '<boom>&',
+            })
+        self.assertTrue(win._update_status())
+        self.assertIn('bad <x> & y', win.lbl_audio.subtitle)
+        self.assertEqual(win.lbl_mic.subtitle, '停止 · 错误: <boom>&')
+        for row in (win.lbl_dev, win.lbl_batt, win.lbl_audio,
+                    win.lbl_sink, win.lbl_bridge, win.lbl_mic):
+            self.assertIn(False, row.markup_updates)
+
+
+class AsyncAndShutdownTests(FakeGILayer):
+    def test_engine_start_runs_in_background_after_activate_and_uninstall(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        app.win = mock.Mock()
+        app._desktop_integrated = True
+        app._setup_prompt_checked = True
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'is_appimage', return_value=False):
+            app.do_activate()
+        self.assertFalse(engine.start.called)
+        self.assertEqual(len(FakeThread.instances), 1)
+        first_thread = FakeThread.instances[0]
+        self.assertTrue(first_thread.daemon)
+        self.assertTrue(first_thread.started)
+        first_thread.run()
+        self.assertTrue(engine.start.called)
+        self.assertTrue(self.glib.idle_calls)
+        # Dispatch the start worker completion before requesting a restart.
+        # Without this the old in-progress flag turned the assertion below
+        # into a false positive that reused the stale FakeThread.
+        callback, args = self.glib.idle_calls[-1]
+        self.assertFalse(callback(*args))
+        self.assertFalse(app._engine_start_in_progress)
+
+        engine.start.reset_mock()
+        app._uninstall_in_progress = True
+        with mock.patch.object(
+                self.app_mod.appimage, 'mark_prompted'), \
+                mock.patch.object(app, '_show_privileged_result'), \
+                mock.patch.object(
+                    self.app_mod.threading, 'Thread', FakeThread):
+            app._on_uninstall_finished(True, 'ok')
+        self.assertFalse(engine.start.called)
+        self.assertEqual(len(FakeThread.instances), 2)
+        start_thread = FakeThread.instances[1]
+        self.assertIsNot(start_thread, first_thread)
+        self.assertTrue(start_thread.started)
+        start_thread.run()
+        self.assertTrue(engine.start.called)
+
+    def test_engine_restart_pending_when_requested_during_start(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        app.win = mock.Mock()
+        app._desktop_integrated = True
+        app._setup_prompt_checked = True
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'is_appimage', return_value=False):
+            app.do_activate()
+        first_thread = FakeThread.instances[0]
+        first_thread.run()
+        self.assertTrue(engine.start.called)
+        first_idle = self.glib.idle_calls[-1]
+
+        # An uninstall finishing request arrives before the first start
+        # completion idle callback is dispatched.
+        engine.start.reset_mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'mark_prompted'), \
+                mock.patch.object(app, '_show_privileged_result'), \
+                mock.patch.object(
+                    self.app_mod.threading, 'Thread', FakeThread):
+            app._on_uninstall_finished(True, 'ok')
+        self.assertTrue(app._engine_restart_pending)
+        self.assertEqual(len(FakeThread.instances), 1)
+        self.assertFalse(engine.start.called)
+
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread):
+            callback, args = first_idle
+            self.assertFalse(callback(*args))
+            self.assertFalse(app._engine_restart_pending)
+            self.assertEqual(len(FakeThread.instances), 2)
+            second_thread = FakeThread.instances[1]
+            self.assertIsNot(second_thread, first_thread)
+            self.assertTrue(second_thread.started)
+            second_thread.run()
+        self.assertTrue(engine.start.called)
+
+    def test_quit_signal_forces_exit_during_privileged_operation(self):
+        app = self._new_app()
+        win = mock.Mock()
+        app.win = win
+        app._uninstall_in_progress = True
+        app._show_operation_in_progress_dialog = mock.Mock()
+        self.assertTrue(app._on_quit_signal())
+        self.assertTrue(app._quitting)
+        win.close.assert_called_once_with()
+        self.assertFalse(app._show_operation_in_progress_dialog.called)
+
+    def test_uninstall_waits_for_background_sink_switch(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.engine = engine
+        win.btn_sink = FakeButton()
+        win._sink_switch_in_progress = False
+        win._sink_switch_thread = None
+        win._update_status = mock.Mock()
+        win.get_application = lambda: app
+        app.win = win
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread):
+            win._on_switch_default_sink()
+            sink_thread = FakeThread.instances[0]
+            self.assertTrue(sink_thread.alive)
+            events = []
+            engine.stop.side_effect = (
+                lambda: events.append(('stop', sink_thread.joined)))
+            with mock.patch.object(
+                    self.app_mod.appimage, 'run_uninstall_system',
+                    return_value=(True, 'ok')), \
+                    mock.patch.object(
+                        self.app_mod.appimage, 'mark_prompted'), \
+                    mock.patch.object(app, '_show_privileged_result'):
+                app._start_uninstall_system()
+                uninstall_thread = FakeThread.instances[1]
+                self.assertIsNot(uninstall_thread, sink_thread)
+                uninstall_thread.run()
+        self.assertTrue(sink_thread.joined)
+        self.assertEqual(events, [('stop', True)])
+
+    def test_initial_start_during_uninstall_skips_and_restarts_after(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        app.win = mock.Mock()
+        app._desktop_integrated = True
+        app._setup_prompt_checked = True
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'is_appimage', return_value=False):
+            app.do_activate()
+        start_thread = FakeThread.instances[0]
+        with mock.patch.object(
+                self.app_mod.appimage, 'run_uninstall_system',
+                return_value=(True, 'ok')), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'mark_prompted'), \
+                mock.patch.object(app, '_show_privileged_result'), \
+                mock.patch.object(
+                    self.app_mod.threading, 'Thread', FakeThread):
+            app._start_uninstall_system()
+            self.assertTrue(app._uninstall_in_progress)
+            self.assertTrue(app._engine_start_cancelled)
+            uninstall_thread = FakeThread.instances[1]
+            self.assertIsNot(uninstall_thread, start_thread)
+            uninstall_thread.run()
+            self.assertTrue(engine.stop.called)
+            start_thread.run()
+            self.assertFalse(engine.start.called)
+
+            callbacks = list(self.glib.idle_calls)
+            finished_cb, finished_args = callbacks[0]
+            started_cb, started_args = callbacks[1]
+            self.assertEqual(finished_cb.__name__, '_on_uninstall_finished')
+            self.assertEqual(started_cb.__name__, '_on_engine_started')
+            self.assertFalse(finished_cb(*finished_args))
+            self.assertTrue(app._engine_restart_pending)
+            self.assertEqual(len(FakeThread.instances), 2)
+            self.assertFalse(engine.start.called)
+
+            self.assertFalse(started_cb(*started_args))
+            self.assertFalse(app._engine_restart_pending)
+            self.assertEqual(len(FakeThread.instances), 3)
+            new_thread = FakeThread.instances[2]
+            self.assertIsNot(new_thread, start_thread)
+            self.assertTrue(new_thread.started)
+            new_thread.run()
+            self.assertTrue(engine.start.called)
+
+    def test_sink_switch_runs_in_background_and_disables_button(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.engine = mock.Mock()
+        win.btn_sink = FakeButton()
+        win._sink_switch_in_progress = False
+        win._sink_switch_thread = None
+        win._update_status = mock.Mock()
+        win.get_application = lambda: types.SimpleNamespace(_quitting=False)
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread):
+            win._on_switch_default_sink()
+            self.assertTrue(win._sink_switch_in_progress)
+            self.assertFalse(win.btn_sink.get_sensitive())
+            self.assertFalse(win.engine.switch_default_sink.called)
+            win._on_switch_default_sink()
+            self.assertEqual(len(FakeThread.instances), 1)
+            thread = FakeThread.instances[0]
+            self.assertTrue(thread.daemon)
+            thread.run()
+        self.assertTrue(win.engine.switch_default_sink.called)
+        callback, args = self.glib.idle_calls[-1]
+        self.assertFalse(callback(*args))
+        self.assertFalse(win._sink_switch_in_progress)
+        self.assertTrue(win.btn_sink.get_sensitive())
+        self.assertTrue(win._update_status.called)
+
+    def test_close_request_uses_pending_tray_and_blocks_privileged_op(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.config = FakeConfig(minimize_to_tray=True)
+        win.tray = types.SimpleNamespace(available=False, pending=True)
+        win.set_visible = mock.Mock()
+        win._flush_callbacks = []
+        app = types.SimpleNamespace(
+            _quitting=False,
+            _privileged_operation_active=lambda: False)
+        win.get_application = lambda: app
+        self.assertTrue(win._on_close_request())
+        win.set_visible.assert_called_once_with(False)
+
+        # No pending registration and no tray: close is not blocked.
+        win.tray = types.SimpleNamespace(available=False, pending=False)
+        self.assertFalse(win._on_close_request())
+
+        win.config = FakeConfig(minimize_to_tray=False)
+        dialog = mock.Mock()
+        app._privileged_operation_active = lambda: True
+        app._show_operation_in_progress_dialog = dialog
+        self.assertTrue(win._on_close_request())
+        self.assertTrue(dialog.called)
+
+    def test_request_quit_blocked_during_privileged_operation(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        app._uninstall_in_progress = True
+        app._show_operation_in_progress_dialog = mock.Mock()
+        app._request_quit()
+        self.assertFalse(app._quitting)
+        self.assertFalse(app.win.close.called)
+        self.assertTrue(app._show_operation_in_progress_dialog.called)
+        app._uninstall_in_progress = False
+        app._request_quit()
+        self.assertTrue(app._quitting)
+        self.assertTrue(app.win.close.called)
+
+    def test_shutdown_flushes_ui_waits_for_privileged_thread_then_stops(self):
+        events = []
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        app.win = mock.Mock()
+        app.win.flush_pending_values.side_effect = (
+            lambda: events.append('flush'))
+        app.tray = mock.Mock()
+
+        class PrivThread:
+            joined = False
+            timeout = 'unset'
+
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                self.joined = True
+                self.timeout = timeout
+                events.append('join')
+
+        thread = PrivThread()
+        app._privileged_thread = thread
+        engine.stop.side_effect = (
+            lambda: events.append(('stop', thread.joined)))
+        app.do_shutdown()
+        self.assertEqual(events[:3], ['flush', 'join', ('stop', True)])
+        self.assertTrue(app.win.flush_pending_values.called)
+        self.assertTrue(app.win.wait_for_background_ops.called)
+        self.assertTrue(app.tray.close.called)
+        self.assertEqual(app.base_shutdown_calls, 1)
+        self.assertIsNotNone(thread.timeout)
+        self.assertGreater(thread.timeout, 0)
+        self.assertLessEqual(thread.timeout, 5)
+
+    def test_stop_engine_joins_start_thread_before_stop(self):
+        events = []
+        app = self._new_app()
+        app.engine.stop.side_effect = lambda: events.append('stop')
+
+        class StartThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                events.append('join')
+
+        app._engine_start_thread = StartThread()
+        app._stop_engine()
+        self.assertEqual(events, ['join', 'stop'])
+
+    def test_shutdown_cancels_stuck_privileged_thread_and_rejoins(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        app.tray = mock.Mock()
+        joins = []
+
+        class StuckThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                joins.append(timeout)
+
+        app._privileged_thread = StuckThread()
+        cancel = mock.Mock(return_value=True)
+        with mock.patch.object(
+                self.app_mod.appimage, 'cancel_active_setup',
+                cancel, create=True):
+            app.do_shutdown()
+        cancel.assert_called_once_with()
+        self.assertEqual(len(joins), 2)
+        self.assertEqual(
+            joins[0], self.app_mod.PRIVILEGED_SHUTDOWN_JOIN_TIMEOUT)
+        self.assertGreater(joins[1], 0)
+        self.assertLessEqual(
+            joins[1], self.app_mod.PRIVILEGED_CANCEL_JOIN_TIMEOUT)
+        self.assertTrue(app.engine.stop.called)
+        self.assertEqual(app.base_shutdown_calls, 1)
+
+    def test_shutdown_tolerates_missing_or_failing_cancel_interface(self):
+        for mode in ('missing', 'failing'):
+            app = self._new_app()
+            app.win = mock.Mock()
+            app.tray = mock.Mock()
+            joins = []
+
+            class StuckThread:
+                def is_alive(self):
+                    return True
+
+                def join(self, timeout=None):
+                    joins.append(timeout)
+
+            app._privileged_thread = StuckThread()
+            if mode == 'missing':
+                context = mock.patch.object(
+                    self.app_mod, 'appimage', types.SimpleNamespace())
+            else:
+                context = mock.patch.object(
+                    self.app_mod.appimage, 'cancel_active_setup',
+                    side_effect=RuntimeError('cancel boom'), create=True)
+            with context:
+                app.do_shutdown()
+            self.assertEqual(len(joins), 1)
+            self.assertTrue(app.engine.stop.called)
+            self.assertEqual(app.base_shutdown_calls, 1)
+
+    def test_shutdown_bounds_engine_start_thread_and_background_wait(self):
+        app = self._new_app()
+        app.tray = mock.Mock()
+        joins = []
+        waits = []
+
+        class StartThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                joins.append(timeout)
+
+        class Win:
+            def flush_pending_values(self):
+                pass
+
+            def wait_for_background_ops(self, timeout=None):
+                waits.append(timeout)
+
+        app.win = Win()
+        app._engine_start_thread = StartThread()
+        app.do_shutdown()
+        self.assertEqual(len(joins), 1)
+        self.assertIsNotNone(joins[0])
+        self.assertGreater(joins[0], 0)
+        self.assertLessEqual(joins[0], self.app_mod.SHUTDOWN_WAIT_BUDGET)
+        self.assertEqual(len(waits), 1)
+        self.assertIsNotNone(waits[0])
+        self.assertGreaterEqual(waits[0], 0)
+        self.assertLessEqual(waits[0], self.app_mod.SHUTDOWN_WAIT_BUDGET)
+        self.assertTrue(app.engine.stop.called)
+        self.assertEqual(app.base_shutdown_calls, 1)
+
+    def test_stop_engine_default_waits_without_timeout(self):
+        app = self._new_app()
+        joins = []
+        waits = []
+
+        class StartThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                joins.append(timeout)
+
+        class Win:
+            def wait_for_background_ops(self, timeout=None):
+                waits.append(timeout)
+
+        app.win = Win()
+        app._engine_start_thread = StartThread()
+        app._stop_engine()
+        self.assertEqual(joins, [None])
+        self.assertEqual(waits, [None])
+        self.assertTrue(app.engine.stop.called)
+
+    def test_stop_engine_shared_timeout_budget(self):
+        app = self._new_app()
+        joins = []
+        waits = []
+
+        class StartThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                joins.append(timeout)
+
+        class Win:
+            def wait_for_background_ops(self, timeout=None):
+                waits.append(timeout)
+
+        app.win = Win()
+        app._engine_start_thread = StartThread()
+        with mock.patch.object(
+                self.app_mod.time, 'monotonic',
+                side_effect=[100.0, 100.0, 101.2]):
+            app._stop_engine(timeout=2.0)
+        self.assertAlmostEqual(joins[0], 2.0)
+        self.assertAlmostEqual(waits[0], 0.8)
+        self.assertTrue(app.engine.stop.called)
+
+    def test_engine_start_thread_failure_resets_flags_and_allows_retry(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    FakeThread, 'start', side_effect=RuntimeError('no threads')):
+            self.assertFalse(app._start_engine_async())
+            self.assertFalse(app._engine_start_in_progress)
+            self.assertIsNone(app._engine_start_thread)
+            self.assertFalse(app._engine_restart_pending)
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread):
+            self.assertTrue(app._start_engine_async())
+            self.assertTrue(app._engine_start_in_progress)
+            thread = FakeThread.instances[-1]
+            self.assertTrue(thread.started)
+            thread.run()
+            cb, args = self.glib.idle_calls[-1]
+            self.assertFalse(cb(*args))
+            self.assertTrue(engine.start.called)
+            self.assertFalse(app._engine_start_in_progress)
+
+    def test_setup_thread_failure_resets_flags_and_allows_retry(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    FakeThread, 'start', side_effect=RuntimeError('no threads')):
+            app._start_setup_root()
+            self.assertFalse(app._setup_in_progress)
+            self.assertIsNone(app._privileged_thread)
+        dialog = app._setup_result_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.kwargs.get('text'), '系统权限配置失败')
+        self.assertIn(
+            '无法启动系统权限配置',
+            dialog.kwargs.get('secondary_text', ''))
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'run_setup_root',
+                    return_value=(True, 'ok')), \
+                mock.patch.object(self.app_mod.appimage, 'mark_prompted'):
+            app._start_setup_root()
+            self.assertTrue(app._setup_in_progress)
+            thread = FakeThread.instances[-1]
+            self.assertTrue(thread.started)
+            thread.run()
+            cb, args = self.glib.idle_calls[-1]
+            self.assertEqual(cb.__name__, '_on_setup_finished')
+            self.assertFalse(cb(*args))
+            self.assertFalse(app._setup_in_progress)
+
+    def test_uninstall_thread_failure_resets_flags_and_allows_retry(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    FakeThread, 'start', side_effect=RuntimeError('no threads')):
+            app._start_uninstall_system()
+            self.assertFalse(app._uninstall_in_progress)
+            self.assertFalse(app._engine_start_cancelled)
+            self.assertIsNone(app._privileged_thread)
+        dialog = app._setup_result_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.kwargs.get('text'), '系统权限卸载失败')
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'run_uninstall_system',
+                    return_value=(True, 'ok')), \
+                mock.patch.object(self.app_mod.appimage, 'mark_prompted'), \
+                mock.patch.object(app, '_show_privileged_result'):
+            app._start_uninstall_system()
+            self.assertTrue(app._uninstall_in_progress)
+            thread = FakeThread.instances[-1]
+            self.assertTrue(thread.started)
+            thread.run()
+            cb, args = self.glib.idle_calls[-1]
+            self.assertEqual(cb.__name__, '_on_uninstall_finished')
+            self.assertFalse(cb(*args))
+            self.assertFalse(app._uninstall_in_progress)
+
+    def test_sink_switch_thread_failure_restores_button_and_allows_retry(self):
+        app = self._new_app()
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.engine = mock.Mock()
+        win.btn_sink = FakeButton()
+        win._sink_switch_in_progress = False
+        win._sink_switch_thread = None
+        win._update_status = mock.Mock()
+        win.get_application = lambda: app
+        app.win = win
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    FakeThread, 'start', side_effect=RuntimeError('no threads')):
+            win._on_switch_default_sink()
+            self.assertFalse(win._sink_switch_in_progress)
+            self.assertIsNone(win._sink_switch_thread)
+            self.assertTrue(win.btn_sink.get_sensitive())
+            self.assertFalse(win.engine.switch_default_sink.called)
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread):
+            win._on_switch_default_sink()
+            self.assertTrue(win._sink_switch_in_progress)
+            self.assertFalse(win.btn_sink.get_sensitive())
+            thread = FakeThread.instances[-1]
+            self.assertTrue(thread.started)
+            thread.run()
+        self.assertTrue(win.engine.switch_default_sink.called)
+        cb, args = self.glib.idle_calls[-1]
+        self.assertFalse(cb(*args))
+        self.assertFalse(win._sink_switch_in_progress)
+        self.assertTrue(win.btn_sink.get_sensitive())
+
+    def test_diagnostics_thread_failure_resets_loading_and_allows_retry(self):
+        self._new_app()
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win._diag_loading = False
+        win._diag_refresh_pending = False
+        win._diag_report = None
+        win._diag_summary = None
+        win._diag_error = None
+        win.row_diag_driver = mock.Mock()
+        win.row_diag_deps = mock.Mock()
+        win.row_diag_perm = mock.Mock()
+        win.btn_diag_detail = FakeButton()
+        win.btn_diag_refresh = FakeButton()
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    FakeThread, 'start', side_effect=RuntimeError('no threads')):
+            win._refresh_diagnostics()
+        self.assertFalse(win._diag_loading)
+        self.assertIn('no threads', win._diag_error or '')
+        self.assertTrue(win.btn_diag_refresh.get_sensitive())
+        self.assertFalse(win.btn_diag_detail.get_sensitive())
+        with mock.patch.object(
+                self.app_mod.threading, 'Thread', FakeThread), \
+                mock.patch.object(
+                    self.app_mod.diagnostics, 'collect_diagnostics',
+                    return_value=({'ok': True}, {'status': 'ok'})):
+            win._refresh_diagnostics()
+            self.assertTrue(win._diag_loading)
+            thread = FakeThread.instances[-1]
+            thread.run()
+            cb, args = self.glib.idle_calls[-1]
+            cb(*args)
+        self.assertFalse(win._diag_loading)
+        self.assertEqual(win._diag_report, {'ok': True})
+
+
+class TrayLogicTests(FakeGILayer):
+    WATCHER = 'org.kde.StatusNotifierWatcher'
+
+    def _bare_tray(self):
+        tray = object.__new__(self.tray_mod.TrayIcon)
+        tray._closed = False
+        tray._owned = True
+        tray._watchers = {self.WATCHER}
+        tray._registered = set()
+        tray._host_ok = {self.WATCHER: True}
+        tray._host_signal_ids = []
+        tray._bus = None
+        tray._owner_id = 1
+        tray._bus_name = 'org.kde.StatusNotifierItem-1-1'
+        tray._registrations_in_flight = set()
+        tray._retry_sources = {}
+        tray._retry_attempts = {}
+        tray._failed_watchers = set()
+        tray._name_lost = False
+        tray._on_show = mock.Mock()
+        tray.available = False
+        return tray
+
+    def test_query_host_registered_only_falls_back_for_unsupported(self):
+        class Result:
+            def __init__(self, value):
+                self.value = value
+
+            def get_child_value(self, _idx):
+                return types.SimpleNamespace(
+                    get_variant=lambda: types.SimpleNamespace(
+                        get_boolean=lambda: self.value))
+
+        class Bus:
+            def __init__(self):
+                self.value = True
+                self.error = None
+
+            def call_sync(self, *args, **kwargs):
+                if self.error is not None:
+                    raise self.error
+                return Result(self.value)
+
+        tray = self._bare_tray()
+        bus = Bus()
+        tray._bus = bus
+        self.assertTrue(tray._query_host_registered(self.WATCHER))
+        bus.value = False
+        self.assertFalse(tray._query_host_registered(self.WATCHER))
+        bus.error = self.glib.Error(
+            'GDBus.Error:org.freedesktop.DBus.Error.UnknownProperty: no')
+        self.assertTrue(tray._query_host_registered(self.WATCHER))
+        bus.error = self.glib.Error(
+            'GDBus.Error:org.freedesktop.DBus.Error.NoReply: timed out')
+        self.assertFalse(tray._query_host_registered(self.WATCHER))
+
+    def test_registration_retries_with_backoff_and_clears_pending(self):
+        class Bus:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, *args):
+                self.calls.append(args)
+
+        class Conn:
+            def __init__(self, error=None):
+                self.error = error
+
+            def call_finish(self, _result):
+                if self.error is not None:
+                    raise self.error
+
+        tray = self._bare_tray()
+        bus = Bus()
+        tray._bus = bus
+        scheduled = []
+        removed = []
+
+        def fake_timeout(ms, callback):
+            source_id = 900 + len(scheduled)
+            scheduled.append((source_id, ms, callback))
+            return source_id
+
+        with mock.patch.object(
+                self.tray_mod, '_glib_timeout_add',
+                side_effect=fake_timeout), \
+                mock.patch.object(
+                    self.tray_mod, '_glib_source_remove',
+                    side_effect=removed.append):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                tray._on_registered(
+                    Conn(self.glib.Error('permission denied')),
+                    object(), self.WATCHER)
+            self.assertIn('register with', stderr.getvalue())
+            self.assertEqual(len(scheduled), 1)
+            self.assertEqual(scheduled[0][1], 1000)
+            self.assertTrue(tray.pending)
+
+            retry_cb = scheduled[0][2]
+            retry_cb()
+            self.assertEqual(len(bus.calls), 1)
+            self.assertTrue(tray.pending)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                tray._on_registered(
+                    Conn(self.glib.Error('permission denied')),
+                    object(), self.WATCHER)
+            self.assertEqual(len(scheduled), 2)
+            self.assertEqual(scheduled[1][1], 2000)
+            scheduled[1][2]()
+            self.assertEqual(len(bus.calls), 2)
+
+            tray._on_registered(Conn(), object(), self.WATCHER)
+            self.assertIn(self.WATCHER, tray._registered)
+            self.assertTrue(tray.available)
+            self.assertFalse(tray.pending)
+
+            # A success that arrives while a retry timer is still pending
+            # cancels that timer instead of leaking it.
+            tray._registered.clear()
+            tray._update_available()
+            with contextlib.redirect_stderr(io.StringIO()):
+                tray._on_registered(
+                    Conn(self.glib.Error('permission denied')),
+                    object(), self.WATCHER)
+            self.assertEqual(len(scheduled), 3)
+            self.assertTrue(tray.pending)
+            tray._on_registered(Conn(), object(), self.WATCHER)
+            self.assertIn(scheduled[2][0], removed)
+            self.assertFalse(tray.pending)
+
+    def test_pending_tracks_ownership_and_startup_registration_race(self):
+        tray = self._bare_tray()
+        tray._owned = False
+        tray._watchers = set()
+        tray._registered = set()
+        tray._host_ok = {}
+        tray._owner_id = 55
+        tray._name_lost = False
+        self.assertTrue(tray.pending)
+        tray._name_lost = True
+        self.assertFalse(tray.pending)
+        tray._name_lost = False
+        tray._owned = True
+        tray._watchers = {self.WATCHER}
+        tray._host_ok = {self.WATCHER: True}
+        self.assertTrue(tray.pending)
+        tray._registered = {self.WATCHER}
+        self.assertFalse(tray.pending)
+        tray._closed = True
+        self.assertFalse(tray.pending)
+
+    def _exhaust_registration(self):
+        class Bus:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, *args):
+                self.calls.append(args)
+
+        class Conn:
+            def __init__(self, error):
+                self.error = error
+
+            def call_finish(self, _result):
+                raise self.error
+
+        tray = self._bare_tray()
+        bus = Bus()
+        tray._bus = bus
+        scheduled = []
+        delays = []
+
+        def fake_timeout(ms, callback):
+            source_id = 900 + len(delays)
+            scheduled.append((source_id, ms, callback))
+            delays.append(ms)
+            return source_id
+
+        with mock.patch.object(
+                self.tray_mod, '_glib_timeout_add',
+                side_effect=fake_timeout), \
+                mock.patch.object(
+                    self.tray_mod, '_glib_source_remove',
+                    side_effect=lambda _sid: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            tray._on_registered(
+                Conn(self.glib.Error('permission denied')),
+                object(), self.WATCHER)
+            while scheduled:
+                _source_id, _ms, callback = scheduled.pop(0)
+                callback()
+                tray._on_registered(
+                    Conn(self.glib.Error('permission denied')),
+                    object(), self.WATCHER)
+        return tray, delays, bus
+
+    def test_registration_retries_exhaust_to_failed_and_restore_window(self):
+        tray, delays, bus = self._exhaust_registration()
+        self.assertEqual(
+            len(delays), self.tray_mod.MAX_REGISTRATION_RETRIES)
+        self.assertEqual(delays[0], 1000)
+        self.assertEqual(delays[-1], 30000)
+        self.assertEqual(
+            len(bus.calls), self.tray_mod.MAX_REGISTRATION_RETRIES)
+        self.assertFalse(tray.available)
+        self.assertFalse(tray.pending)
+        self.assertTrue(tray.failed)
+        self.assertIn(self.WATCHER, tray._failed_watchers)
+        tray._on_show.assert_called_once_with()
+
+    def test_close_request_after_tray_failure_does_not_hide(self):
+        tray, _delays, _bus = self._exhaust_registration()
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.config = FakeConfig(minimize_to_tray=True)
+        win.tray = tray
+        win.set_visible = mock.Mock()
+        win._flush_callbacks = []
+        win.get_application = lambda: types.SimpleNamespace(
+            _quitting=False, _privileged_operation_active=lambda: False)
+        self.assertFalse(win._on_close_request())
+        win.set_visible.assert_not_called()
+
+    def test_name_lost_restores_window(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        tray = self._bare_tray()
+        tray._registered = {self.WATCHER}
+        tray._update_available()
+        self.assertTrue(tray.available)
+        tray._on_show = app._show_window
+        tray._on_name_lost(None, 'name')
+        self.assertFalse(tray.available)
+        self.assertFalse(tray.pending)
+        self.assertTrue(tray.failed)
+        app.win.set_visible.assert_called_once_with(True)
+        app.win.present.assert_called_once_with()
+        # Late callbacks on a closed tray must not re-show the window.
+        tray._closed = True
+        tray._on_name_lost(None, 'name')
+        self.assertEqual(app.win.set_visible.call_count, 1)
+
+    def test_dbus_unsupported_error_uses_real_quark_domain(self):
+        class FakeDBusError(Exception):
+            def __init__(self, matched, message=''):
+                super().__init__(message)
+                self.message = message
+                self.matched = set(matched)
+                self.calls = []
+
+            def matches(self, domain, code):
+                self.calls.append((domain, code))
+                return (domain, code) in self.matched
+
+        unsupported = FakeDBusError({(152, 43)}, 'no such property')
+        self.assertTrue(
+            self.tray_mod._dbus_error_is_unsupported(unsupported))
+        self.assertIn('g-dbus-error-quark', self.glib.quark_calls)
+        self.assertIn((152, 43), unsupported.calls)
+        self.assertTrue(all(
+            domain != self.tray_mod.Gio.DBusError
+            for domain, _code in unsupported.calls))
+
+        transient = FakeDBusError(set(), 'message timed out')
+        self.assertFalse(
+            self.tray_mod._dbus_error_is_unsupported(transient))
+        self.assertTrue(transient.calls)
+
+        fallback = self.glib.Error(
+            'GDBus.Error:org.freedesktop.DBus.Error.UnknownProperty: no')
+        self.assertTrue(
+            self.tray_mod._dbus_error_is_unsupported(fallback))
+
+
+if __name__ == '__main__':
+    unittest.main()
