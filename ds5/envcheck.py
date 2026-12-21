@@ -3,7 +3,7 @@
 This module intentionally uses only the Python standard library so it can be
 run both from a source checkout and by the AppImage AppRun with ``python -s``:
 
-    python3 -m ds5.envcheck [--mode auto|source|appimage] [--json]
+    python3 -m ds5.envcheck [--mode auto|source|appimage|appdir] [--json]
 
 It never installs packages or changes the system.  Missing items are reported
 with distro-specific install commands that the user can run manually.
@@ -15,16 +15,19 @@ import ctypes.util
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from .audio_probe import probe_audio
+from .audio_probe import host_env, probe_audio
 
 MIN_PYTHON = (3, 10)
 SUPPORTED_ARCHES = ('x86_64', 'aarch64')
+BUNDLE_MODES = ('appimage', 'appdir')
+BUNDLE_PYTHON_TIMEOUT = 10
 
 OK = 'ok'
 MISSING = 'missing'
@@ -45,6 +48,11 @@ SYS_MODULE_DIR = '/sys/module'
 MODULES_DIR = '/lib/modules'
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
+# Keep these paths in sync with ds5.appimage (imported lazily by
+# _permission_setup_status to avoid a module-level import cycle).
+HID_DRIVER_HELPER_PATH = '/usr/local/libexec/dualsense-linux-hid-driver'
+SUDOERS_PATH = '/etc/sudoers.d/dualsense-linux-hid-driver'
+PERMISSIONS_STATE_PATH = '/var/lib/dualsense-linux/permissions-state'
 UDEV_RULE_VERSION = 4
 UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 
@@ -333,13 +341,17 @@ def _is_appdir_layout(pkg_dir):
 
 
 def detect_mode(mode='auto', env=None, package_path=None):
-    if mode in ('source', 'appimage'):
+    if mode in ('source', 'appimage', 'appdir'):
         return mode
     env = os.environ if env is None else env
-    if env.get('APPDIR') or env.get('APPIMAGE'):
+    if (env.get('APPIMAGE') or '').strip():
         return 'appimage'
+    if (env.get('APPDIR') or '').strip():
+        # APPDIR alone is a tar.gz/extracted AppDir, not a real AppImage
+        # runtime (see ds5.appimage.is_appimage()).
+        return 'appdir'
     if _is_appdir_layout(_package_dir(package_path)):
-        return 'appimage'
+        return 'appdir'
     return 'source'
 
 
@@ -505,8 +517,15 @@ def probe_imports(python=None, env=None, timeout=30):
     python = python or sys.executable or which('python3') or 'python3'
     if env is None and _repo_venv_site_dirs():
         env = _source_probe_env()
+    effective_env = os.environ if env is None else env
+    isolate = str(effective_env.get('PYTHONNOUSERSITE') or '').strip() not in (
+        '', '0')
+    args = [python]
+    if isolate:
+        args.append('-s')
+    args.extend(['-c', _IMPORT_PROBE])
     try:
-        proc = run_command([python, '-c', _IMPORT_PROBE], timeout=timeout, env=env)
+        proc = run_command(args, timeout=timeout, env=env)
     except Exception as exc:
         return _failed_probe(f'{type(exc).__name__}: {exc}')
     output = (proc.stdout or '').strip()
@@ -570,7 +589,7 @@ def _bundle_library_path(appdir, soname):
                 continue
             candidates.append(child / soname)
     for candidate in candidates:
-        if os.path.lexists(candidate):
+        if candidate.is_file():
             return str(candidate)
     return None
 
@@ -674,6 +693,7 @@ def _appimage_python_env(appdir, base_env):
     paths.extend(str(p) for p in _bundle_site_dirs(appdir))
     env['PYTHONPATH'] = ':'.join(paths)
     env['PYTHONSAFEPATH'] = '1'
+    env['PYTHONNOUSERSITE'] = '1'
     return env
 
 
@@ -707,7 +727,8 @@ def kernel_module_info(module_name):
     modinfo = which('modinfo')
     if modinfo:
         try:
-            proc = run_command([modinfo, module_name], timeout=5)
+            proc = run_command([modinfo, module_name], timeout=5,
+                               env=host_env())
             if proc.returncode == 0:
                 filename = ''
                 for line in (proc.stdout or '').splitlines():
@@ -822,12 +843,13 @@ def _module_for_key(key):
 
 
 def _check_userland(mode, env, appdir, items):
-    bundle_py = _bundle_python(appdir) if (mode == 'appimage' and appdir) else None
+    bundle_mode = mode in BUNDLE_MODES and appdir is not None
+    bundle_py = _bundle_python(appdir) if bundle_mode else None
     use_bundle_probe = bool(
         bundle_py and os.access(bundle_py, os.X_OK))
     probe = None
     probe_used_bundle = False
-    if mode == 'appimage' and appdir and use_bundle_probe:
+    if bundle_mode and use_bundle_probe:
         probe = probe_imports(
             python=bundle_py,
             env=_appimage_python_env(appdir, env))
@@ -843,7 +865,7 @@ def _check_userland(mode, env, appdir, items):
 
         bundled_ok = False
         bundled_path = None
-        if mode == 'appimage' and appdir:
+        if bundle_mode:
             module = _module_for_key(key)
             if module:
                 bundled_path = _bundle_has_module(appdir, module)
@@ -853,13 +875,20 @@ def _check_userland(mode, env, appdir, items):
                     bundled_path = _bundle_typelib_path(appdir, typelib)
             bundled_ok = bool(bundled_path)
 
-        if mode == 'appimage' and bundled_ok:
-            if probe_ok or not probe_used_bundle:
+        if bundle_mode and bundled_ok:
+            if probe_used_bundle and probe_ok:
                 detail = f'已捆绑: {bundled_path}'
                 if version:
                     detail += f'（版本 {version}）'
                 items.append(_item(key, name, OK, True, detail, 'system',
                                    bundled=True))
+            elif not probe_used_bundle:
+                reason = ('缺少可执行的捆绑 Python 解释器'
+                          if not bundle_py else '捆绑 Python 解释器不可执行')
+                items.append(_item(
+                    key, name, MISSING, True,
+                    f'已捆绑但未验证（{reason}）: {bundled_path}', 'system',
+                    bundled=True))
             else:
                 # The bundle contains the files but its own interpreter
                 # cannot import them; report a broken bundle.
@@ -876,31 +905,118 @@ def _check_userland(mode, env, appdir, items):
                 f'无法导入: {error or "未知错误"}', 'system'))
 
 
-def _check_python(mode, appdir, items):
-    version = platform.python_version()
-    tuple_version = sys.version_info[:2]
-    bundled_py = _bundle_python(appdir) if (mode == 'appimage' and appdir) else None
-    ok = tuple_version >= MIN_PYTHON
-    if not ok and bundled_py:
-        # The launcher runs the bundled interpreter; resolve symlinks such as
-        # usr/bin/python3 -> usr/bin/python3.10 before reading its version.
-        real_py = os.path.realpath(bundled_py)
-        base = os.path.basename(real_py)
-        if base.startswith('python3.'):
-            try:
-                parts = base.split('.')
-                ok = (int(parts[0].lstrip('python')), int(parts[1])) >= MIN_PYTHON
-            except (ValueError, IndexError):
-                ok = False
-    if ok:
-        if mode == 'appimage' and bundled_py:
-            detail = f'已捆绑: {bundled_py}（当前解释器 Python {version}）'
+def _bundle_python_env(appdir, env=None):
+    return _appimage_python_env(appdir, host_env(env))
+
+
+def _parse_python_version_output(text):
+    match = re.search(r'Python\s+(\d+)\.(\d+)(?:\.(\d+))?', text or '')
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    if patch is not None:
+        return f'{int(major)}.{int(minor)}.{int(patch)}'
+    return f'{int(major)}.{int(minor)}'
+
+
+def _version_from_python_path(path):
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = path
+    base = os.path.basename(real)
+    match = re.match(r'^python(\d+)\.(\d+)$', base)
+    if match:
+        return f'{int(match.group(1))}.{int(match.group(2))}'
+    return None
+
+
+def _version_tuple(version):
+    parts = str(version or '').split('.')
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except (ValueError, IndexError):
+        return None
+
+
+def _probe_bundle_python_version(bundled_py, appdir, env=None):
+    """Return ``(version, error, verified)`` for a bundled interpreter.
+
+    ``verified`` is True only when the interpreter actually ran and emitted a
+    parseable ``--version`` string.  When execution fails (non-zero exit,
+    timeout, OSError, or not executable), ``version`` may still be guessed
+    from the executable filename (e.g. ``python3.10``), but ``verified`` is
+    False and callers must not treat the guess as a passing check.
+    """
+    errors = []
+    if os.access(bundled_py, os.X_OK):
+        try:
+            proc = run_command(
+                [bundled_py, '-s', '--version'],
+                timeout=BUNDLE_PYTHON_TIMEOUT,
+                env=_bundle_python_env(appdir, env))
+            rc = getattr(proc, 'returncode', 1)
+            output = ((getattr(proc, 'stdout', '') or '') + '\n'
+                      + (getattr(proc, 'stderr', '') or ''))
+            version = _parse_python_version_output(output)
+            if rc == 0 and version:
+                return version, None, True
+            errors.append(
+                f'--version 失败或输出无法解析（退出码 {rc}）')
+        except subprocess.TimeoutExpired:
+            errors.append(f'--version 超时（{BUNDLE_PYTHON_TIMEOUT}s）')
+        except Exception as exc:
+            errors.append(f'{type(exc).__name__}: {exc}')
+    else:
+        errors.append('捆绑 Python 解释器不可执行')
+    from_path = _version_from_python_path(bundled_py)
+    return from_path, '；'.join(errors), False
+
+
+def _check_python(mode, appdir, items, env=None):
+    if mode in BUNDLE_MODES and appdir is not None:
+        appdir = Path(appdir)
+        bundled_py = _bundle_python(appdir)
+        if not bundled_py:
+            items.append(_item(
+                'python', 'Python 解释器', MISSING, True,
+                '未找到捆绑的 Python 解释器（AppDir/usr/bin/python3）',
+                'system'))
+            return
+        version, error, verified = _probe_bundle_python_version(
+            bundled_py, appdir, env)
+        if not verified:
+            guess = ''
+            if version:
+                guess = f'；按文件名推断为 {version}（未验证）'
+            detail = (f'已捆绑但无法验证 Python 版本: '
+                      f'{error or "未知错误"}{guess}（{bundled_py}）')
+            # The bundled interpreter is required for AppImage/AppDir mode:
+            # never report OK when it cannot actually be executed.
+            items.append(_item(
+                'python', 'Python 解释器', MISSING, True, detail,
+                'system', bundled=True))
+            return
+        parsed = _version_tuple(version)
+        if parsed is not None and parsed >= MIN_PYTHON:
+            detail = (f'已捆绑: {bundled_py}（Python {version}；需要 >= '
+                      f'{MIN_PYTHON[0]}.{MIN_PYTHON[1]}）')
             items.append(_item('python', 'Python 解释器', OK, True, detail,
                                'system', bundled=True))
         else:
-            detail = f'Python {version}（需要 >= {MIN_PYTHON[0]}.{MIN_PYTHON[1]}）'
-            items.append(_item('python', 'Python 解释器', OK, True, detail,
-                               'system'))
+            items.append(_item(
+                'python', 'Python 解释器', MISSING, True,
+                f'已捆绑的 Python {version} 过旧，需要 >= '
+                f'{MIN_PYTHON[0]}.{MIN_PYTHON[1]}', 'system', bundled=True))
+        return
+
+    version = platform.python_version()
+    tuple_version = sys.version_info[:2]
+    ok = tuple_version >= MIN_PYTHON
+    if ok:
+        detail = f'Python {version}（需要 >= {MIN_PYTHON[0]}.{MIN_PYTHON[1]}）'
+        items.append(_item('python', 'Python 解释器', OK, True, detail,
+                           'system'))
     else:
         items.append(_item(
             'python', 'Python 解释器', MISSING, True,
@@ -920,7 +1036,7 @@ def _check_libraries(mode, appdir, items):
     )
     for item_id, label, soname, required in specs:
         bundled_path = (_bundle_library_path(appdir, soname)
-                        if mode == 'appimage' and appdir else None)
+                        if mode in BUNDLE_MODES and appdir else None)
         if bundled_path:
             items.append(_item(
                 item_id, label, OK, required,
@@ -934,7 +1050,7 @@ def _check_libraries(mode, appdir, items):
         else:
             if required:
                 detail = f'未找到 {soname}'
-                if mode == 'appimage' and appdir:
+                if mode in BUNDLE_MODES and appdir:
                     detail += '（AppDir 与宿主均未找到）'
                 items.append(_item(item_id, label, MISSING, required,
                                    detail, 'libraries'))
@@ -945,14 +1061,14 @@ def _check_libraries(mode, appdir, items):
 
 
 def _find_command(name, appdir, mode):
-    if mode == 'appimage' and appdir:
+    if mode in BUNDLE_MODES and appdir:
         bundled = _bundle_command(appdir, name)
         if bundled:
             return bundled, True
     found = which(name)
     if found:
         bundled = False
-        if mode == 'appimage' and appdir:
+        if mode in BUNDLE_MODES and appdir:
             try:
                 if os.path.realpath(found).startswith(
                         os.path.realpath(appdir) + os.sep):
@@ -991,13 +1107,29 @@ def _check_commands(mode, appdir, items):
                                detail, 'commands'))
 
 
+def _audio_probe_env(mode, env, appdir):
+    probe_env = dict(env)
+    if mode in BUNDLE_MODES and appdir:
+        bindirs = []
+        for rel in ('usr/bin', 'bin'):
+            candidate = Path(appdir) / rel
+            if candidate.is_dir():
+                bindirs.append(str(candidate))
+        if bindirs:
+            old_path = (probe_env.get('PATH')
+                        or os.environ.get('PATH') or os.defpath)
+            probe_env['PATH'] = ':'.join(bindirs + [old_path])
+    return probe_env
+
+
 def _check_audio(mode, env, appdir, items):
     def resolve(name):
         path, _ = _find_command(name, appdir, mode)
         return path
 
     try:
-        probe = probe_audio(env, resolve=resolve)
+        probe = probe_audio(
+            _audio_probe_env(mode, env, appdir), resolve=resolve)
     except Exception as exc:
         items.append(_item(
             'audio_server', '音频后端', WARNING, False,
@@ -1035,6 +1167,19 @@ def _udev_rule_is_current(path):
                for line in text.splitlines())
 
 
+def _permission_setup_status():
+    """Return appimage.permission_setup_status() for the current paths."""
+    # Import lazily so envcheck remains importable as a lightweight module and
+    # avoid any import-order surprises.
+    from . import appimage
+    return appimage.permission_setup_status(
+        rule_path=UDEV_RULE_PATH,
+        perms_helper_path=PERMS_HELPER_PATH,
+        hid_driver_helper_path=HID_DRIVER_HELPER_PATH,
+        sudoers_path=SUDOERS_PATH,
+        state_path=PERMISSIONS_STATE_PATH)
+
+
 def _check_kernel(mode, appdir, items):
     # modprobe
     modprobe_path, modprobe_bundled = _find_command('modprobe', appdir, mode)
@@ -1065,29 +1210,38 @@ def _check_kernel(mode, appdir, items):
                 f'{info["detail"]}；安装内核模块包后运行 setup_root 加载',
                 'kernel'))
 
-    # udev rule / helper: one-time system setup, not fatal for the check so
-    # SSH or pre-setup environments are reported as a warning.
-    rule = UDEV_RULE_PATH
-    helper = PERMS_HELPER_PATH
-    have_rule = os.path.isfile(rule)
-    have_helper = os.path.isfile(helper)
-    if have_rule and have_helper and _udev_rule_is_current(rule):
+    # udev rule / helpers / sudoers: one-time system setup, not fatal for the
+    # check so SSH or pre-setup environments are reported as a warning.  Use
+    # the same status logic as the UI diagnostics (ds5.appimage) so --check
+    # and the control panel agree on missing/outdated components.
+    status = _permission_setup_status()
+    missing = list(status.get('missing') or [])
+    outdated = list(status.get('outdated') or [])
+    unverified = list(status.get('unverified') or [])
+    confirmed = list(status.get('state_confirmed') or [])
+    if status.get('ok'):
+        detail = (f'已配置: {UDEV_RULE_PATH}、{PERMS_HELPER_PATH}、'
+                  f'{HID_DRIVER_HELPER_PATH}、{SUDOERS_PATH}')
+        if confirmed:
+            detail += ('（' + '、'.join(confirmed)
+                       + ' 未直接读取，已由 root 状态标记确认）')
         items.append(_item(
             'udev_permissions', 'udev 规则 / 权限 helper', OK, False,
-            f'已配置: {rule} 与 {helper}', 'kernel'))
-    elif have_rule and have_helper:
-        items.append(_item(
-            'udev_permissions', 'udev 规则 / 权限 helper', WARNING, False,
-            f'udev 规则版本过旧，请重新运行 setup_root 更新: {rule}', 'kernel'))
+            detail, 'kernel'))
     else:
-        missing = []
-        if not have_rule:
-            missing.append(rule)
-        if not have_helper:
-            missing.append(helper)
+        parts = []
+        if missing:
+            parts.append('未配置，缺少: ' + '、'.join(missing))
+        if outdated:
+            parts.append('版本过旧，请重新运行 setup_root 更新: '
+                         + '、'.join(outdated))
+        if unverified:
+            parts.append('无法确认（权限不足且无有效 root 状态标记）: '
+                         + '、'.join(unverified)
+                         + '；请重新运行 setup_root 修复')
         items.append(_item(
             'udev_permissions', 'udev 规则 / 权限 helper', WARNING, False,
-            '未配置，缺少: ' + '、'.join(missing), 'kernel'))
+            '；'.join(parts) or '未配置，请重新运行 setup_root', 'kernel'))
 
 
 def _check_session(env, items):
@@ -1187,7 +1341,7 @@ def collect_items(mode='auto', env=None, appdir=None):
             f'{machine or "未知"} 不受支持（仅支持 x86_64 / aarch64）',
             'system'))
 
-    _check_python(mode, appdir, items)
+    _check_python(mode, appdir, items, env)
     _check_userland(mode, env, appdir, items)
     _check_libraries(mode, appdir, items)
     _check_commands(mode, appdir, items)
@@ -1201,7 +1355,7 @@ def collect_items(mode='auto', env=None, appdir=None):
 # Report assembly / output
 # ---------------------------------------------------------------------------
 def _setup_root_hint(mode, env):
-    if mode == 'appimage':
+    if mode in BUNDLE_MODES:
         appimage_path = (env.get('APPIMAGE') or '').strip()
         if appimage_path:
             if not os.path.isabs(appimage_path):
@@ -1217,7 +1371,9 @@ def _setup_root_hint(mode, env):
                 appdir = os.path.abspath(appdir)
             apprun = os.path.join(appdir, 'AppRun')
             return f'{shlex.quote(apprun)} --setup-root'
-        return './DualSense-Linux-<arch>.AppImage --setup-root'
+        if mode == 'appimage':
+            return './DualSense-Linux-<arch>.AppImage --setup-root'
+        return './AppRun --setup-root'
     repo_root = Path(__file__).resolve().parent.parent
     script = repo_root / 'tools' / 'setup_root.sh'
     return 'sudo sh ' + shlex.quote(str(script))
@@ -1282,7 +1438,10 @@ def finalize_report(mode, distro, items, env=None):
     ]
     return {
         'mode': mode,
-        'mode_label': 'AppImage' if mode == 'appimage' else '源码运行',
+        'mode_label': {
+            'appimage': 'AppImage',
+            'appdir': 'AppDir/tar.gz',
+        }.get(mode, '源码运行'),
         'distro': distro,
         'ok': ok,
         'summary': {
@@ -1304,7 +1463,7 @@ def run_checks(mode='auto', env=None, *, package_path=None, appdir=None,
     env = dict(os.environ if env is None else env)
     resolved_mode = detect_mode(mode, env, package_path=package_path)
     distro = detect_distro(os_release_path)
-    if appdir is None and resolved_mode == 'appimage':
+    if appdir is None and resolved_mode in BUNDLE_MODES:
         appdir = detect_appdir(env, package_path=package_path)
     if appdir is not None:
         appdir = Path(appdir)
@@ -1361,8 +1520,10 @@ def _build_parser():
         prog='python3 -m ds5.envcheck',
         description='检查 DualSense Linux 的运行环境（不会自动安装或修改系统）。')
     parser.add_argument(
-        '--mode', choices=('auto', 'source', 'appimage'), default='auto',
-        help='运行模式（默认自动识别 APPDIR/包路径）')
+        '--mode', choices=('auto', 'source', 'appimage', 'appdir'),
+        default='auto',
+        help='运行模式: auto/source/appimage/appdir'
+             '（默认自动识别 APPIMAGE/APPDIR/包路径）')
     parser.add_argument(
         '--json', action='store_true', dest='json_output',
         help='输出供测试/CI 使用的 JSON')

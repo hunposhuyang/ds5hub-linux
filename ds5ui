@@ -5,6 +5,23 @@
 #   2. a Python 3 that can import gi (PyGObject), with numpy/scipy either
 #      importable directly or from a matching-version local .venv
 #   3. the local .venv interpreter (e.g. when it bundles gi itself)
+# Resolve a relative DS5_PYTHON against the caller's cwd before cd.
+if [ -n "${DS5_PYTHON:-}" ]; then
+    case "$DS5_PYTHON" in
+        */*)
+            case "$DS5_PYTHON" in
+                /*) ;;
+                *)
+                    _ds5_py_dir="$(CDPATH= cd -- "$(dirname -- "$DS5_PYTHON")" 2>/dev/null && pwd -P)" || _ds5_py_dir=""
+                    if [ -n "$_ds5_py_dir" ]; then
+                        DS5_PYTHON="$_ds5_py_dir/$(basename -- "$DS5_PYTHON")"
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+fi
+unset _ds5_py_dir 2>/dev/null || true
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 XDG_DATA_DIRS="$PWD/data:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export XDG_DATA_DIRS

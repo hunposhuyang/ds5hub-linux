@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import threading
+import time
 
 import gi
 
@@ -19,7 +20,27 @@ from ui.tray import TrayIcon  # noqa: E402
 
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
 MAX_DESC_CHARS = 40
+PRIVILEGED_SHUTDOWN_JOIN_TIMEOUT = 2.0
+PRIVILEGED_CANCEL_JOIN_TIMEOUT = 0.5
+SHUTDOWN_WAIT_BUDGET = 2.0
 log = logging.getLogger(__name__)
+
+
+def _start_thread_safely(thread, label, on_error=None):
+    """Start a daemon worker thread, unwinding state if start fails."""
+    try:
+        thread.start()
+        return True
+    except BaseException as exc:
+        log.error('启动后台线程失败（%s）: %s', label, exc)
+        if on_error is not None:
+            try:
+                on_error(exc)
+            except Exception:
+                log.exception('清理线程启动失败状态时出错（%s）', label)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return False
 
 
 def _desc(text):
@@ -174,12 +195,152 @@ def _parse_number(text, decimals, unit=''):
     return round(value, decimals) if decimals > 0 else int(round(value))
 
 
+def _escape_markup_text(text):
+    text = '' if text is None else str(text)
+    escape = getattr(GLib, 'markup_escape_text', None)
+    if escape is not None:
+        try:
+            return escape(text)
+        except Exception:
+            pass
+    return (text.replace('&', '&amp;').replace('<', '&lt;')
+            .replace('>', '&gt;'))
+
+
+def _set_row_subtitle(row, text):
+    """Set a dynamic row subtitle without interpreting Pango markup."""
+    text = '' if text is None else str(text)
+    set_use_markup = getattr(row, 'set_use_markup', None)
+    if set_use_markup is not None:
+        try:
+            set_use_markup(False)
+        except Exception:
+            pass
+        row.set_subtitle(text)
+        return
+    row.set_subtitle(_escape_markup_text(text))
+
+
+def _response_appearance(toolkit, name):
+    enum = getattr(toolkit, 'ResponseAppearance', None)
+    if enum is None or not name:
+        return None
+    return getattr(enum, name, None)
+
+
+def _present_message_dialog(parent, heading, body, responses, *,
+                            default_response=None, close_response=None,
+                            on_response=None):
+    """Present a message dialog on libadwaita 1.1 and newer.
+
+    ``responses`` is an iterable of ``(response_id, label, appearance)``
+    tuples.  libadwaita 1.1 (Ubuntu 22.04 baseline) has no
+    ``Adw.MessageDialog``/``Adw.ResponseAppearance``; fall back to
+    ``Gtk.MessageDialog`` there.  Returns the dialog or None.
+    """
+    dialog_cls = getattr(Adw, 'MessageDialog', None)
+    if dialog_cls is not None:
+        dialog = dialog_cls(
+            transient_for=parent, heading=heading, body=body)
+        for response_id, label, appearance in responses:
+            dialog.add_response(response_id, label)
+            value = _response_appearance(Adw, appearance)
+            if value is not None:
+                dialog.set_response_appearance(response_id, value)
+        if default_response is not None:
+            dialog.set_default_response(default_response)
+        if close_response is not None:
+            dialog.set_close_response(close_response)
+        if on_response is not None:
+            dialog.connect('response', on_response)
+        dialog.present()
+        return dialog
+
+    message_dialog_cls = getattr(Gtk, 'MessageDialog', None)
+    if message_dialog_cls is None:
+        return None
+    kwargs = {
+        'transient_for': parent,
+        'modal': True,
+        'text': heading,
+        'secondary_text': body,
+    }
+    buttons_none = getattr(getattr(Gtk, 'ButtonsType', None), 'NONE', None)
+    if buttons_none is not None:
+        kwargs['buttons'] = buttons_none
+    try:
+        dialog = message_dialog_cls(**kwargs)
+    except TypeError:
+        dialog = message_dialog_cls(
+            transient_for=parent, modal=True, text=heading,
+            secondary_text=body)
+    id_to_response = {}
+    response_to_id = {}
+    for index, (response_id, label, appearance) in enumerate(responses, 1):
+        id_to_response[index] = response_id
+        response_to_id[response_id] = index
+        button = dialog.add_button(label, index)
+        css_class = None
+        if appearance == 'DESTRUCTIVE':
+            css_class = 'destructive-action'
+        elif appearance == 'SUGGESTED':
+            css_class = 'suggested-action'
+        add_css_class = getattr(button, 'add_css_class', None)
+        if css_class and callable(add_css_class):
+            try:
+                add_css_class(css_class)
+            except Exception:
+                pass
+    default_id = response_to_id.get(default_response)
+    if default_id is not None:
+        setter = getattr(dialog, 'set_default_response', None)
+        if setter is not None:
+            setter(default_id)
+
+    response_type = getattr(Gtk, 'ResponseType', None)
+    close_event_ids = set()
+    for name in ('DELETE_EVENT', 'CLOSE'):
+        value = getattr(response_type, name, None)
+        if value is not None:
+            try:
+                close_event_ids.add(int(value))
+            except (TypeError, ValueError):
+                pass
+
+    def _gtk_response(dlg, numeric_id):
+        try:
+            key = int(numeric_id)
+        except (TypeError, ValueError):
+            key = numeric_id
+        # Gtk.MessageDialog has no set_close_response API: map Escape/window
+        # close (DELETE_EVENT/CLOSE) and any unknown non-button response to
+        # the caller's close_response explicitly.
+        response_id = id_to_response.get(key, close_response)
+        if key in close_event_ids:
+            response_id = close_response
+        try:
+            dlg.close()
+        except Exception:
+            pass
+        if on_response is not None and response_id is not None:
+            try:
+                on_response(dlg, response_id)
+            except Exception:
+                log.debug('处理对话框响应失败', exc_info=True)
+
+    dialog.connect('response', _gtk_response)
+    dialog.present()
+    return dialog
+
+
 def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
-                 unit='', on_change=None):
+                 unit='', on_change=None, flush_callbacks=None):
     """ActionRow with slider, +/- buttons and an Enter-to-apply value entry.
 
     The entry is the authoritative display of the current value and unit;
     the slider keeps drag control, the buttons nudge by one step.
+    Scale drags update memory/UI immediately and debounce the disk save and
+    engine/HID apply; discrete edits apply immediately.
     """
     row = Adw.ActionRow(title=title, subtitle=_desc(subtitle))
     row.set_title_lines(0)
@@ -192,6 +353,8 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
         return round(value, decimals)
 
     current = coerce(config.get(key))
+    last_saved = current
+    pending_timer = {'id': None}
 
     box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     box.set_valign(Gtk.Align.CENTER)
@@ -245,8 +408,59 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
         minus.set_sensitive(current > lo)
         plus.set_sensitive(current < hi)
 
+    def cancel_pending():
+        timer_id = pending_timer['id']
+        if timer_id is None:
+            return False
+        pending_timer['id'] = None
+        remove = getattr(GLib, 'source_remove', None)
+        if remove is not None:
+            try:
+                remove(timer_id)
+            except Exception:
+                pass
+        return True
+
+    def commit_pending():
+        nonlocal last_saved
+        pending_timer['id'] = None
+        if current == last_saved:
+            return False
+        last_saved = current
+        config.set(key, current, save=True)
+        if on_change:
+            on_change()
+        return False
+
+    def on_debounce_timeout():
+        pending_timer['id'] = None
+        commit_pending()
+        return False
+
+    def schedule_commit():
+        if pending_timer['id'] is not None:
+            return
+        timeout_add = getattr(GLib, 'timeout_add', None)
+        if timeout_add is None:
+            commit_pending()
+            return
+        try:
+            pending_timer['id'] = timeout_add(250, on_debounce_timeout)
+        except Exception:
+            pending_timer['id'] = None
+            commit_pending()
+
+    def flush_pending():
+        if pending_timer['id'] is None:
+            return
+        cancel_pending()
+        commit_pending()
+
+    if flush_callbacks is not None:
+        flush_callbacks.append(flush_pending)
+
     def apply(value, from_scale=False):
-        nonlocal current, syncing
+        nonlocal current, syncing, last_saved
         value = coerce(value)
         changed = value != current
         current = value
@@ -257,10 +471,22 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
             scale.set_value(current)
             syncing = False
             update_aux()
-        if changed:
-            config.set(key, current)
-            if on_change:
-                on_change()
+        if not changed:
+            return
+        if from_scale:
+            # During a drag only update memory; persist and apply once the
+            # value settles or the window is closed.
+            config.set(key, current, save=False)
+            schedule_commit()
+            return
+        cancel_pending()
+        if current == last_saved:
+            config.set(key, current, save=False)
+            return
+        last_saved = current
+        config.set(key, current, save=True)
+        if on_change:
+            on_change()
 
     def on_scale(_scale):
         if syncing:
@@ -291,7 +517,7 @@ def _numeric_row(title, subtitle, config, key, lo, hi, step, decimals=0,
     return row
 
 
-def _switch_row(title, subtitle, config, key, on_change=None):
+def _switch_row(title, subtitle, config, key, on_change=None, registry=None):
     # Adw.SwitchRow is libadwaita 1.4+; keep the same layout on 1.1 using
     # ActionRow + Gtk.Switch so Ubuntu 22.04's libadwaita works.
     row = Adw.ActionRow(title=title, subtitle=_desc(subtitle))
@@ -303,8 +529,24 @@ def _switch_row(title, subtitle, config, key, on_change=None):
     row.add_suffix(switch)
     row.set_activatable_widget(switch)
 
+    group = None
+    if registry is not None:
+        group = registry.setdefault(key, {'switches': [], 'syncing': False})
+        group['switches'].append(switch)
+
     def handler(_switch, _state):
-        config.set(key, bool(switch.get_active()))
+        if group is not None and group['syncing']:
+            return
+        active = bool(switch.get_active())
+        if group is not None:
+            group['syncing'] = True
+            try:
+                for other in group['switches']:
+                    if other is not switch and bool(other.get_active()) != active:
+                        other.set_active(active)
+            finally:
+                group['syncing'] = False
+        config.set(key, active)
         if on_change:
             on_change()
 
@@ -345,6 +587,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._diag_refresh_pending = False
         self._diag_dialog = None
         self._confirm_dialog = None
+        self._switch_registry = {}
+        self._flush_callbacks = []
+        self._sink_switch_in_progress = False
+        self._sink_switch_thread = None
         self.set_default_size(980, 780)
         self.connect('close-request', self._on_close_request)
 
@@ -371,14 +617,52 @@ class MainWindow(Adw.ApplicationWindow):
         self._refresh_diagnostics()
 
     # ---------- helpers ----------
+    def wait_for_background_ops(self, timeout=None):
+        """Join non-privileged background work before engine teardown."""
+        thread = getattr(self, '_sink_switch_thread', None)
+        if thread is None or thread is threading.current_thread():
+            return
+        alive = getattr(thread, 'is_alive', None)
+        try:
+            if alive is None or alive():
+                thread.join(timeout)
+        except Exception:
+            pass
+
+    def flush_pending_values(self):
+        for flush in getattr(self, '_flush_callbacks', ()):
+            try:
+                flush()
+            except Exception:
+                log.debug('保存待处理的数值设置失败', exc_info=True)
+
     def _on_close_request(self, *_args):
+        self.flush_pending_values()
         app = self.get_application()
         if getattr(app, '_quitting', False):
             return False
-        if (self.config.get('minimize_to_tray')
-                and self.tray is not None and self.tray.available):
+        tray = self.tray
+        tray_usable = tray is not None and (
+            not getattr(tray, 'failed', False)
+            and (getattr(tray, 'available', False)
+                 or getattr(tray, 'pending', False)))
+        if self.config.get('minimize_to_tray') and tray_usable:
             self.set_visible(False)
             return True
+        if app is not None:
+            active_fn = getattr(app, '_privileged_operation_active', None)
+            if callable(active_fn):
+                operation_active = active_fn()
+            else:
+                operation_active = bool(
+                    getattr(app, '_setup_in_progress', False)
+                    or getattr(app, '_uninstall_in_progress', False))
+            if operation_active:
+                show_dialog = getattr(
+                    app, '_show_operation_in_progress_dialog', None)
+                if callable(show_dialog):
+                    show_dialog('请等待系统权限操作完成后再关闭窗口。')
+                return True
         return False
 
     def _page(self):
@@ -427,23 +711,26 @@ class MainWindow(Adw.ApplicationWindow):
         g2.add(_switch_row(
             '音频与事件触觉（握把）',
             '系统音频与事件触觉总开关；关闭不影响原生振动与音频触觉。',
-            self.config, 'haptics_enabled', self._apply))
+            self.config, 'haptics_enabled', self._apply,
+            registry=self._switch_registry))
         g2.add(_switch_row(
             '手柄扬声器 / 耳机输出',
             '控制手柄喇叭/耳机输出；关闭仅静音硬件，不影响握把触觉。',
-            self.config, 'speaker_enabled', self._apply))
+            self.config, 'speaker_enabled', self._apply,
+            registry=self._switch_registry))
         g2.add(_switch_row(
             '麦克风降噪',
             '开启高通+频谱降噪+噪声门；关闭直通，噪声门仍按阈值生效。',
-            self.config, 'mic_denoise', self._apply))
+            self.config, 'mic_denoise', self._apply,
+            registry=self._switch_registry))
         g2.add(_switch_row(
             '蓝牙自动桥接',
             '蓝牙手柄自动虚拟成 USB 手柄（含虚拟声卡/麦克风）。',
-            self.config, 'bridge_auto'))
+            self.config, 'bridge_auto', registry=self._switch_registry))
         g2.add(_switch_row(
             '关闭时最小化到托盘',
             '关闭窗口时隐藏到托盘后台运行。',
-            self.config, 'minimize_to_tray'))
+            self.config, 'minimize_to_tray', registry=self._switch_registry))
 
         g_about = self._group(page, '版本与致谢')
         g_about.add(Adw.ActionRow(
@@ -462,11 +749,14 @@ class MainWindow(Adw.ApplicationWindow):
             dev = self.engine.link.dev
             model = 'DualSense Edge' if dev.product == 0x0DF2 else 'DualSense'
             kind = '蓝牙(虚拟USB)' if dev.virtual else dev.bus.upper()
-            self.lbl_dev.set_subtitle(f'{model} · {kind} · {dev.path} · {dev.product:04x}')
+            _set_row_subtitle(
+                self.lbl_dev,
+                f'{model} · {kind} · {dev.path} · {dev.product:04x}')
         else:
-            self.lbl_dev.set_subtitle('未连接')
+            _set_row_subtitle(self.lbl_dev, '未连接')
         bat = st.get('battery')
-        self.lbl_batt.set_subtitle(f'{bat}%' if bat is not None else '-')
+        _set_row_subtitle(
+            self.lbl_batt, f'{bat}%' if bat is not None else '-')
         parts = []
         parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
         backend_name = st.get('audio_backend')
@@ -488,7 +778,7 @@ class MainWindow(Adw.ApplicationWindow):
             parts.append('事件服务错误: ' + str(st['event_error']))
         if st.get('error'):
             parts.append('错误: ' + str(st['error']))
-        self.lbl_audio.set_subtitle(' · '.join(parts))
+        _set_row_subtitle(self.lbl_audio, ' · '.join(parts))
         warning = st.get('default_sink_warning')
         if warning:
             sink_text = str(warning)
@@ -497,11 +787,12 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             default_sink = st.get('default_sink') or ''
             sink_text = ('当前: ' + default_sink[:26]) if default_sink else '-'
-        self.lbl_sink.set_subtitle(sink_text)
+        _set_row_subtitle(self.lbl_sink, sink_text)
         self.btn_sink.set_visible(
             bool(warning and st.get('can_switch_default_sink')))
-        self.lbl_bridge.set_subtitle(_bridge_status_subtitle(
-            st, getattr(self.engine, '_bridge', None)))
+        _set_row_subtitle(
+            self.lbl_bridge,
+            _bridge_status_subtitle(st, getattr(self.engine, '_bridge', None)))
         if st.get('mic'):
             mic_parts = ['运行']
             mic_parts.append('降噪: ' + ('开' if st.get('mic_denoise') else '关'))
@@ -520,19 +811,67 @@ class MainWindow(Adw.ApplicationWindow):
             mic_parts.append('电平: %.3f' % float(st.get('mic_level', 0.0)))
             if st.get('mic_error'):
                 mic_parts.append('错误: ' + str(st['mic_error']))
-            self.lbl_mic.set_subtitle(' · '.join(mic_parts))
+            _set_row_subtitle(self.lbl_mic, ' · '.join(mic_parts))
         else:
             err = st.get('mic_error')
-            self.lbl_mic.set_subtitle(
+            _set_row_subtitle(
+                self.lbl_mic,
                 '停止' + (' · 错误: ' + str(err) if err else ''))
         return True
 
     def _on_switch_default_sink(self, *_args):
+        if self._sink_switch_in_progress:
+            return
+        app = self.get_application() if hasattr(self, 'get_application') else None
+        if app is not None:
+            active_fn = getattr(app, '_privileged_operation_active', None)
+            if callable(active_fn):
+                try:
+                    if active_fn():
+                        return
+                except Exception:
+                    pass
+        self._sink_switch_in_progress = True
         try:
-            self.engine.switch_default_sink()
+            self.btn_sink.set_sensitive(False)
         except Exception:
-            log.debug('切换默认输出失败', exc_info=True)
+            pass
+
+        def worker():
+            if not getattr(app, '_quitting', False):
+                try:
+                    self.engine.switch_default_sink()
+                except Exception:
+                    log.debug('切换默认输出失败', exc_info=True)
+            GLib.idle_add(self._on_switch_default_sink_done)
+
+        thread = threading.Thread(
+            target=worker, daemon=True, name='ds5-switch-default-sink')
+        self._sink_switch_thread = thread
+
+        def _on_error(_exc):
+            self._sink_switch_in_progress = False
+            self._sink_switch_thread = None
+            try:
+                self.btn_sink.set_sensitive(True)
+            except Exception:
+                pass
+
+        _start_thread_safely(
+            thread, 'ds5-switch-default-sink', _on_error)
+
+    def _on_switch_default_sink_done(self):
+        self._sink_switch_in_progress = False
+        self._sink_switch_thread = None
+        app = self.get_application() if hasattr(self, 'get_application') else None
+        if getattr(app, '_quitting', False):
+            return False
+        try:
+            self.btn_sink.set_sensitive(True)
+        except Exception:
+            pass
         self._update_status()
+        return False
 
     def _page_speaker(self):
         page = self._page()
@@ -542,7 +881,8 @@ class MainWindow(Adw.ApplicationWindow):
         g.add(_switch_row(
             '启用硬件输出',
             '关闭时喇叭/耳机硬件静音，不影响握把触觉。',
-            self.config, 'speaker_enabled', self._apply))
+            self.config, 'speaker_enabled', self._apply,
+            registry=self._switch_registry))
         g.add(_combo_row(
             '输出通路',
             '扬声器=手柄内置喇叭；耳机=3.5 mm 耳机口。',
@@ -551,12 +891,12 @@ class MainWindow(Adw.ApplicationWindow):
             '音量（%）',
             '百分比 0–100%（不是 dB），线性映射硬件音量寄存器。',
             self.config, 'speaker_volume', 0, 100, 1, decimals=0, unit='%',
-            on_change=self._apply))
+            on_change=self._apply, flush_callbacks=self._flush_callbacks))
         g.add(_numeric_row(
             '前置增益 preamp（硬件档位 0–7）',
             '硬件档位 0–7（非 % 非 dB），档位 2=+6 dB，仅作用于扬声器。',
             self.config, 'speaker_preamp', 0, 7, 1, decimals=0, unit='档',
-            on_change=self._apply))
+            on_change=self._apply, flush_callbacks=self._flush_callbacks))
         return page
 
     def _page_mic(self):
@@ -567,21 +907,24 @@ class MainWindow(Adw.ApplicationWindow):
         g.add(_switch_row(
             '降噪',
             '开启高通+频谱降噪+噪声门；关闭直通，噪声门仍按阈值生效。',
-            self.config, 'mic_denoise', self._apply))
+            self.config, 'mic_denoise', self._apply,
+            registry=self._switch_registry))
         g.add(_switch_row(
             'RNNoise 降噪',
             '神经网络降噪，独立开关；需系统安装 librnnoise。',
-            self.config, 'mic_rnnoise', self._apply))
+            self.config, 'mic_rnnoise', self._apply,
+            registry=self._switch_registry))
         g.add(_numeric_row(
             '降噪强度（0–1，无量纲）',
             '0–1 无量纲（非 % 非 dB）；频谱降噪，越高压噪越强，弱语音损失越多。',
             self.config, 'mic_denoise_strength', 0.0, 1.0, 0.05, decimals=2,
-            on_change=self._apply))
+            on_change=self._apply, flush_callbacks=self._flush_callbacks))
         g.add(_numeric_row(
             '静音阈值（dBFS）',
             'dBFS，−80 至 −10（−80 关闭）；低于阈值约 150 ms 关门。',
             self.config, 'mic_gate_threshold_db', -80.0, -10.0, 1.0,
-            decimals=1, unit='dBFS', on_change=self._apply))
+            decimals=1, unit='dBFS', on_change=self._apply,
+            flush_callbacks=self._flush_callbacks))
         return page
 
     def _page_config(self):
@@ -684,7 +1027,17 @@ class MainWindow(Adw.ApplicationWindow):
                 error = str(exc) or exc.__class__.__name__
             GLib.idle_add(self._on_diagnostics_done, report, summary, error)
 
-        threading.Thread(target=worker, daemon=True).start()
+        def _on_error(exc):
+            self._diag_loading = False
+            self._diag_refresh_pending = False
+            self._diag_report = None
+            self._diag_summary = None
+            self._diag_error = f'无法启动诊断线程: {exc}'
+            self._update_diag_rows()
+
+        thread = threading.Thread(
+            target=worker, daemon=True, name='ds5-diagnostics')
+        _start_thread_safely(thread, 'ds5-diagnostics', _on_error)
 
     def _on_diagnostics_done(self, report, summary, error):
         self._diag_loading = False
@@ -711,9 +1064,9 @@ class MainWindow(Adw.ApplicationWindow):
             }
         else:
             texts = _diag_status_texts(self._diag_summary, self._diag_error)
-        self.row_diag_driver.set_subtitle(texts['driver'])
-        self.row_diag_deps.set_subtitle(texts['dependencies'])
-        self.row_diag_perm.set_subtitle(texts['permission'])
+        _set_row_subtitle(self.row_diag_driver, texts['driver'])
+        _set_row_subtitle(self.row_diag_deps, texts['dependencies'])
+        _set_row_subtitle(self.row_diag_perm, texts['permission'])
         self.btn_diag_detail.set_sensitive(
             self._diag_report is not None and not self._diag_loading)
         self.btn_diag_refresh.set_sensitive(not self._diag_loading)
@@ -768,19 +1121,14 @@ class MainWindow(Adw.ApplicationWindow):
             app._start_setup_root()
 
     def _on_uninstall_permissions(self, *_args):
-        dialog = Adw.MessageDialog(
-            transient_for=self,
-            heading='卸载系统权限？',
-            body='将停止桥接并移除 udev 规则、helper 与 sudoers。')
-        dialog.add_response('cancel', '取消')
-        dialog.add_response('uninstall', '卸载')
-        dialog.set_response_appearance(
-            'uninstall', Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response('cancel')
-        dialog.set_close_response('cancel')
-        dialog.connect('response', self._on_uninstall_response)
+        dialog = _present_message_dialog(
+            self, '卸载系统权限？',
+            '将停止桥接并移除 udev 规则、helper 与 sudoers。',
+            (('cancel', '取消', None),
+             ('uninstall', '卸载', 'DESTRUCTIVE')),
+            default_response='cancel', close_response='cancel',
+            on_response=self._on_uninstall_response)
         self._confirm_dialog = dialog
-        dialog.present()
 
     def _on_uninstall_response(self, dialog, response):
         if dialog is self._confirm_dialog:
@@ -795,19 +1143,14 @@ class MainWindow(Adw.ApplicationWindow):
                 app._start_uninstall_system()
 
     def _on_reset_config(self, *_args):
-        dialog = Adw.MessageDialog(
-            transient_for=self,
-            heading='重置应用配置？',
-            body='将恢复所有默认设置并重启应用。')
-        dialog.add_response('cancel', '取消')
-        dialog.add_response('reset', '重置')
-        dialog.set_response_appearance(
-            'reset', Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response('cancel')
-        dialog.set_close_response('cancel')
-        dialog.connect('response', self._on_reset_response)
+        dialog = _present_message_dialog(
+            self, '重置应用配置？',
+            '将恢复所有默认设置并重启应用。',
+            (('cancel', '取消', None),
+             ('reset', '重置', 'DESTRUCTIVE')),
+            default_response='cancel', close_response='cancel',
+            on_response=self._on_reset_response)
         self._confirm_dialog = dialog
-        dialog.present()
 
     def _on_reset_response(self, dialog, response):
         if dialog is self._confirm_dialog:
@@ -839,6 +1182,17 @@ class App(Adw.Application):
         self._signals_installed = False
         self._signal_sources = []
         self._pending_quit_signal = None
+        self._quit_signal_requested = False
+        self._shutdown_started = False
+        self._python_signal_direct = True
+        self._installed_python_handlers = {}
+        self._previous_python_handlers = {}
+        self._engine_lock = threading.Lock()
+        self._engine_start_in_progress = False
+        self._engine_restart_pending = False
+        self._engine_start_cancelled = False
+        self._engine_start_thread = None
+        self._privileged_thread = None
 
     def do_activate(self):
         self._install_signal_handlers()
@@ -854,7 +1208,7 @@ class App(Adw.Application):
                 on_show=self._show_window, on_quit=self._quit_from_tray)
             self.win = MainWindow(self, self.config, self.engine, self.tray)
         self._show_window()
-        self.engine.start()
+        self._start_engine_async()
         if not self._setup_prompt_checked:
             self._setup_prompt_checked = True
             GLib.idle_add(self._maybe_prompt_system_setup)
@@ -872,19 +1226,14 @@ class App(Adw.Application):
             return False
         if self.win is None:
             return False
-        dialog = Adw.MessageDialog(
-            transient_for=self.win,
-            heading='需要配置系统权限',
-            body='蓝牙桥接与 DualSense 设备权限需要一次管理员配置。')
-        dialog.add_response('later', '稍后')
-        dialog.add_response('configure', '立即配置')
-        dialog.set_response_appearance(
-            'configure', Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response('configure')
-        dialog.set_close_response('later')
-        dialog.connect('response', self._on_setup_dialog_response)
+        dialog = _present_message_dialog(
+            self.win, '需要配置系统权限',
+            '蓝牙桥接与 DualSense 设备权限需要一次管理员配置。',
+            (('later', '稍后', None),
+             ('configure', '立即配置', 'SUGGESTED')),
+            default_response='configure', close_response='later',
+            on_response=self._on_setup_dialog_response)
         self._setup_dialog = dialog
-        dialog.present()
         return False
 
     def _on_setup_dialog_response(self, dialog, response):
@@ -902,6 +1251,122 @@ class App(Adw.Application):
             except Exception:
                 log.debug('无法写入权限提示标记', exc_info=True)
 
+    def _privileged_operation_active(self):
+        return bool(self._setup_in_progress or self._uninstall_in_progress)
+
+    def _flush_window_values(self):
+        if self.win is None:
+            return
+        flush = getattr(self.win, 'flush_pending_values', None)
+        if flush is not None:
+            try:
+                flush()
+            except Exception:
+                log.debug('保存待处理设置失败', exc_info=True)
+
+    def _start_engine_async(self, on_done=None):
+        if self._quitting:
+            return False
+        if self._engine_start_in_progress:
+            self._engine_restart_pending = True
+            return False
+        if self._privileged_operation_active():
+            self._engine_restart_pending = True
+            return False
+        self._engine_restart_pending = False
+        self._engine_start_in_progress = True
+
+        def worker():
+            ok = False
+            skipped = False
+            try:
+                with self._engine_lock:
+                    if (self._quitting
+                            or getattr(self, '_engine_start_cancelled', False)
+                            or self._privileged_operation_active()):
+                        skipped = True
+                    else:
+                        ok = bool(self.engine.start())
+            except Exception:
+                log.exception('启动引擎失败')
+            GLib.idle_add(self._on_engine_started, ok, on_done, skipped)
+
+        thread = threading.Thread(
+            target=worker, daemon=True, name='ds5-engine-start')
+        self._engine_start_thread = thread
+
+        def _on_error(_exc):
+            self._engine_start_in_progress = False
+            self._engine_start_thread = None
+            self._engine_restart_pending = False
+
+        return _start_thread_safely(
+            thread, 'ds5-engine-start', _on_error)
+
+    def _on_engine_started(self, ok, on_done=None, skipped=False):
+        self._engine_start_in_progress = False
+        self._engine_start_thread = None
+        if skipped and not self._quitting:
+            self._engine_restart_pending = True
+        if on_done is not None:
+            try:
+                on_done(ok)
+            except Exception:
+                log.debug('处理引擎启动结果失败', exc_info=True)
+        if (getattr(self, '_engine_restart_pending', False)
+                and not self._quitting
+                and not getattr(self, '_engine_start_cancelled', False)
+                and not self._privileged_operation_active()):
+            self._engine_restart_pending = False
+            self._start_engine_async()
+        return False
+
+    def _stop_engine(self, timeout=None):
+        deadline = None
+        if timeout is not None:
+            try:
+                deadline = time.monotonic() + max(0.0, float(timeout))
+            except (TypeError, ValueError):
+                deadline = None
+
+        def remaining():
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        start_thread = getattr(self, '_engine_start_thread', None)
+        if (start_thread is not None
+                and start_thread is not threading.current_thread()):
+            alive = getattr(start_thread, 'is_alive', None)
+            try:
+                if alive is None or alive():
+                    wait = remaining()
+                    if wait is None:
+                        start_thread.join()
+                    else:
+                        start_thread.join(timeout=wait)
+            except Exception:
+                pass
+        wait_background = getattr(
+            getattr(self, 'win', None), 'wait_for_background_ops', None)
+        if callable(wait_background):
+            wait = remaining()
+            try:
+                if wait is None:
+                    wait_background()
+                else:
+                    wait_background(timeout=wait)
+            except TypeError:
+                # Duck-typed windows may not accept a timeout argument.
+                try:
+                    wait_background()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        with self._engine_lock:
+            self.engine.stop()
+
     def _start_setup_root(self):
         if self._setup_in_progress or self._uninstall_in_progress:
             return
@@ -914,10 +1379,28 @@ class App(Adw.Application):
                 ok, message = False, str(exc)
             GLib.idle_add(self._on_setup_finished, bool(ok), str(message))
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(
+            target=worker, daemon=True, name='ds5-setup-root')
+        self._privileged_thread = thread
+
+        def _on_error(exc):
+            self._setup_in_progress = False
+            self._privileged_thread = None
+            try:
+                self._show_privileged_result(
+                    '配置', False, f'无法启动系统权限配置: {exc}',
+                    hint_on_failure=True)
+            except Exception:
+                log.debug('无法显示权限配置错误', exc_info=True)
+            if (getattr(self, '_engine_restart_pending', False)
+                    and not self._quitting):
+                self._start_engine_async()
+
+        _start_thread_safely(thread, 'ds5-setup-root', _on_error)
 
     def _on_setup_finished(self, ok, message):
         self._setup_in_progress = False
+        self._privileged_thread = None
         try:
             # Either the setup succeeded (permission check is now false) or
             # it failed/was cancelled: do not nag again on every launch.
@@ -928,6 +1411,9 @@ class App(Adw.Application):
             self._show_setup_result(bool(ok), str(message))
         except Exception:
             log.debug('无法显示权限配置结果', exc_info=True)
+        if (getattr(self, '_engine_restart_pending', False)
+                and not self._quitting):
+            self._start_engine_async()
         self._refresh_diagnostics_ui()
         return False
 
@@ -935,12 +1421,25 @@ class App(Adw.Application):
         if self._setup_in_progress or self._uninstall_in_progress:
             return
         self._uninstall_in_progress = True
+        self._engine_start_cancelled = True
 
         def worker():
+            # Do not block the GTK main thread; wait for any background sink
+            # switch from this worker before tearing down the engine.  The
+            # worker also joins the engine lock so an in-flight start either
+            # skips (privileged flag/cancel token) or finishes before stop.
+            wait_background = getattr(
+                getattr(self, 'win', None), 'wait_for_background_ops', None)
+            if callable(wait_background):
+                try:
+                    wait_background()
+                except Exception:
+                    log.debug('等待后台操作失败', exc_info=True)
             try:
                 # Restore the Bluetooth HID driver and unhide nodes while the
                 # privileges and helpers are still installed.
-                self.engine.stop()
+                with self._engine_lock:
+                    self.engine.stop()
             except Exception:
                 log.debug('卸载前停止引擎失败', exc_info=True)
             try:
@@ -950,10 +1449,29 @@ class App(Adw.Application):
             GLib.idle_add(
                 self._on_uninstall_finished, bool(ok), str(message))
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(
+            target=worker, daemon=True, name='ds5-uninstall-system')
+        self._privileged_thread = thread
+
+        def _on_error(exc):
+            self._uninstall_in_progress = False
+            self._engine_start_cancelled = False
+            self._privileged_thread = None
+            try:
+                self._show_privileged_result(
+                    '卸载', False, f'无法启动系统权限卸载: {exc}')
+            except Exception:
+                log.debug('无法显示权限卸载错误', exc_info=True)
+            if (getattr(self, '_engine_restart_pending', False)
+                    and not self._quitting):
+                self._start_engine_async()
+
+        _start_thread_safely(thread, 'ds5-uninstall-system', _on_error)
 
     def _on_uninstall_finished(self, ok, message):
         self._uninstall_in_progress = False
+        self._privileged_thread = None
+        self._engine_start_cancelled = False
         if ok:
             try:
                 # Do not nag for permission setup again after an explicit
@@ -966,10 +1484,7 @@ class App(Adw.Application):
         except Exception:
             log.debug('无法显示权限卸载结果', exc_info=True)
         if not self._quitting:
-            try:
-                self.engine.start()
-            except Exception:
-                log.exception('卸载后重启引擎失败')
+            self._start_engine_async()
         self._refresh_diagnostics_ui()
         return False
 
@@ -986,15 +1501,28 @@ class App(Adw.Application):
     def _present_result_dialog(self, heading, body):
         if self.win is None:
             return None
-        dialog = Adw.MessageDialog(
-            transient_for=self.win, heading=heading, body=body)
-        dialog.add_response('ok', '好的')
-        dialog.set_default_response('ok')
-        dialog.set_close_response('ok')
-        dialog.connect('response', self._on_result_dialog_response)
+        dialog = _present_message_dialog(
+            self.win, heading, body,
+            (('ok', '好的', None),),
+            default_response='ok', close_response='ok',
+            on_response=self._on_result_dialog_response)
         self._setup_result_dialog = dialog
-        dialog.present()
         return dialog
+
+    def _show_operation_in_progress_dialog(self, body):
+        if self.win is not None:
+            try:
+                self.win.set_visible(True)
+                self.win.present()
+            except Exception:
+                pass
+        if self._setup_result_dialog is not None:
+            try:
+                self._setup_result_dialog.present()
+                return self._setup_result_dialog
+            except Exception:
+                pass
+        return self._present_result_dialog('操作进行中', body)
 
     def _show_privileged_result(self, action, ok, message,
                                 hint_on_failure=False):
@@ -1022,6 +1550,7 @@ class App(Adw.Application):
             self._present_result_dialog(
                 '操作进行中', '请等待系统权限操作完成后再重置配置。')
             return
+        self._flush_window_values()
         try:
             self.config.reset()
         except Exception as exc:
@@ -1035,8 +1564,9 @@ class App(Adw.Application):
         if self._quitting:
             return
         self._quitting = True
+        self._flush_window_values()
         try:
-            self.engine.stop()
+            self._stop_engine()
         except Exception:
             log.exception('停止引擎失败')
         try:
@@ -1072,8 +1602,12 @@ class App(Adw.Application):
         self.win.set_visible(True)
         self.win.present()
 
-    def _request_quit(self):
+    def _request_quit(self, force=False):
         if self._quitting:
+            return
+        if not force and self._privileged_operation_active():
+            self._show_operation_in_progress_dialog(
+                '请等待系统权限操作完成后再退出。')
             return
         self._quitting = True
         if self.win is not None:
@@ -1087,21 +1621,115 @@ class App(Adw.Application):
     def _on_quit_signal(self, *_args):
         if not self._quitting:
             log.info('收到退出信号，正在清理并退出')
-        self._request_quit()
+        # Signals must always be able to terminate the process, even while a
+        # privileged operation is running.
+        self._request_quit(force=True)
         # Keep the GLib unix-signal source installed until do_shutdown()
         # removes it so a second signal during cleanup is not unhandled.
         return True
 
+    def _cancel_active_privileged_setup(self):
+        """Ask ds5.appimage to terminate any active privileged subprocess."""
+        cancel = getattr(appimage, 'cancel_active_setup', None)
+        if not callable(cancel):
+            return False
+        try:
+            return bool(cancel())
+        except Exception:
+            log.debug('取消活动系统权限操作失败', exc_info=True)
+            return False
+
+    def _terminate_immediately(self, signum):
+        try:
+            sig = int(signum)
+        except (TypeError, ValueError):
+            sig = int(getattr(signal, 'SIGTERM', 15))
+        # Do not leave a root helper running when we bypass normal shutdown.
+        try:
+            self._cancel_active_privileged_setup()
+        except Exception:
+            pass
+        try:
+            os._exit(128 + sig)
+        except Exception:
+            pass
+
+    def _handle_signal_sync(self, signum):
+        """Handle a POSIX signal in the Python main thread.
+
+        The first signal starts the normal (forced) quit flow.  A repeated
+        signal while already quitting/shutting down escalates to an immediate
+        ``os._exit(128 + signum)`` so cleanup blocked on a slow subprocess or
+        thread cannot swallow termination requests.
+        """
+        if (getattr(self, '_quitting', False)
+                or getattr(self, '_shutdown_started', False)
+                or getattr(self, '_quit_signal_requested', False)
+                or getattr(self, '_pending_quit_signal', None) is not None):
+            self._terminate_immediately(signum)
+            return
+        self._quit_signal_requested = True
+        if not getattr(self, '_quitting', False):
+            log.info('收到退出信号，正在清理并退出')
+        self._request_quit(force=True)
+
     def _signal_handler(self, signum, _frame):
-        # Python signal handler fallback: only set a flag (no GLib/alloc/log
-        # calls).  A pre-installed timeout source polls and dispatches it.
+        # Python signal handler.  With GLib unix-signal sources available we
+        # install this handler after them so Python owns the OS handler and
+        # repeated signals can be escalated even while do_shutdown() blocks.
+        # In the no-GLib fallback only record a flag (no GLib/alloc/log calls);
+        # a pre-installed timeout source polls and dispatches it.
+        if (getattr(self, '_python_signal_direct', False)
+                or getattr(self, '_quitting', False)
+                or getattr(self, '_shutdown_started', False)
+                or getattr(self, '_quit_signal_requested', False)
+                or getattr(self, '_pending_quit_signal', None) is not None):
+            self._handle_signal_sync(signum)
+            return
         self._pending_quit_signal = signum
 
     def _poll_pending_quit_signal(self):
-        if self._pending_quit_signal is not None:
+        signum = self._pending_quit_signal
+        if signum is not None:
             self._pending_quit_signal = None
-            self._on_quit_signal()
+            self._handle_signal_sync(signum)
         return True
+
+    def _install_python_signal_handlers(self, handler):
+        previous = {}
+        installed = {}
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                previous[sig] = signal.getsignal(sig)
+            except Exception:
+                previous[sig] = None
+            try:
+                signal.signal(sig, handler)
+                installed[sig] = handler
+            except Exception:
+                log.debug('注册 Python 退出信号处理失败: %s', sig,
+                          exc_info=True)
+        self._previous_python_handlers = previous
+        self._installed_python_handlers = installed
+
+    def _restore_python_signal_handlers(self):
+        handlers = getattr(self, '_installed_python_handlers', None) or {}
+        previous = getattr(self, '_previous_python_handlers', None) or {}
+        self._installed_python_handlers = {}
+        self._previous_python_handlers = {}
+        for sig, handler in handlers.items():
+            try:
+                current = signal.getsignal(sig)
+            except Exception:
+                current = handler
+            if current is not handler:
+                continue
+            if sig not in previous or previous[sig] is None:
+                continue
+            try:
+                signal.signal(sig, previous[sig])
+            except Exception:
+                pass
 
     def _install_signal_handlers(self):
         if self._signals_installed:
@@ -1109,7 +1737,9 @@ class App(Adw.Application):
         self._signals_installed = True
         signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
         unix_signal_add = getattr(GLib, 'unix_signal_add', None)
-        if unix_signal_add is not None:
+        use_glib = unix_signal_add is not None
+        self._python_signal_direct = bool(use_glib)
+        if use_glib:
             for sig in signals:
                 try:
                     source_id = unix_signal_add(
@@ -1118,12 +1748,12 @@ class App(Adw.Application):
                         self._signal_sources.append(source_id)
                 except Exception:
                     log.debug('注册退出信号处理失败: %s', sig, exc_info=True)
+        # Install a Python-level handler as well: the GLib source is not
+        # dispatched while do_shutdown() blocks, so repeated SIGTERM/SIGINT
+        # must be visible to Python directly.
+        self._install_python_signal_handlers(self._signal_handler)
+        if use_glib:
             return
-        for sig in signals:
-            try:
-                signal.signal(sig, self._signal_handler)
-            except Exception:
-                log.debug('注册退出信号处理失败: %s', sig, exc_info=True)
         timeout_add = getattr(GLib, 'timeout_add', None)
         if timeout_add is not None:
             try:
@@ -1142,10 +1772,50 @@ class App(Adw.Application):
                     remove(source_id)
                 except Exception:
                     pass
+        self._restore_python_signal_handlers()
+        self._pending_quit_signal = None
+        self._python_signal_direct = False
+        self._signals_installed = False
+
+    def _shutdown_privileged_thread(self):
+        privileged_thread = getattr(self, '_privileged_thread', None)
+        if (privileged_thread is None
+                or privileged_thread is threading.current_thread()):
+            return
+        alive = getattr(privileged_thread, 'is_alive', None)
+        try:
+            if alive is None or alive():
+                privileged_thread.join(
+                    timeout=PRIVILEGED_SHUTDOWN_JOIN_TIMEOUT)
+        except Exception:
+            log.debug('等待系统权限操作线程失败', exc_info=True)
+        try:
+            still_alive = True if alive is None else bool(alive())
+        except Exception:
+            still_alive = False
+        if not still_alive:
+            return
+        if not self._cancel_active_privileged_setup():
+            return
+        try:
+            if alive is None or alive():
+                privileged_thread.join(
+                    timeout=PRIVILEGED_CANCEL_JOIN_TIMEOUT)
+        except Exception:
+            log.debug('等待取消系统权限操作线程失败', exc_info=True)
 
     def do_shutdown(self):
+        self._shutdown_started = True
+        started = time.monotonic()
+        self._flush_window_values()
         try:
-            self.engine.stop()
+            self._shutdown_privileged_thread()
+        except Exception:
+            log.debug('清理系统权限操作线程失败', exc_info=True)
+        remaining = max(
+            0.0, SHUTDOWN_WAIT_BUDGET - (time.monotonic() - started))
+        try:
+            self._stop_engine(timeout=remaining)
         except Exception:
             log.exception('停止引擎失败')
         finally:

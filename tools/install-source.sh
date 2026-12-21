@@ -9,7 +9,8 @@ set -eu
 umask 022
 LC_ALL=C
 export LC_ALL
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=$SAFE_PATH
 export PATH
 
 usage() {
@@ -243,6 +244,15 @@ select_python() {
         cand="$DS5_PYTHON"
         case "$cand" in
             */*)
+                case "$cand" in
+                    /*) ;;
+                    *)
+                        cand_dir="$(CDPATH= cd -- "$(dirname -- "$cand")" 2>/dev/null && pwd -P)" || {
+                            die "DS5_PYTHON 不是可执行的 Python 解释器: $cand"
+                        }
+                        cand="$cand_dir/$(basename -- "$cand")"
+                        ;;
+                esac
                 if [ ! -f "$cand" ] || [ ! -x "$cand" ]; then
                     die "DS5_PYTHON 不是可执行的 Python 解释器: $cand"
                 fi
@@ -452,7 +462,9 @@ invoke_root_sh() {
     CUR_UID="$(id -u)"
     owner_ok=0
     if [ "$CUR_UID" -ne 0 ]; then
-        [ "$RV_OWNER" = "$CUR_UID" ] && owner_ok=1
+        if [ "$RV_OWNER" = "$CUR_UID" ] || [ "$RV_OWNER" = 0 ]; then
+            owner_ok=1
+        fi
     else
         [ "$RV_OWNER" = 0 ] && owner_ok=1
         for allowed in "${SUDO_UID:-}" "${PKEXEC_UID:-}"; do
@@ -517,29 +529,87 @@ invoke_root_sh() {
         )
         return $?
     fi
-    SUDO_BIN="$(command -v sudo 2>/dev/null || true)"
-    PKEXEC_BIN="$(command -v pkexec 2>/dev/null || true)"
-    if [ -n "$SUDO_BIN" ]; then
-        # Do not pass -E, and scrub loader/Python search paths plus any
-        # caller-supplied identity/startup variables before the privilege
-        # boundary; sudo's env_reset also keeps LD_LIBRARY_PATH out.
-        # sudo sets SUDO_USER/SUDO_UID/SUDO_GID for setup_root.sh.
-        (
-            umask 022
-            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
-                  PYTHONHOME PYTHONPATH PYTHONSTARTUP \
-                  SUDO_USER SUDO_UID SUDO_GID PKEXEC_UID DS5_USER \
-                  BASH_ENV ENV SUDO_ASKPASS CDPATH 2>/dev/null || true
-            unset SHELLOPTS BASHOPTS 2>/dev/null || true
-            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-            export PATH
-            printf '%s\n' "$RV_CONTENT" | env -u SHELLOPTS -u BASHOPTS \
-                "$SUDO_BIN" /bin/sh -s -- "$@"
-        )
-        return $?
+    # Resolve privilege front-ends from the fixed SAFE_PATH, never from the
+    # caller-controlled PATH, and validate each candidate after resolution
+    # (readlink -f follows symlinks; the final resolved path must be an
+    # absolute regular executable file, root-owned, not group/other writable).
+    # Symlink candidates are allowed only when their target passes validation.
+    PKEXEC_BIN=""
+    SUDO_BIN=""
+    priv_name=""
+    priv_found=""
+    priv_rest=""
+    priv_dir=""
+    priv_candidate=""
+    priv_resolved=""
+    priv_owner=""
+    priv_mode=""
+    for priv_name in pkexec sudo; do
+        priv_found=""
+        priv_rest="$SAFE_PATH:"
+        while [ -n "$priv_rest" ]; do
+            priv_dir="${priv_rest%%:*}"
+            priv_rest="${priv_rest#*:}"
+            [ -n "$priv_dir" ] || continue
+            case "$priv_dir" in
+                /*) ;;
+                *) continue ;;
+            esac
+            priv_candidate="$priv_dir/$priv_name"
+            if [ ! -e "$priv_candidate" ] && [ ! -L "$priv_candidate" ]; then
+                continue
+            fi
+            priv_resolved="$(readlink -f -- "$priv_candidate" 2>/dev/null || true)"
+            if [ -z "$priv_resolved" ] \
+                    || [ "${priv_resolved#/}" = "$priv_resolved" ] \
+                    || [ -L "$priv_resolved" ] \
+                    || [ ! -f "$priv_resolved" ]; then
+                printf '警告: 忽略不安全的提权工具（不是普通文件）: %s\n' \
+                    "$priv_candidate" >&2
+                continue
+            fi
+            priv_owner="$(stat -c %u -- "$priv_resolved" 2>/dev/null || true)"
+            if [ "$priv_owner" != "0" ]; then
+                printf '警告: 忽略不安全的提权工具（所有者不是 root）: %s\n' \
+                    "$priv_candidate" >&2
+                continue
+            fi
+            priv_mode="$(stat -c %a -- "$priv_resolved" 2>/dev/null || true)"
+            case "$priv_mode" in
+                ''|*[!0-7]*)
+                    printf '警告: 无法校验提权工具权限: %s\n' \
+                        "$priv_candidate" >&2
+                    continue
+                    ;;
+            esac
+            if [ $(( 0$priv_mode & 022 )) -ne 0 ]; then
+                printf '警告: 忽略组/其他用户可写的提权工具: %s\n' \
+                    "$priv_candidate" >&2
+                continue
+            fi
+            if [ ! -x "$priv_resolved" ]; then
+                printf '警告: 提权工具不可执行: %s\n' "$priv_candidate" >&2
+                continue
+            fi
+            priv_found="$priv_resolved"
+            break
+        done
+        if [ "$priv_name" = "pkexec" ]; then
+            PKEXEC_BIN="$priv_found"
+        else
+            SUDO_BIN="$priv_found"
+        fi
+    done
+    if [ -z "$PKEXEC_BIN" ] && [ -z "$SUDO_BIN" ]; then
+        ROOT_PRIV_TOOL_MISSING=1
+        return 127
     fi
+
+    # pkexec is preferred (matching ds5.appimage), but if it fails (for
+    # example exit 126/127 in SSH sessions without a polkit agent) fall back
+    # to a validated sudo.  Identity/loader variables stay scrubbed for both.
     if [ -n "$PKEXEC_BIN" ]; then
-        # pkexec sets PKEXEC_UID itself; never inherit caller identity vars.
+        priv_rc=0
         (
             umask 022
             unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
@@ -547,15 +617,36 @@ invoke_root_sh() {
                   SUDO_USER SUDO_UID SUDO_GID PKEXEC_UID DS5_USER \
                   BASH_ENV ENV SUDO_ASKPASS CDPATH 2>/dev/null || true
             unset SHELLOPTS BASHOPTS 2>/dev/null || true
-            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            PATH=$SAFE_PATH
             export PATH
             printf '%s\n' "$RV_CONTENT" | env -u SHELLOPTS -u BASHOPTS \
                 "$PKEXEC_BIN" /bin/sh -s -- "$@"
-        )
-        return $?
+        ) || priv_rc=$?
+        if [ "$priv_rc" -eq 0 ]; then
+            return 0
+        fi
+        if [ -n "$SUDO_BIN" ]; then
+            printf '提示: pkexec 执行失败（退出码 %s），回退使用 sudo。\n' \
+                "$priv_rc" >&2
+        fi
     fi
-    ROOT_PRIV_TOOL_MISSING=1
-    return 127
+    if [ -n "$SUDO_BIN" ]; then
+        priv_rc=0
+        (
+            umask 022
+            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT GCONV_PATH LOCPATH \
+                  PYTHONHOME PYTHONPATH PYTHONSTARTUP \
+                  SUDO_USER SUDO_UID SUDO_GID PKEXEC_UID DS5_USER \
+                  BASH_ENV ENV SUDO_ASKPASS CDPATH 2>/dev/null || true
+            unset SHELLOPTS BASHOPTS 2>/dev/null || true
+            PATH=$SAFE_PATH
+            export PATH
+            printf '%s\n' "$RV_CONTENT" | env -u SHELLOPTS -u BASHOPTS \
+                "$SUDO_BIN" /bin/sh -s -- "$@"
+        ) || priv_rc=$?
+        return "$priv_rc"
+    fi
+    return "$priv_rc"
 }
 
 root_script_path() {

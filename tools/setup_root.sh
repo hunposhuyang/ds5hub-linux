@@ -25,6 +25,9 @@ PERMS_SCRIPT=/usr/local/libexec/dualsense-linux-perms.sh
 HID_DRIVER_HELPER=/usr/local/libexec/dualsense-linux-hid-driver
 SUDOERS_FILE=/etc/sudoers.d/dualsense-linux-hid-driver
 SERVICE=/etc/systemd/system/dualsense-linux-perms.service
+STATE_DIR=/var/lib/dualsense-linux
+STATE_FILE=/var/lib/dualsense-linux/permissions-state
+PERMISSIONS_STATE_VERSION=1
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "setup_root.sh: must be run as root (e.g. sudo $0)" >&2
@@ -58,10 +61,14 @@ restore_legacy_hid_perms() {
 uninstall() {
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now dualsense-linux-perms.service >/dev/null 2>&1 || true
-        systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     rm -f "$SERVICE" "$UDEV_RULE" "$PERMS_SCRIPT" "$HID_DRIVER_HELPER" \
-        "$SUDOERS_FILE" "$MODULES_CONF"
+        "$SUDOERS_FILE" "$MODULES_CONF" "$STATE_FILE"
+    rmdir "$STATE_DIR" 2>/dev/null || true
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed dualsense-linux-perms.service >/dev/null 2>&1 || true
+    fi
     # Return vhci sysfs attributes to their kernel default (root-only).
     for f in /sys/devices/platform/vhci_hcd.*/attach \
              /sys/devices/platform/vhci_hcd.*/detach; do
@@ -528,6 +535,35 @@ else
     echo "warning: systemd not detected; vhci permissions are applied now" \
          "and by udev on device/module events, but no boot service was installed." >&2
 fi
+
+# Write a root-owned read-only state marker after every component has been
+# installed successfully.  Unprivileged diagnostics can read this marker even
+# when /etc/sudoers.d is root-only (0750 root:root), confirming the sudoers
+# drop-in without weakening the actual-content check when it is readable.
+if [ -L "$STATE_DIR" ] || { [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; }; then
+    echo "setup_root.sh: $STATE_DIR is not a real directory" >&2
+    exit 1
+fi
+mkdir -p "$STATE_DIR"
+state_dir_owner="$(stat -c %u "$STATE_DIR" 2>/dev/null || true)"
+if [ "$state_dir_owner" != 0 ]; then
+    echo "setup_root.sh: $STATE_DIR must be owned by root" >&2
+    exit 1
+fi
+chown root:root "$STATE_DIR"
+chmod 755 "$STATE_DIR"
+state_tmp="$(mktemp "$STATE_DIR/.permissions-state.XXXXXX")"
+cat > "$state_tmp" <<EOS
+FORMAT=$PERMISSIONS_STATE_VERSION
+UDEV_RULE_VERSION=4
+UDEV_RULE=$UDEV_RULE
+PERMS_HELPER=$PERMS_SCRIPT
+HID_DRIVER_HELPER=$HID_DRIVER_HELPER
+SUDOERS=$SUDOERS_FILE
+EOS
+chown root:root "$state_tmp"
+chmod 644 "$state_tmp"
+mv -f "$state_tmp" "$STATE_FILE"
 
 echo "DualSense access configured for user: $TARGET_USER"
 echo "permissions:"

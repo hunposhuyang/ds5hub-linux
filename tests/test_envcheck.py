@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import pwd
 import shlex
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ds5 import envcheck  # noqa: E402
+from ds5 import appimage, envcheck  # noqa: E402
 from ds5.audio_probe import AudioProbe, Capability  # noqa: E402
 
 
@@ -47,8 +48,15 @@ class EnvcheckTestBase(unittest.TestCase):
         self.tmp_path = Path(self.tmp.name)
         self.rule = self.tmp_path / '60-dualsense-linux-perms.rules'
         self.helper = self.tmp_path / 'dualsense-linux-perms.sh'
+        self.hid_helper = self.tmp_path / 'dualsense-linux-hid-driver'
+        self.sudoers = self.tmp_path / 'dualsense-linux-hid-driver.sudoers'
+        self.state_file = self.tmp_path / 'permissions-state'
         self.rule.write_text(envcheck.UDEV_RULE_VERSION_MARKER + '\n# rule\n')
         self.helper.write_text('#!/bin/sh\n')
+        self.hid_helper.write_text('#!/bin/sh\n')
+        user = pwd.getpwuid(os.getuid()).pw_name
+        self.sudoers.write_text(
+            f'{user} ALL=(root) NOPASSWD: {self.hid_helper} *\n')
 
     def _env(self, **extra):
         env = {
@@ -87,6 +95,12 @@ class EnvcheckTestBase(unittest.TestCase):
                               side_effect=kernel or default_kernel),
             mock.patch.object(envcheck, 'UDEV_RULE_PATH', str(self.rule)),
             mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(self.helper)),
+            mock.patch.object(
+                envcheck, 'HID_DRIVER_HELPER_PATH', str(self.hid_helper)),
+            mock.patch.object(envcheck, 'SUDOERS_PATH', str(self.sudoers)),
+            mock.patch.object(
+                envcheck, 'PERMISSIONS_STATE_PATH', str(self.state_file)),
+            mock.patch.object(appimage.glob, 'glob', return_value=[]),
             mock.patch.object(envcheck, 'probe_audio',
                               return_value=audio_probe or _audio_probe()),
         ]
@@ -351,6 +365,62 @@ class MissingDetectionTests(EnvcheckTestBase):
         by_id = {item['id']: item for item in report['items']}
         self.assertEqual(by_id['udev_permissions']['status'], 'ok')
 
+    def test_kernel_permission_check_includes_hid_helper_and_sudoers(self):
+        report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.OK)
+
+        self.hid_helper.unlink()
+        report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.WARNING)
+        self.assertIn('驱动 helper', by_id['udev_permissions']['detail'])
+        self.hid_helper.write_text('#!/bin/sh\n')
+
+        self.sudoers.unlink()
+        report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.WARNING)
+        self.assertIn('sudoers', by_id['udev_permissions']['detail'])
+        self.sudoers.write_text('otheruser ALL=(root) /bin/true\n')
+        report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.WARNING)
+        self.assertIn('版本过旧', by_id['udev_permissions']['detail'])
+        self.assertIn('sudoers', by_id['udev_permissions']['detail'])
+
+    def test_kernel_permission_unreadable_sudoers_requires_state_marker(self):
+        user = pwd.getpwuid(os.getuid()).pw_name
+        self.sudoers.write_text(
+            f'{user} ALL=(root) NOPASSWD: {self.hid_helper} *\n')
+        with mock.patch.object(
+                appimage, 'sudoers_state', return_value='unverified'), \
+                mock.patch.object(
+                    appimage, 'read_permissions_state', return_value=None):
+            report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.WARNING)
+        self.assertIn('无法确认', by_id['udev_permissions']['detail'])
+        self.assertIn('sudoers', by_id['udev_permissions']['detail'])
+
+        marker = {
+            'FORMAT': str(appimage.PERMISSIONS_STATE_VERSION),
+            'UDEV_RULE_VERSION': str(appimage.UDEV_RULE_VERSION),
+            'UDEV_RULE': str(self.rule),
+            'PERMS_HELPER': str(self.helper),
+            'HID_DRIVER_HELPER': str(self.hid_helper),
+            'SUDOERS': str(self.sudoers),
+        }
+        with mock.patch.object(
+                appimage, 'sudoers_state', return_value='unverified'), \
+                mock.patch.object(
+                    appimage, 'read_permissions_state',
+                    return_value=marker):
+            report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.OK)
+        self.assertIn('状态标记确认', by_id['udev_permissions']['detail'])
+
     def test_simulated_ssh_session_does_not_fail(self):
         env = {
             'HOME': str(self.tmp_path / 'home'),
@@ -518,6 +588,21 @@ class ProbeAndHelperTests(unittest.TestCase):
         self.assertEqual(args[:2], ['/usr/bin/python3', '-c'])
         self.assertEqual(run.call_args.kwargs['timeout'], 30)
 
+    def test_probe_imports_adds_isolated_flag_when_user_site_disabled(self):
+        payload = _all_ok_probe()
+        proc = SimpleNamespace(returncode=0, stdout=json.dumps(payload),
+                               stderr='')
+        env = {'PATH': '/usr/bin:/bin', 'PYTHONNOUSERSITE': '1'}
+        with mock.patch.object(envcheck, 'run_command',
+                               return_value=proc) as run:
+            result = envcheck.probe_imports(
+                python='/usr/bin/python3', env=env)
+        self.assertTrue(result['gi']['ok'])
+        args = run.call_args[0][0]
+        self.assertEqual(args[:3], ['/usr/bin/python3', '-s', '-c'])
+        self.assertEqual(run.call_args.kwargs['env']['PYTHONNOUSERSITE'],
+                         '1')
+
     def test_probe_imports_handles_bad_output(self):
         proc = SimpleNamespace(returncode=1, stdout='Traceback...',
                                stderr='ValueError: bad')
@@ -565,8 +650,13 @@ class ProbeAndHelperTests(unittest.TestCase):
 
     def test_mode_auto_detection_env_and_path(self):
         self.assertEqual(
-            envcheck.detect_mode('auto', env={'APPDIR': '/tmp/AppDir'}),
+            envcheck.detect_mode(
+                'auto', env={'APPIMAGE': '/tmp/a.AppImage',
+                             'APPDIR': '/tmp/AppDir'}),
             'appimage')
+        self.assertEqual(
+            envcheck.detect_mode('auto', env={'APPDIR': '/tmp/AppDir'}),
+            'appdir')
         self.assertEqual(
             envcheck.detect_mode('source', env={'APPDIR': '/tmp/AppDir'}),
             'source')
@@ -583,9 +673,14 @@ class ProbeAndHelperTests(unittest.TestCase):
             (appdir / 'AppRun').write_text('#!/bin/sh\n')
             self.assertEqual(
                 envcheck.detect_mode('auto', env={}, package_path=pkg),
-                'appimage')
+                'appdir')
             self.assertEqual(envcheck.detect_appdir(env={}, package_path=pkg),
                              appdir)
+
+    def test_cli_help_lists_appdir_mode(self):
+        help_text = envcheck._build_parser().format_help()
+        for mode in ('auto', 'source', 'appimage', 'appdir'):
+            self.assertIn(mode, help_text)
 
     def test_check_userland_source_uses_passed_env_and_venv(self):
         items = []
@@ -665,43 +760,217 @@ class ProbeAndHelperTests(unittest.TestCase):
             self.assertIn(str(appdir / 'usr/share/dualsense-linux'),
                           probe_env['PYTHONPATH'])
             self.assertIn(str(site), probe_env['PYTHONPATH'])
+            self.assertEqual(probe_env.get('PYTHONNOUSERSITE'), '1')
             self.assertNotIn('ENVCHECK_LEAK', probe_env)
             self.assertEqual(probe_env['CUSTOM_MARK'], '1')
 
-    def test_check_python_resolves_bundled_symlink_version(self):
+    def test_bundled_python_probes_isolate_user_site(self):
         with tempfile.TemporaryDirectory() as tmp:
             appdir = Path(tmp) / 'AppDir'
             bindir = appdir / 'usr/bin'
             bindir.mkdir(parents=True)
-            target = bindir / 'python3.11'
-            target.write_text('')
-            (bindir / 'python3').symlink_to('python3.11')
-            items = []
-            with mock.patch.object(
-                    envcheck, 'platform',
-                    SimpleNamespace(python_version=lambda: '3.9.0')), \
-                    mock.patch.object(
-                        envcheck, 'sys',
-                        SimpleNamespace(version_info=(3, 9))):
-                envcheck._check_python('appimage', appdir, items)
-            self.assertEqual(items[0]['id'], 'python')
-            self.assertEqual(items[0]['status'], envcheck.OK)
-            self.assertTrue(items[0]['bundled'])
+            python = bindir / 'python3'
+            python.write_text(
+                '#!/bin/sh\n'
+                'if [ "${1:-}" != "-s" ]; then\n'
+                '    echo "missing -s" >&2\n'
+                '    exit 41\n'
+                'fi\n'
+                'if [ "${PYTHONNOUSERSITE:-}" != "1" ]; then\n'
+                '    echo "missing PYTHONNOUSERSITE" >&2\n'
+                '    exit 42\n'
+                'fi\n'
+                'cat <<\'EOF\'\n'
+                + json.dumps(_all_ok_probe()) + '\n'
+                'EOF\n')
+            python.chmod(0o755)
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
+            result = envcheck.probe_imports(
+                python=str(python),
+                env=envcheck._appimage_python_env(appdir, env))
+            self.assertTrue(result['gi']['ok'], result)
 
-            target.unlink()
-            target_old = bindir / 'python3.9'
-            target_old.write_text('')
-            (bindir / 'python3').unlink()
-            (bindir / 'python3').symlink_to('python3.9')
+            version, error, verified = (
+                envcheck._probe_bundle_python_version(
+                    str(python), appdir, env))
+            self.assertFalse(verified)
+            self.assertIsNone(version)
+            self.assertIn('无法解析', error or '')
+
+            # --version response output is parsed with -s passed as well.
+            proc = SimpleNamespace(
+                returncode=0, stdout='Python 3.10.12\n', stderr='')
+            with mock.patch.object(envcheck, 'run_command',
+                                   return_value=proc) as run:
+                version, error, verified = (
+                    envcheck._probe_bundle_python_version(
+                        str(python), appdir, env))
+            self.assertEqual((version, error, verified),
+                             ('3.10.12', None, True))
+            args = run.call_args[0][0]
+            self.assertEqual(args[:3], [str(python), '-s', '--version'])
+            sub_env = run.call_args.kwargs['env']
+            self.assertEqual(sub_env.get('PYTHONNOUSERSITE'), '1')
+            self.assertEqual(sub_env.get('PYTHONSAFEPATH'), '1')
+
+    def _bundled_python_appdir(self, script_body, name='python3.11'):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        appdir = Path(tmp.name) / ('AppDir-' + name)
+        bindir = appdir / 'usr/bin'
+        bindir.mkdir(parents=True)
+        target = bindir / name
+        target.write_text('#!/bin/sh\n' + script_body)
+        target.chmod(0o755)
+        (bindir / 'python3').symlink_to(name)
+        return appdir
+
+    def test_check_python_resolves_bundled_symlink_version(self):
+        appdir = self._bundled_python_appdir(
+            'echo "Python 3.11.2"\n', name='python3.11')
+        items = []
+        with mock.patch.object(
+                envcheck, 'platform',
+                SimpleNamespace(python_version=lambda: '3.9.0')), \
+                mock.patch.object(
+                    envcheck, 'sys',
+                    SimpleNamespace(version_info=(3, 9))):
+            envcheck._check_python('appimage', appdir, items)
+        self.assertEqual(items[0]['id'], 'python')
+        self.assertEqual(items[0]['status'], envcheck.OK)
+        self.assertTrue(items[0]['bundled'])
+        self.assertIn('Python 3.11.2', items[0]['detail'])
+
+        appdir_old = self._bundled_python_appdir(
+            'echo "Python 3.9.18"\n', name='python3.9')
+        items = []
+        with mock.patch.object(
+                envcheck, 'platform',
+                SimpleNamespace(python_version=lambda: '3.9.0')), \
+                mock.patch.object(
+                    envcheck, 'sys',
+                    SimpleNamespace(version_info=(3, 9))):
+            envcheck._check_python('appimage', appdir_old, items)
+        self.assertEqual(items[0]['status'], envcheck.MISSING)
+
+    def test_check_python_rejects_unverifiable_bundled_python(self):
+        cases = {
+            'corrupt_nonzero': ('echo "broken" >&2; exit 3\n', '退出码 3'),
+            'empty_unparseable': ('exit 0\n', '输出无法解析'),
+        }
+        for label, (body, needle) in cases.items():
+            with self.subTest(case=label):
+                appdir = self._bundled_python_appdir(
+                    body, name='python3.11')
+                items = []
+                envcheck._check_python(
+                    'appimage', appdir, items,
+                    {'PATH': '/usr/bin:/bin'})
+                self.assertEqual(items[0]['status'], envcheck.MISSING)
+                self.assertTrue(items[0]['bundled'])
+                self.assertIn('无法验证', items[0]['detail'])
+                self.assertIn(needle, items[0]['detail'])
+                # Filename-derived version is still explicitly unverified.
+                self.assertIn('未验证', items[0]['detail'])
+                self.assertNotEqual(items[0]['status'], envcheck.OK)
+
+        # Empty/non-executable file named python3.11 must not report OK.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        appdir = Path(tmp.name) / 'AppDir-empty'
+        bindir = appdir / 'usr/bin'
+        bindir.mkdir(parents=True)
+        (bindir / 'python3.11').write_text('')
+        (bindir / 'python3').symlink_to('python3.11')
+        items = []
+        envcheck._check_python('appimage', appdir, items,
+                               {'PATH': '/usr/bin:/bin'})
+        self.assertEqual(items[0]['status'], envcheck.MISSING)
+        self.assertIn('无法验证', items[0]['detail'])
+        self.assertIn('不可执行', items[0]['detail'])
+
+    def test_check_python_bundled_timeout_is_not_ok(self):
+        appdir = self._bundled_python_appdir(
+            'echo "Python 3.10.12"\n', name='python3.10')
+        items = []
+        with mock.patch.object(
+                envcheck, 'run_command',
+                side_effect=subprocess.TimeoutExpired('python', 10)):
+            envcheck._check_python(
+                'appimage', appdir, items, {'PATH': '/usr/bin:/bin'})
+        self.assertEqual(items[0]['status'], envcheck.MISSING)
+        self.assertIn('超时', items[0]['detail'])
+        self.assertIn('无法验证', items[0]['detail'])
+
+    def test_check_python_bundled_normal_version_ok(self):
+        appdir = self._bundled_python_appdir(
+            'echo "Python 3.10.12"\n', name='python3.10')
+        items = []
+        with mock.patch.object(
+                envcheck, 'platform',
+                SimpleNamespace(python_version=lambda: '3.14.0')):
+            envcheck._check_python(
+                'appimage', appdir, items, {'PATH': '/usr/bin:/bin'})
+        self.assertEqual(items[0]['status'], envcheck.OK)
+        self.assertTrue(items[0]['bundled'])
+        self.assertIn('Python 3.10.12', items[0]['detail'])
+        self.assertNotIn('3.14', items[0]['detail'])
+
+    def test_kernel_module_info_modinfo_uses_clean_host_env(self):
+        proc = SimpleNamespace(
+            returncode=0, stdout='filename: /lib/modules/x/vhci-hcd.ko\n',
+            stderr='')
+        dirty_env = {
+            'PATH': '/usr/bin:/bin',
+            'LD_LIBRARY_PATH': '/appdir/usr/lib',
+            'LD_PRELOAD': '/bad.so',
+            'PYTHONPATH': '/appdir/site',
+            'PYTHONHOME': '/appdir/usr',
+            'GI_TYPELIB_PATH': '/appdir/typ',
+            'GCONV_PATH': '/appdir/gconv',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, dirty_env, clear=True), \
+                    mock.patch.object(envcheck, 'SYS_MODULE_DIR',
+                                      str(Path(tmp) / 'sys')), \
+                    mock.patch.object(envcheck, 'MODULES_DIR',
+                                      str(Path(tmp) / 'modules')), \
+                    mock.patch.object(envcheck, 'which',
+                                      return_value='/usr/bin/modinfo'), \
+                    mock.patch.object(envcheck.subprocess, 'run',
+                                      return_value=proc) as run:
+                info = envcheck.kernel_module_info('vhci-hcd')
+        self.assertTrue(info['available'])
+        env = run.call_args.kwargs['env']
+        for key in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'PYTHONPATH',
+                    'PYTHONHOME', 'GI_TYPELIB_PATH', 'GCONV_PATH'):
+            self.assertNotIn(key, env)
+        self.assertEqual(env.get('LC_ALL'), 'C')
+
+    def test_bundle_library_path_rejects_dangling_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp) / 'AppDir'
+            libdir = appdir / 'usr/lib'
+            libdir.mkdir(parents=True)
+            (libdir / 'libgtk-4.so.1').symlink_to('missing.so.1')
+            self.assertIsNone(envcheck._bundle_library_path(
+                appdir, 'libgtk-4.so.1'))
+            real = libdir / 'real.so.1'
+            real.write_bytes(b'ELF')
+            (libdir / 'libgtk-4.so.1').unlink()
+            (libdir / 'libgtk-4.so.1').symlink_to('real.so.1')
+            self.assertEqual(
+                envcheck._bundle_library_path(appdir, 'libgtk-4.so.1'),
+                str(libdir / 'libgtk-4.so.1'))
+            (libdir / 'libgtk-4.so.1').unlink()
+            (libdir / 'libgtk-4.so.1').symlink_to('missing.so.1')
             items = []
-            with mock.patch.object(
-                    envcheck, 'platform',
-                    SimpleNamespace(python_version=lambda: '3.9.0')), \
-                    mock.patch.object(
-                        envcheck, 'sys',
-                        SimpleNamespace(version_info=(3, 9))):
-                envcheck._check_python('appimage', appdir, items)
-            self.assertEqual(items[0]['status'], envcheck.MISSING)
+            with mock.patch.object(envcheck, 'find_library',
+                                   return_value=None):
+                envcheck._check_libraries('appimage', appdir, items)
+            by_id = {item['id']: item for item in items}
+            self.assertEqual(by_id['libgtk4']['status'], envcheck.MISSING)
+            self.assertNotIn('已捆绑', by_id['libgtk4']['detail'])
 
     def test_kernel_module_info_sysfs_modules_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -813,7 +1082,9 @@ class AppImageBundledTests(unittest.TestCase):
                 (libdir / soname).write_bytes(b'ELF')
             bindir = appdir / 'usr/bin'
             bindir.mkdir(parents=True)
-            (bindir / 'python3').write_text('')
+            bundled_py = bindir / 'python3'
+            bundled_py.write_text('#!/bin/sh\necho "Python 3.10.12"\n')
+            bundled_py.chmod(0o755)
             for command in ('pactl', 'parec', 'pacat', 'pw-cli', 'pw-dump',
                             'pw-cat', 'modprobe'):
                 path = bindir / command
@@ -821,8 +1092,15 @@ class AppImageBundledTests(unittest.TestCase):
                 path.chmod(0o755)
             rule = tmp_path / 'rule'
             helper = tmp_path / 'helper'
+            hid_helper = tmp_path / 'hid-helper'
+            sudoers = tmp_path / 'sudoers'
+            state = tmp_path / 'permissions-state'
             rule.write_text(envcheck.UDEV_RULE_VERSION_MARKER + '\n')
             helper.write_text('')
+            hid_helper.write_text('')
+            user = pwd.getpwuid(os.getuid()).pw_name
+            sudoers.write_text(
+                f'{user} ALL=(root) NOPASSWD: {hid_helper} *\n')
             env = {
                 'APPDIR': str(appdir),
                 'HOME': str(tmp_path / 'home'),
@@ -843,6 +1121,12 @@ class AppImageBundledTests(unittest.TestCase):
                                       return_value=ok_kernel), \
                     mock.patch.object(envcheck, 'UDEV_RULE_PATH', str(rule)), \
                     mock.patch.object(envcheck, 'PERMS_HELPER_PATH', str(helper)), \
+                    mock.patch.object(
+                        envcheck, 'HID_DRIVER_HELPER_PATH', str(hid_helper)), \
+                    mock.patch.object(envcheck, 'SUDOERS_PATH', str(sudoers)), \
+                    mock.patch.object(
+                        envcheck, 'PERMISSIONS_STATE_PATH', str(state)), \
+                    mock.patch.object(appimage.glob, 'glob', return_value=[]), \
                     mock.patch.object(envcheck, 'probe_audio',
                                       return_value=_audio_probe()):
                 report = envcheck.run_checks(
@@ -861,6 +1145,108 @@ class AppImageBundledTests(unittest.TestCase):
                 self.assertIn('已捆绑', by_id[item_id]['detail'])
             text = envcheck.format_report(report)
             self.assertIn('已捆绑', text)
+
+    def test_appimage_unbundled_python_does_not_report_bundled_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            appdir = tmp_path / 'AppDir'
+            typelibs = appdir / 'usr/lib/girepository-1.0'
+            typelibs.mkdir(parents=True)
+            (typelibs / 'Gtk-4.0.typelib').write_bytes(b'typelib')
+            site = appdir / 'usr/lib/python3.14/site-packages'
+            moddir = site / 'numpy'
+            moddir.mkdir(parents=True)
+            (moddir / '__init__.py').write_text('')
+            env = {'APPDIR': str(appdir), 'PATH': '/usr/bin:/bin'}
+            items = []
+            with mock.patch.object(
+                    envcheck, 'probe_imports',
+                    return_value=_all_ok_probe()):
+                envcheck._check_userland('appimage', env, appdir, items)
+            by_id = {item['id']: item for item in items}
+            self.assertEqual(by_id['gtk4']['status'], 'missing')
+            self.assertIn('未验证', by_id['gtk4']['detail'])
+            self.assertFalse(by_id['gtk4']['detail'].startswith('已捆绑:'))
+
+    def test_appimage_bundled_python_version_checked_not_current(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            appdir = tmp_path / 'AppDir'
+            bindir = appdir / 'usr/bin'
+            bindir.mkdir(parents=True)
+            python = bindir / 'python3'
+            python.write_text('#!/bin/sh\necho "Python 3.10.12"\n')
+            python.chmod(0o755)
+            items = []
+            env = {'PATH': '/usr/bin:/bin'}
+            with mock.patch.object(
+                    envcheck.platform, 'python_version',
+                    return_value='3.14.0'), \
+                    mock.patch.object(
+                        envcheck.sys, 'version_info', (3, 14)):
+                envcheck._check_python('appimage', appdir, items, env)
+            self.assertEqual(items[0]['status'], envcheck.OK)
+            self.assertTrue(items[0]['bundled'])
+            self.assertIn('Python 3.10.12', items[0]['detail'])
+            self.assertNotIn('3.14', items[0]['detail'])
+
+            python.write_text('#!/bin/sh\necho "Python 3.9.18"\n')
+            items = []
+            envcheck._check_python('appimage', appdir, items, env)
+            self.assertEqual(items[0]['status'], envcheck.MISSING)
+            self.assertIn('3.9.18', items[0]['detail'])
+
+            python.unlink()
+            items = []
+            envcheck._check_python('appimage', appdir, items, env)
+            self.assertEqual(items[0]['status'], envcheck.MISSING)
+            self.assertFalse(items[0].get('bundled'))
+            self.assertIn('未找到捆绑', items[0]['detail'])
+
+    def test_appimage_check_audio_prepends_bundled_bin_to_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp) / 'AppDir'
+            bindir = appdir / 'usr/bin'
+            bindir.mkdir(parents=True)
+            captured = {}
+
+            def fake_probe(env, resolve=None):
+                captured['env'] = dict(env)
+                return _audio_probe()
+
+            items = []
+            with mock.patch.object(
+                    envcheck, 'probe_audio', side_effect=fake_probe):
+                envcheck._check_audio(
+                    'appimage', {'PATH': '/usr/bin:/bin'}, appdir, items)
+            path = captured['env']['PATH'].split(':')
+            self.assertEqual(path[0], str(bindir))
+            self.assertIn('/usr/bin', path)
+
+    def test_source_mode_audio_env_path_unchanged(self):
+        captured = {}
+
+        def fake_probe(env, resolve=None):
+            captured['env'] = dict(env)
+            return _audio_probe()
+
+        with mock.patch.object(
+                envcheck, 'probe_audio', side_effect=fake_probe):
+            envcheck._check_audio(
+                'source', {'PATH': '/usr/bin:/bin'}, None, [])
+        self.assertEqual(captured['env']['PATH'], '/usr/bin:/bin')
+
+    def test_detect_appdir_mode_label(self):
+        report = envcheck.finalize_report(
+            'appdir',
+            envcheck.identify_distro({'ID': 'ubuntu', 'ID_LIKE': 'debian'}),
+            [], env={})
+        self.assertEqual(report['mode'], 'appdir')
+        self.assertIn('AppDir', report['mode_label'])
+        hint = envcheck._setup_root_hint(
+            'appdir', {'APPDIR': '/tmp/AppDir'})
+        self.assertEqual(
+            shlex.split(hint), ['/tmp/AppDir/AppRun', '--setup-root'])
 
     def test_appimage_missing_bundle_required_when_host_missing(self):
         with tempfile.TemporaryDirectory() as tmp:

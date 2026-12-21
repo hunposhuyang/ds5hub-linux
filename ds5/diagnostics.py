@@ -12,8 +12,8 @@ import os
 from . import appimage, envcheck
 
 MODULES_LOAD_PATH = '/etc/modules-load.d/dualsense-linux.conf'
-HID_DRIVER_HELPER_PATH = '/usr/local/libexec/dualsense-linux-hid-driver'
-SUDOERS_PATH = '/etc/sudoers.d/dualsense-linux-hid-driver'
+HID_DRIVER_HELPER_PATH = appimage.HID_DRIVER_HELPER_PATH
+SUDOERS_PATH = appimage.SUDOERS_PATH
 UDEV_RULE_PATH = envcheck.UDEV_RULE_PATH
 PERMS_HELPER_PATH = envcheck.PERMS_HELPER_PATH
 
@@ -35,30 +35,13 @@ def _vhci_attrs():
 
 
 def _current_user():
-    try:
-        import pwd
-        return pwd.getpwuid(os.getuid()).pw_name
-    except Exception:
-        return ''
+    return appimage._current_user()
 
 
 def _sudoers_text_ok(text):
     """Whether a sudoers text grants the current user the strict helper."""
-    user = _current_user()
-    for raw in (text or '').splitlines():
-        line = raw.strip()
-        if not line or line.startswith('#'):
-            continue
-        if 'NOPASSWD' not in line or HID_DRIVER_HELPER_PATH not in line:
-            continue
-        if '(root)' not in line:
-            continue
-        tokens = line.split()
-        if (user and tokens and tokens[0] != user and tokens[0] != 'ALL'
-                and not tokens[0].startswith('%')):
-            continue
-        return True
-    return False
+    return appimage.sudoers_text_ok(
+        text, helper_path=HID_DRIVER_HELPER_PATH)
 
 
 def _sudoers_state(path):
@@ -68,22 +51,7 @@ def _sudoers_state(path):
     process may be unable to stat or read the file even when it exists.
     Report that as unverified instead of silently treating it as configured.
     """
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return 'missing'
-    except PermissionError:
-        return 'unverified'
-    except OSError:
-        return 'missing'
-    try:
-        with open(path, encoding='utf-8', errors='replace') as f:
-            text = f.read()
-    except PermissionError:
-        return 'unverified'
-    except OSError:
-        return 'missing'
-    return 'ok' if _sudoers_text_ok(text) else 'outdated'
+    return appimage.sudoers_state(path, text_checker=_sudoers_text_ok)
 
 
 def _modules_load_ok(path):
@@ -104,11 +72,14 @@ def _modules_load_ok(path):
 
 def permission_status(*, rule_path=None, perms_helper_path=None,
                       hid_driver_helper_path=None, sudoers_path=None,
-                      vhci_attrs=None):
+                      vhci_attrs=None, state_path=None):
     """Check whether the system permission setup is installed and current.
 
     Returns ``{'ok': bool, 'missing': [...], 'outdated': [...],
-    'unverified': [...]}``.
+    'unverified': [...], 'state_confirmed': [...]}``.  When the sudoers
+    drop-in is unreadable (e.g. /etc/sudoers.d is 0750 root:root), a valid
+    root-owned state marker written by setup_root.sh confirms it; otherwise
+    it stays unverified and ``ok`` is False.
     """
     rule = UDEV_RULE_PATH if rule_path is None else rule_path
     perms_helper = (PERMS_HELPER_PATH if perms_helper_path is None
@@ -116,38 +87,14 @@ def permission_status(*, rule_path=None, perms_helper_path=None,
     hid_helper = (HID_DRIVER_HELPER_PATH if hid_driver_helper_path is None
                   else hid_driver_helper_path)
     sudoers = SUDOERS_PATH if sudoers_path is None else sudoers_path
-
-    missing = []
-    outdated = []
-    unverified = []
-
-    if not os.path.isfile(rule):
-        missing.append('udev 规则')
-    elif not appimage.udev_rule_is_current(rule):
-        outdated.append('udev 规则')
-    if not os.path.isfile(perms_helper):
-        missing.append('权限 helper')
-    if not os.path.isfile(hid_helper):
-        missing.append('驱动 helper')
-    sudoers_state = _sudoers_state(sudoers)
-    if sudoers_state == 'missing':
-        missing.append('sudoers')
-    elif sudoers_state == 'outdated':
-        outdated.append('sudoers')
-    elif sudoers_state == 'unverified':
-        unverified.append('sudoers')
-
-    attrs = _vhci_attrs() if vhci_attrs is None else list(vhci_attrs)
-    existing = [a for a in attrs if os.path.exists(a)]
-    if existing and not all(os.access(a, os.W_OK) for a in existing):
-        missing.append('vhci 权限')
-
-    return {
-        'ok': not missing and not outdated,
-        'missing': missing,
-        'outdated': outdated,
-        'unverified': unverified,
-    }
+    return appimage.permission_setup_status(
+        rule_path=rule,
+        perms_helper_path=perms_helper,
+        hid_driver_helper_path=hid_helper,
+        sudoers_path=sudoers,
+        vhci_attrs=vhci_attrs,
+        sudoers_state_fn=_sudoers_state,
+        state_path=state_path)
 
 
 def driver_status(items, *, modules_load_path=MODULES_LOAD_PATH):
@@ -227,7 +174,12 @@ def format_details(report, summary=None):
             lines.append('  运行依赖: 缺少 ' + (missing or '未知'))
         perm = summary.get('permission') or {}
         if perm.get('ok'):
-            if perm.get('unverified'):
+            if perm.get('state_confirmed'):
+                lines.append(
+                    '  系统权限: 已配置（未直接读取 '
+                    + '、'.join(perm['state_confirmed'])
+                    + '，已由 root 状态标记确认）')
+            elif perm.get('unverified'):
                 lines.append(
                     '  系统权限: 已配置（未确认 '
                     + '、'.join(perm['unverified']) + '）')
@@ -241,5 +193,8 @@ def format_details(report, summary=None):
                 parts.append('过旧 ' + '、'.join(perm['outdated']))
             if perm.get('unverified'):
                 parts.append('未确认 ' + '、'.join(perm['unverified']))
-            lines.append('  系统权限: ' + '；'.join(parts or ['未配置']))
+            line = '  系统权限: ' + '；'.join(parts or ['未配置'])
+            if perm.get('unverified'):
+                line += '（请重新运行 setup_root 配置）'
+            lines.append(line)
     return '\n'.join(lines)

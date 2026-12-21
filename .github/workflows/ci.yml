@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install test and build dependencies
         shell: bash
@@ -72,10 +74,19 @@ jobs:
             exit 1
           fi
           echo "VERSION: $version"
-          for script in tools/*.sh; do
+          for script in tools/*.sh ds5ctl ds5ui; do
+            shebang="$(head -n 1 "$script" || true)"
             echo "bash -n $script"
             bash -n "$script"
+            case "$shebang" in
+              *bash*) ;;
+              *sh*)
+                echo "sh -n $script"
+                sh -n "$script"
+                ;;
+            esac
           done
+          /usr/bin/python3 -m compileall -q ui ds5
 
       - name: Run unit tests
         shell: bash

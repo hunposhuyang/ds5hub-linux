@@ -34,7 +34,9 @@ usage() {
   APPIMAGETOOL          appimagetool 可执行文件路径或命令名（默认: appimagetool）
   APPIMAGE_RUNTIME      可选的固定 AppImage runtime 文件路径（传给 appimagetool --runtime-file）
   PYTHON                构建时使用的 Python 解释器（默认: /usr/bin/python3）
-  DS5_ENFORCE_BASELINE  设为 1 时若 glibc 符号版本高于 2.35 则构建失败
+  DS5_ENFORCE_BASELINE  设为 1 时强制 Ubuntu 22.04 基线（glibc 2.35、Python 3.10），否则构建失败
+  DS5_ALLOW_NON_BASELINE_PYTHON
+                        设为 1 时允许在发布/基线模式下显式覆盖 Python 3.10 检查（仍强制 glibc 基线）
 
 默认输出: build/DualSense-Linux-<version>-<arch>.AppImage
           （<arch> 由 uname -m 映射为 x86_64 或 aarch64）
@@ -46,6 +48,22 @@ EOF
 die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 warn() { printf '警告: %s\n' "$*" >&2; }
 info() { printf '%s\n' "$*"; }
+
+select_candidate_dir() {
+    local key="$1"
+    shift
+    local d
+    for d in "$@"; do
+        [ -n "$d" ] || continue
+        [ -d "$d" ] || continue
+        if [ -n "$(find "$d" -maxdepth 2 \( -type f -o -type l \) \
+                -name "$key" -print -quit 2>/dev/null || true)" ]; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
 
 validate_version() {
     local value="$1"
@@ -76,6 +94,11 @@ ENFORCE_BASELINE="${DS5_ENFORCE_BASELINE:-0}"
 case "$ENFORCE_BASELINE" in
     1|true|TRUE|yes|YES) ENFORCE_BASELINE=1 ;;
     *) ENFORCE_BASELINE=0 ;;
+esac
+ALLOW_NON_BASELINE_PYTHON="${DS5_ALLOW_NON_BASELINE_PYTHON:-0}"
+case "$ALLOW_NON_BASELINE_PYTHON" in
+    1|true|TRUE|yes|YES) ALLOW_NON_BASELINE_PYTHON=1 ;;
+    *) ALLOW_NON_BASELINE_PYTHON=0 ;;
 esac
 
 USE_APPIMAGETOOL=1
@@ -223,6 +246,11 @@ py_eval() {
 PY_VER="$(py_eval "$PYTHON_BIN" 'import sys; print("%d.%d" % sys.version_info[:2])')" \
     || die "无法查询 Python 版本: $PYTHON_BIN"
 [[ "$PY_VER" =~ ^[0-9]+\.[0-9]+$ ]] || die "无法解析 Python 版本: $PY_VER"
+
+if [ "$ENFORCE_BASELINE" -eq 1 ] && [ "$PY_VER" != "3.10" ] \
+        && [ "$ALLOW_NON_BASELINE_PYTHON" -ne 1 ]; then
+    die "Python 基线检查失败: 发布模式要求打包 Python 3.10（Ubuntu 22.04 基线），当前为 Python ${PY_VER}。请使用 /usr/bin/python3（3.10）构建；如确需使用其他版本，请显式设置 DS5_ALLOW_NON_BASELINE_PYTHON=1 覆盖。"
+fi
 
 SEL_STDLIB="$(py_eval "$PYTHON_BIN" 'import sysconfig; print(sysconfig.get_path("stdlib") or "")')" \
     || die "无法通过 sysconfig 查询 stdlib 路径"
@@ -500,20 +528,12 @@ PIPEWIRE_SPA_CANDIDATES+=(
     "/lib/${RAW_ARCH}-linux-gnu/spa-0.2"
     /usr/local/lib/spa-0.2
 )
-PIPEWIRE_MODULES_SRC=""
-for d in "${PIPEWIRE_MODULE_CANDIDATES[@]}"; do
-    if [ -n "$d" ] && [ -d "$d" ]; then
-        PIPEWIRE_MODULES_SRC="$d"
-        break
-    fi
-done
-SPA_PLUGINS_SRC=""
-for d in "${PIPEWIRE_SPA_CANDIDATES[@]}"; do
-    if [ -n "$d" ] && [ -d "$d" ]; then
-        SPA_PLUGINS_SRC="$d"
-        break
-    fi
-done
+PIPEWIRE_MODULES_SRC="$(select_candidate_dir \
+    'libpipewire-module-protocol-native.so' \
+    "${PIPEWIRE_MODULE_CANDIDATES[@]}" || true)"
+SPA_PLUGINS_SRC="$(select_candidate_dir \
+    'libspa-support.so' \
+    "${PIPEWIRE_SPA_CANDIDATES[@]}" || true)"
 PIPEWIRE_CONFIG_SRC=""
 if [ -d /usr/share/pipewire ]; then
     PIPEWIRE_CONFIG_SRC="/usr/share/pipewire"
@@ -667,16 +687,10 @@ if [ "${#AUDIO_TOOLS_MISSING_REQUIRED[@]}" -gt 0 ]; then
     add_fatal "缺少必需音频命令行工具: ${AUDIO_TOOLS_MISSING_REQUIRED[*]}（Pulse 协议主路径会强制打包这些工具）。安装示例: Debian/Ubuntu: sudo apt install pulseaudio-utils; Arch: sudo pacman -S libpulse; Fedora: sudo dnf install pulseaudio-utils"
 fi
 if [ -z "$PIPEWIRE_MODULES_SRC" ]; then
-    warn "未找到 PipeWire 模块目录 pipewire-0.3；AppDir 将不包含原生 PipeWire 客户端模块（仍可使用 Pulse 协议/ALSA 路径）。"
-elif [ ! -f "$PIPEWIRE_MODULES_SRC/libpipewire-module-protocol-native.so" ]; then
-    warn "PipeWire 模块目录 $PIPEWIRE_MODULES_SRC 缺少 libpipewire-module-protocol-native.so；跳过原生 PipeWire 模块打包。"
-    PIPEWIRE_MODULES_SRC=""
+    warn "未找到包含 libpipewire-module-protocol-native.so 的 PipeWire 模块目录（如 /usr/lib/pipewire-0.3）；AppDir 将不包含原生 PipeWire 客户端模块（仍可使用 Pulse 协议/ALSA 路径）。"
 fi
 if [ -z "$SPA_PLUGINS_SRC" ]; then
-    warn "未找到 PipeWire SPA 插件目录 spa-0.2；AppDir 将不包含原生 PipeWire 客户端插件。"
-elif [ -z "$SPA_SUPPORT_PLUGIN" ]; then
-    warn "PipeWire SPA 插件目录 $SPA_PLUGINS_SRC 缺少关键插件 libspa-support.so；跳过原生 PipeWire 插件打包。"
-    SPA_PLUGINS_SRC=""
+    warn "未找到包含 libspa-support.so 的 PipeWire SPA 插件目录（如 /usr/lib/spa-0.2）；AppDir 将不包含原生 PipeWire 客户端插件。"
 fi
 
 if [ "${#FATAL_ERRORS[@]}" -gt 0 ]; then
@@ -1188,7 +1202,14 @@ if [ "$#" -gt 0 ]; then
             ;;
         --check)
             shift
-            exec "$HERE/usr/bin/python__PY_VER__" -s -m ds5.envcheck --mode appimage "$@"
+            # A real AppImage sets APPIMAGE; an extracted AppDir/tar.gz only
+            # has APPDIR.  Report the matching mode label in envcheck.
+            if [ -n "${APPIMAGE:-}" ]; then
+                CHECK_MODE=appimage
+            else
+                CHECK_MODE=appdir
+            fi
+            exec "$HERE/usr/bin/python__PY_VER__" -s -m ds5.envcheck --mode "$CHECK_MODE" "$@"
             ;;
         --setup-root|--uninstall-system)
             exec "$HERE/usr/bin/python__PY_VER__" -s -m ds5.appimage "$@"
@@ -1200,8 +1221,9 @@ fi
 # gdk-pixbuf loader cache with @APPDIR@ substituted.  Prefer a stable,
 # reusable file inside the user's private XDG_RUNTIME_DIR, written atomically
 # (temporary file + mv, mode 0600).  Without a usable XDG_RUNTIME_DIR, fall
-# back to a unique mktemp file; if mktemp is unavailable/fails, leave
-# GDK_PIXBUF_MODULE_FILE unset instead of using a predictable /tmp path.
+# back to a fixed private per-user directory containing a reusable cache file;
+# if mktemp/mkdir is unavailable or fails, leave GDK_PIXBUF_MODULE_FILE unset
+# instead of using a predictable shared /tmp path.
 CACHE_SRC="$HERE/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
 if [ -f "$CACHE_SRC" ]; then
     CACHE_READY=0
@@ -1243,11 +1265,22 @@ if [ -f "$CACHE_SRC" ]; then
             fi
         fi
         if [ "$CACHE_READY" -eq 0 ]; then
-            CACHE_TMP="$(umask 077; mktemp "${TMPDIR:-/tmp}/dualsense-linux-pixbuf.XXXXXX" 2>/dev/null || true)"
-            if [ -n "$CACHE_TMP" ] && render_cache "$CACHE_TMP"; then
-                export GDK_PIXBUF_MODULE_FILE="$CACHE_TMP"
-            elif [ -n "$CACHE_TMP" ]; then
-                rm -f "$CACHE_TMP" 2>/dev/null || true
+            CACHE_BASE="${TMPDIR:-/tmp}"
+            CACHE_DIR="$CACHE_BASE/dualsense-linux-pixbuf-$(id -u)"
+            if [ ! -e "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
+                (umask 077; mkdir -- "$CACHE_DIR" 2>/dev/null) || true
+            fi
+            if runtime_dir_ok "$CACHE_DIR"; then
+                CACHE_TMP="$(umask 077; mktemp "$CACHE_DIR/.dualsense-linux-pixbuf.XXXXXX" 2>/dev/null || true)"
+                if [ -n "$CACHE_TMP" ] && render_cache "$CACHE_TMP"; then
+                    if mv -f "$CACHE_TMP" "$CACHE_DIR/loaders.cache" 2>/dev/null; then
+                        export GDK_PIXBUF_MODULE_FILE="$CACHE_DIR/loaders.cache"
+                    else
+                        rm -f "$CACHE_TMP" 2>/dev/null || true
+                    fi
+                elif [ -n "$CACHE_TMP" ]; then
+                    rm -f "$CACHE_TMP" 2>/dev/null || true
+                fi
             fi
         fi
     fi
@@ -1645,7 +1678,11 @@ else
 fi
 
 if [ "$ENFORCE_BASELINE" -eq 1 ] && [ "$PY_VER" != "3.10" ]; then
-    warn "发布模式基线提示: 当前打包 Python ${PY_VER}，Ubuntu 22.04 基线为 Python 3.10；glibc 仍按 GLIBC_${BASELINE_GLIBC} 强制检查，构建继续。"
+    if [ "$ALLOW_NON_BASELINE_PYTHON" -eq 1 ]; then
+        warn "发布模式基线覆盖: 当前打包 Python ${PY_VER}，Ubuntu 22.04 基线为 Python 3.10（已设置 DS5_ALLOW_NON_BASELINE_PYTHON=1）。"
+    else
+        die "Python 基线检查失败: 发布模式要求打包 Python 3.10（Ubuntu 22.04 基线），当前为 Python ${PY_VER}。请使用 /usr/bin/python3（3.10）构建；如确需使用其他版本，请显式设置 DS5_ALLOW_NON_BASELINE_PYTHON=1 覆盖。"
+    fi
 fi
 
 info "AppDir 已生成: $APP_DIR"

@@ -5,10 +5,12 @@ import contextlib
 import io
 import os
 import shlex
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -154,8 +156,32 @@ class AppImageDetectionTests(AppImageTestCase):
         self.assertEqual(hint, shlex.quote(expected) + ' --setup-root')
         with mock.patch.dict(os.environ, {}, clear=True):
             hint = appimage.manual_setup_hint()
-        self.assertIn('--setup-root', hint)
+        self.assertNotIn('./install.sh', hint)
         self.assertNotIn('DualSense-Linux-<arch>', hint)
+        self.assertIn('setup_root.sh', hint)
+        setup_script = shlex.split(hint)[-1]
+        self.assertTrue(os.path.isfile(setup_script))
+
+    def test_manual_setup_hint_appdir_and_extracted_install_script(self):
+        appdir = str(self.root / 'unpacked AppDir')
+        with mock.patch.dict(os.environ, {'APPDIR': appdir}, clear=True):
+            hint = appimage.manual_setup_hint()
+        apprun = os.path.join(appdir, 'AppRun')
+        self.assertEqual(hint, shlex.quote(apprun) + ' --setup-root')
+
+        cwd = os.getcwd()
+        extracted = self.root / 'extracted'
+        extracted.mkdir()
+        (extracted / 'install.sh').write_text('#!/bin/sh\n')
+        os.chdir(extracted)
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            hint = appimage.manual_setup_hint()
+        self.assertEqual(hint, './install.sh --setup-root')
+        # APPDIR/AppRun takes priority over a cwd install.sh.
+        with mock.patch.dict(os.environ, {'APPDIR': appdir}, clear=True):
+            hint = appimage.manual_setup_hint()
+        self.assertEqual(hint, shlex.quote(apprun) + ' --setup-root')
 
     def test_appdir_only_does_not_offer_system_setup(self):
         env = {'APPDIR': str(self.appdir)}
@@ -332,9 +358,29 @@ getent() { return 2; }
         self.assertIn('visudo -cf', text)
         self.assertIn('"$HID_DRIVER_HELPER"', text)
         self.assertIn('"$SUDOERS_FILE"', text)
+        # Root-owned read-only state marker for unreadable sudoers fallback.
+        self.assertIn(
+            'STATE_FILE=/var/lib/dualsense-linux/permissions-state', text)
+        self.assertIn('STATE_DIR=/var/lib/dualsense-linux', text)
+        self.assertIn('PERMISSIONS_STATE_VERSION=1', text)
+        self.assertIn('FORMAT=$PERMISSIONS_STATE_VERSION', text)
+        self.assertIn('UDEV_RULE_VERSION=4', text)
+        self.assertIn('HID_DRIVER_HELPER=$HID_DRIVER_HELPER', text)
+        self.assertIn('SUDOERS=$SUDOERS_FILE', text)
+        self.assertIn('chown root:root "$state_tmp"', text)
+        self.assertIn('chmod 644 "$state_tmp"', text)
+        self.assertIn('chmod 755 "$STATE_DIR"', text)
+        state_block = text[text.index('cat > "$state_tmp" <<EOS'):
+                           text.index('\nEOS\n', text.index(
+                               'cat > "$state_tmp" <<EOS'))]
+        for key in ('FORMAT', 'UDEV_RULE_VERSION', 'UDEV_RULE',
+                    'PERMS_HELPER', 'HID_DRIVER_HELPER', 'SUDOERS'):
+            self.assertIn(key + '=', state_block)
         uninstall = text[text.index('uninstall() {'):text.index('if [ "${1:-}" = "--uninstall" ]')]
         self.assertIn('"$HID_DRIVER_HELPER"', uninstall)
         self.assertIn('"$SUDOERS_FILE"', uninstall)
+        self.assertIn('"$STATE_FILE"', uninstall)
+        self.assertIn('rmdir "$STATE_DIR"', uninstall)
         self.assertIn('restore_legacy_hid_perms', uninstall)
 
     def test_strict_helper_validates_arguments_and_has_no_eval(self):
@@ -768,25 +814,51 @@ class PermissionSetupTests(AppImageTestCase):
     def test_permission_setup_needed_paths_and_vhci_permissions(self):
         rule = self.root / 'rule'
         helper = self.root / 'helper'
+        hid = self.root / 'hid-helper'
+        sudoers = self.root / 'sudoers'
+        hid.write_text('')
+        sudoers.write_text(
+            f'{appimage._current_user()} ALL=(root) NOPASSWD: '
+            f'{hid} *\n')
+        extra = {
+            'hid_driver_helper_path': str(hid),
+            'sudoers_path': str(sudoers),
+        }
         self.assertTrue(appimage.permission_setup_needed(
-            rule, helper, vhci_attrs=[]))
+            rule, helper, vhci_attrs=[], **extra))
         rule.write_text('')
         self.assertTrue(appimage.permission_setup_needed(
-            rule, helper, vhci_attrs=[]))
+            rule, helper, vhci_attrs=[], **extra))
         helper.write_text('')
         # Old/empty rule content is outdated and needs setup_root rerun.
         self.assertTrue(appimage.permission_setup_needed(
-            rule, helper, vhci_attrs=[]))
+            rule, helper, vhci_attrs=[], **extra))
         rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
         self.assertFalse(appimage.permission_setup_needed(
-            rule, helper, vhci_attrs=[]))
+            rule, helper, vhci_attrs=[], **extra))
+        # Missing helper/sudoers or a sudoers rule for another user still
+        # requires the one-time setup prompt.
+        hid.unlink()
+        self.assertTrue(appimage.permission_setup_needed(
+            rule, helper, vhci_attrs=[], **extra))
+        hid.write_text('')
+        sudoers.write_text('otheruser ALL=(root) NOPASSWD: '
+                           f'{hid} *\n')
+        self.assertTrue(appimage.permission_setup_needed(
+            rule, helper, vhci_attrs=[], **extra))
+        sudoers.unlink()
+        self.assertTrue(appimage.permission_setup_needed(
+            rule, helper, vhci_attrs=[], **extra))
+        sudoers.write_text(
+            f'{appimage._current_user()} ALL=(root) NOPASSWD: '
+            f'{hid} *\n')
         attr = self.root / 'attach'
         attr.write_text('')
         self.assertFalse(appimage.permission_setup_needed(
-            rule, helper, vhci_attrs=[attr]))
+            rule, helper, vhci_attrs=[attr], **extra))
         with mock.patch.object(appimage.os, 'access', return_value=False):
             self.assertTrue(appimage.permission_setup_needed(
-                rule, helper, vhci_attrs=[attr]))
+                rule, helper, vhci_attrs=[attr], **extra))
 
     def test_old_rule_content_and_unchanged_rule_marker_detection(self):
         old = self.root / 'old.rules'
@@ -826,12 +898,170 @@ class PermissionSetupTests(AppImageTestCase):
     def test_permission_setup_uses_module_paths_by_default(self):
         rule = self.root / 'rule2'
         helper = self.root / 'helper2'
+        hid = self.root / 'hid2'
+        sudoers = self.root / 'sudoers2'
         with mock.patch.object(appimage, 'UDEV_RULE_PATH', str(rule)), \
-                mock.patch.object(appimage, 'PERMS_HELPER_PATH', str(helper)):
+                mock.patch.object(appimage, 'PERMS_HELPER_PATH', str(helper)), \
+                mock.patch.object(
+                    appimage, 'HID_DRIVER_HELPER_PATH', str(hid)), \
+                mock.patch.object(appimage, 'SUDOERS_PATH', str(sudoers)):
             self.assertTrue(appimage.permission_setup_needed(vhci_attrs=[]))
             rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
             helper.write_text('')
+            hid.write_text('')
+            self.assertTrue(appimage.permission_setup_needed(vhci_attrs=[]))
+            sudoers.write_text(
+                f'{appimage._current_user()} ALL=(root) NOPASSWD: '
+                f'{hid} *\n')
             self.assertFalse(appimage.permission_setup_needed(vhci_attrs=[]))
+
+    def _state_text(self, rule, helper, hid, sudoers, *,
+                    format_version=None, rule_version=None,
+                    helper_path=None, sudoers_path=None):
+        fmt = (appimage.PERMISSIONS_STATE_VERSION
+               if format_version is None else format_version)
+        udev_ver = (appimage.UDEV_RULE_VERSION
+                    if rule_version is None else rule_version)
+        return (
+            f'FORMAT={fmt}\n'
+            f'UDEV_RULE_VERSION={udev_ver}\n'
+            f'UDEV_RULE={rule}\n'
+            f'PERMS_HELPER={helper}\n'
+            f'HID_DRIVER_HELPER={hid if helper_path is None else helper_path}\n'
+            f'SUDOERS={sudoers if sudoers_path is None else sudoers_path}\n'
+        )
+
+    @contextlib.contextmanager
+    def _root_state_stat(self, state_path, *,
+                         uid=0, mode=stat.S_IFREG | 0o644):
+        real_lstat = os.lstat
+        fake = SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=0)
+
+        def fake_lstat(path):
+            if os.fspath(path) == str(state_path):
+                return fake
+            return real_lstat(path)
+
+        def fake_fstat(_fd):
+            return fake
+
+        with mock.patch.object(
+                appimage.os, 'lstat', side_effect=fake_lstat), \
+                mock.patch.object(
+                    appimage.os, 'fstat', side_effect=fake_fstat):
+            yield
+
+    def test_unverified_sudoers_requires_valid_state_marker(self):
+        rule = self.root / 'rule3'
+        helper = self.root / 'helper3'
+        hid = self.root / 'hid3'
+        sudoers = self.root / 'sudoers3'
+        state = self.root / 'permissions-state'
+        rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
+        helper.write_text('')
+        hid.write_text('')
+        sudoers.write_text('')
+        kwargs = dict(
+            rule_path=str(rule), perms_helper_path=str(helper),
+            hid_driver_helper_path=str(hid),
+            sudoers_path=str(sudoers), vhci_attrs=[],
+            state_path=str(state))
+        needed_kwargs = dict(
+            hid_driver_helper_path=str(hid),
+            sudoers_path=str(sudoers), state_path=str(state))
+        with mock.patch.object(
+                appimage, 'sudoers_state', return_value='unverified'):
+            # No marker: unreadable sudoers must be treated as not configured.
+            status = appimage.permission_setup_status(**kwargs)
+            self.assertFalse(status['ok'])
+            self.assertEqual(status['unverified'], ['sudoers'])
+            self.assertEqual(status.get('state_confirmed'), [])
+            self.assertTrue(appimage.permission_setup_needed(
+                rule, helper, vhci_attrs=[], **needed_kwargs))
+
+            # Valid marker matching current format and paths confirms it.
+            state.write_text(self._state_text(rule, helper, hid, sudoers))
+            with self._root_state_stat(state):
+                status = appimage.permission_setup_status(**kwargs)
+                self.assertTrue(status['ok'])
+                self.assertEqual(status['unverified'], [])
+                self.assertEqual(status.get('state_confirmed'), ['sudoers'])
+                self.assertFalse(appimage.permission_setup_needed(
+                    rule, helper, vhci_attrs=[], **needed_kwargs))
+
+            bad_cases = (
+                ('format', self._state_text(
+                    rule, helper, hid, sudoers, format_version=0), 0, None),
+                ('rule_version', self._state_text(
+                    rule, helper, hid, sudoers, rule_version=3), 0, None),
+                ('helper_path', self._state_text(
+                    rule, helper, hid, sudoers, helper_path='/tmp/evil'), 0,
+                 None),
+                ('sudoers_path', self._state_text(
+                    rule, helper, hid, sudoers, sudoers_path='/tmp/evil'), 0,
+                 None),
+                ('owner', self._state_text(
+                    rule, helper, hid, sudoers), 1000, None),
+                ('group_writable', self._state_text(
+                    rule, helper, hid, sudoers), 0,
+                 stat.S_IFREG | 0o664),
+                ('world_writable', self._state_text(
+                    rule, helper, hid, sudoers), 0,
+                 stat.S_IFREG | 0o646),
+                ('symlink', self._state_text(
+                    rule, helper, hid, sudoers), 0,
+                 stat.S_IFLNK | 0o777),
+                ('directory', self._state_text(
+                    rule, helper, hid, sudoers), 0,
+                 stat.S_IFDIR | 0o755),
+            )
+            for label, content, uid, mode in bad_cases:
+                with self.subTest(case=label):
+                    state.write_text(content)
+                    mode_value = (stat.S_IFREG | 0o644
+                                  if mode is None else mode)
+                    with self._root_state_stat(
+                            state, uid=uid, mode=mode_value):
+                        status = appimage.permission_setup_status(**kwargs)
+                    self.assertFalse(status['ok'])
+                    self.assertEqual(status['unverified'], ['sudoers'])
+                    self.assertEqual(status.get('state_confirmed'), [])
+
+    def test_readable_sudoers_actual_content_wins_over_state_marker(self):
+        rule = self.root / 'rule4'
+        helper = self.root / 'helper4'
+        hid = self.root / 'hid4'
+        sudoers = self.root / 'sudoers4'
+        state = self.root / 'permissions-state4'
+        rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
+        helper.write_text('')
+        hid.write_text('')
+        state.write_text(self._state_text(rule, helper, hid, sudoers))
+        # Valid readable sudoers is OK even with a stale/invalid marker.
+        sudoers.write_text(
+            f'{appimage._current_user()} ALL=(root) NOPASSWD: '
+            f'{hid} *\n')
+        state.write_text('FORMAT=0\n')
+        with self._root_state_stat(state):
+            status = appimage.permission_setup_status(
+                rule_path=str(rule), perms_helper_path=str(helper),
+                hid_driver_helper_path=str(hid),
+                sudoers_path=str(sudoers), vhci_attrs=[],
+                state_path=str(state))
+        self.assertTrue(status['ok'])
+        self.assertEqual(status['unverified'], [])
+        # Outdated readable sudoers is reported even with a valid marker.
+        sudoers.write_text('otheruser ALL=(root) /bin/true\n')
+        state.write_text(self._state_text(rule, helper, hid, sudoers))
+        with self._root_state_stat(state):
+            status = appimage.permission_setup_status(
+                rule_path=str(rule), perms_helper_path=str(helper),
+                hid_driver_helper_path=str(hid),
+                sudoers_path=str(sudoers), vhci_attrs=[],
+                state_path=str(state))
+        self.assertFalse(status['ok'])
+        self.assertEqual(status['outdated'], ['sudoers'])
+        self.assertEqual(status.get('state_confirmed'), [])
 
     def test_prompt_marker_path_and_one_time_logic(self):
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -928,6 +1158,97 @@ class PermissionSetupTests(AppImageTestCase):
             (fallback / '.local' / 'share' / 'icons').is_dir())
 
 
+class PermissionsStateMarkerTests(AppImageTestCase):
+    def test_parse_permissions_state_stricts_format(self):
+        parsed = appimage.parse_permissions_state(
+            '# comment\n\nFORMAT=1\nSUDOERS=/etc/sudoers.d/x\n')
+        self.assertEqual(
+            parsed, {'FORMAT': '1', 'SUDOERS': '/etc/sudoers.d/x'})
+        self.assertIsNone(appimage.parse_permissions_state(''))
+        self.assertIsNone(appimage.parse_permissions_state('\n# only\n'))
+        self.assertIsNone(appimage.parse_permissions_state('FORMAT\n'))
+        self.assertIsNone(appimage.parse_permissions_state(
+            'FORMAT=1\nFORMAT=2\n'))
+        self.assertIsNone(appimage.parse_permissions_state(
+            'FORMAT=1\nBAD\x01=v\n'))
+
+    @contextlib.contextmanager
+    def _fake_root_stat(self, state_path, *,
+                        uid=0, mode=stat.S_IFREG | 0o644):
+        real_lstat = os.lstat
+        fake = SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=0)
+
+        def fake_lstat(path):
+            if os.fspath(path) == str(state_path):
+                return fake
+            return real_lstat(path)
+
+        def fake_fstat(_fd):
+            return fake
+
+        with mock.patch.object(
+                appimage.os, 'lstat', side_effect=fake_lstat), \
+                mock.patch.object(
+                    appimage.os, 'fstat', side_effect=fake_fstat):
+            yield
+
+    def test_read_permissions_state_validates_owner_mode_and_type(self):
+        state = self.root / 'permissions-state'
+        state.write_text(
+            'FORMAT=1\nUDEV_RULE_VERSION=4\nUDEV_RULE=/r\n'
+            'PERMS_HELPER=/p\nHID_DRIVER_HELPER=/h\nSUDOERS=/s\n')
+        self.assertIsNone(appimage.read_permissions_state(state))
+        self.assertIsNone(
+            appimage.read_permissions_state(self.root / 'missing-state'))
+        with self._fake_root_stat(state):
+            parsed = appimage.read_permissions_state(state)
+        self.assertEqual(parsed['FORMAT'], '1')
+        self.assertEqual(parsed['SUDOERS'], '/s')
+        bad_stats = (
+            ('owner', 1000, stat.S_IFREG | 0o644),
+            ('group_writable', 0, stat.S_IFREG | 0o664),
+            ('world_writable', 0, stat.S_IFREG | 0o646),
+            ('symlink', 0, stat.S_IFLNK | 0o777),
+            ('directory', 0, stat.S_IFDIR | 0o755),
+        )
+        for label, uid, mode in bad_stats:
+            with self.subTest(case=label):
+                with self._fake_root_stat(state, uid=uid, mode=mode):
+                    self.assertIsNone(appimage.read_permissions_state(state))
+        # Symlinks on disk are rejected even before the ownership check.
+        link = self.root / 'state-link'
+        link.symlink_to(state)
+        self.assertIsNone(appimage.read_permissions_state(link))
+
+    def test_permissions_state_matches_format_and_paths(self):
+        rule = self.root / 'r'
+        helper = self.root / 'p'
+        hid = self.root / 'h'
+        sudoers = self.root / 's'
+        data = {
+            'FORMAT': str(appimage.PERMISSIONS_STATE_VERSION),
+            'UDEV_RULE_VERSION': str(appimage.UDEV_RULE_VERSION),
+            'UDEV_RULE': str(rule),
+            'PERMS_HELPER': str(helper),
+            'HID_DRIVER_HELPER': str(hid),
+            'SUDOERS': str(sudoers),
+        }
+        kwargs = dict(
+            rule_path=str(rule), perms_helper_path=str(helper),
+            hid_driver_helper_path=str(hid), sudoers_path=str(sudoers))
+        self.assertTrue(appimage.permissions_state_matches(data, **kwargs))
+        for key in data:
+            with self.subTest(mutated=key):
+                changed = dict(data)
+                changed[key] = 'changed'
+                self.assertFalse(
+                    appimage.permissions_state_matches(changed, **kwargs))
+        extra = dict(data, EXTRA='1')
+        self.assertFalse(appimage.permissions_state_matches(extra, **kwargs))
+        self.assertFalse(appimage.permissions_state_matches(None, **kwargs))
+        self.assertFalse(appimage.permissions_state_matches({}, **kwargs))
+
+
 class PrivilegeCommandTests(AppImageTestCase):
     def test_privilege_command_uses_fixed_safe_path(self):
         fakebin = self.root / 'fakebin'
@@ -974,6 +1295,7 @@ class PrivilegeCommandTests(AppImageTestCase):
         with mock.patch.object(appimage, '_which',
                                side_effect=fake_which):
             self.assertEqual(appimage._privilege_command(), (None, None))
+            self.assertEqual(appimage._privilege_candidates(), [])
 
         # Invalid pkexec falls back to a valid sudo.
         def validate(path):
@@ -984,10 +1306,28 @@ class PrivilegeCommandTests(AppImageTestCase):
                 mock.patch.object(appimage, '_validate_privilege_tool',
                                   side_effect=validate):
             command, tool = appimage._privilege_command(['--uninstall'])
+            candidates = appimage._privilege_candidates(['--uninstall'])
         self.assertEqual(
             command,
             [str(fake_sudo), '/bin/sh', '-s', '--', '--uninstall'])
         self.assertEqual(tool, str(fake_sudo))
+        self.assertEqual(candidates, [(command, tool)])
+
+        # Both validated tools are returned in pkexec-first order.
+        def validate_all(path):
+            return path
+
+        with mock.patch.object(appimage, '_which',
+                               side_effect=fake_which), \
+                mock.patch.object(appimage, '_validate_privilege_tool',
+                                  side_effect=validate_all):
+            candidates = appimage._privilege_candidates(['--uninstall'])
+        self.assertEqual(candidates, [
+            ([str(fake_pkexec), '/bin/sh', '-s', '--', '--uninstall'],
+             str(fake_pkexec)),
+            ([str(fake_sudo), '/bin/sh', '-s', '--', '--uninstall'],
+             str(fake_sudo)),
+        ])
 
     def test_validate_privilege_tool_checks_type_owner_and_mode(self):
         fake = self.root / 'pkexec'
@@ -1010,10 +1350,89 @@ class PrivilegeCommandTests(AppImageTestCase):
         self.assertIsNone(check(stat.S_IFREG | 0o757, 0))
         self.assertIsNone(check(stat.S_IFREG | 0o755, 1000))
         self.assertIsNone(check(stat.S_IFDIR | 0o755, 0))
-        self.assertIsNone(check(stat.S_IFLNK | 0o777, 0))
         self.assertIsNone(check(stat.S_IFREG | 0o755, 0, access=False))
         self.assertIsNone(appimage._validate_privilege_tool('relative/pkexec'))
         self.assertIsNone(appimage._validate_privilege_tool(''))
+
+        # A real symlink candidate is allowed when it resolves to a
+        # root-owned, non-writable executable; the target is validated.
+        root_target = None
+        for candidate in ('/bin/sh', '/usr/bin/sh', '/usr/bin/env',
+                          '/usr/bin/sudo', '/usr/bin/pkexec'):
+            real = os.path.realpath(candidate)
+            try:
+                st = os.stat(real)
+            except OSError:
+                continue
+            if (stat.S_ISREG(st.st_mode) and st.st_uid == 0
+                    and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                    and os.access(real, os.X_OK)):
+                root_target = real
+                break
+        self.assertIsNotNone(root_target)
+        link = self.root / 'pkexec-link'
+        link.symlink_to(root_target)
+        self.assertEqual(
+            appimage._validate_privilege_tool(str(link)),
+            os.path.realpath(root_target))
+
+        # A symlink to a user-owned executable is rejected after resolution.
+        user_link = self.root / 'pkexec-user-link'
+        user_link.symlink_to(fake)
+        self.assertIsNone(appimage._validate_privilege_tool(str(user_link)))
+
+        # If the resolved path itself is a symlink (race), reject it.
+        race_link = self.root / 'pkexec-race-link'
+        race_link.symlink_to(root_target)
+        with mock.patch.object(appimage.os.path, 'realpath',
+                               return_value=str(race_link)):
+            self.assertIsNone(
+                appimage._validate_privilege_tool(str(fake)))
+
+
+class _FakePopen:
+    def __init__(self, returncode=0, stdout=b'', stderr=b'', pid=424242):
+        self.pid = pid
+        self.returncode = None
+        self._returncode = returncode
+        self._stdout = stdout
+        self._stderr = stderr
+        self.communicate_calls = []
+        self.wait_calls = []
+
+    def communicate(self, input=None, timeout=None):
+        self.communicate_calls.append((input, timeout))
+        self.returncode = self._returncode
+        return self._stdout, self._stderr
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+class _TimeoutFakePopen(_FakePopen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._wait_count = 0
+
+    def communicate(self, input=None, timeout=None):
+        self.communicate_calls.append((input, timeout))
+        raise subprocess.TimeoutExpired(
+            ['/usr/bin/pkexec'], timeout if timeout is not None else 0)
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        self._wait_count += 1
+        if self._wait_count == 1:
+            raise subprocess.TimeoutExpired(
+                ['/usr/bin/pkexec'], timeout if timeout is not None else 0)
+        self.returncode = -9
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
 
 
 class SetupRootTests(AppImageTestCase):
@@ -1164,7 +1583,7 @@ class SetupRootTests(AppImageTestCase):
             'SUDO_USER': 'spoofed',
             'PKEXEC_UID': '0',
         })
-        proc = SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+        proc = _FakePopen()
         with mock.patch.dict(os.environ, env, clear=True):
             with mock.patch.object(appimage, '_which',
                                    side_effect=lambda name, path=None:
@@ -1172,15 +1591,20 @@ class SetupRootTests(AppImageTestCase):
                                    else None), \
                     mock.patch.object(appimage, '_validate_privilege_tool',
                                       side_effect=lambda path: path), \
-                    mock.patch.object(appimage.subprocess, 'run',
-                                      return_value=proc) as run:
+                    mock.patch.object(appimage.subprocess, 'Popen',
+                                      return_value=proc) as popen:
                 ok, message = appimage.run_setup_root()
         self.assertTrue(ok)
         self.assertIn('完成', message)
-        args = run.call_args[0][0]
+        self.assertEqual(
+            proc.communicate_calls, [(script.read_bytes(), 300.0)])
+        args = popen.call_args[0][0]
         self.assertEqual(args, ['/usr/bin/pkexec', '/bin/sh', '-s', '--'])
-        kwargs = run.call_args.kwargs
-        self.assertEqual(kwargs['input'], script.read_bytes())
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs['start_new_session'], True)
+        self.assertEqual(kwargs['stdin'], subprocess.PIPE)
+        self.assertEqual(kwargs['stdout'], subprocess.PIPE)
+        self.assertEqual(kwargs['stderr'], subprocess.PIPE)
         child_env = kwargs['env']
         for key in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'PYTHONPATH',
                     'PYTHONHOME', 'GCONV_PATH', 'LOCPATH', 'SUDO_USER',
@@ -1192,27 +1616,69 @@ class SetupRootTests(AppImageTestCase):
         self.assertEqual(child_env['DISPLAY'], ':42')
         self.assertEqual(child_env['HOME'], str(self.home))
 
+    def test_run_setup_root_uses_default_timeout_for_nan_and_inf_env(self):
+        self._make_script()
+        for raw in ('nan', 'inf', '-inf'):
+            with self.subTest(raw=raw):
+                env = dict(self.env)
+                env['DS5_SETUP_TIMEOUT'] = raw
+                proc = _FakePopen()
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with mock.patch.object(
+                            appimage, '_which',
+                            side_effect=lambda name, path=None:
+                            '/usr/bin/pkexec' if name == 'pkexec'
+                            else None), \
+                            mock.patch.object(
+                                appimage, '_validate_privilege_tool',
+                                side_effect=lambda path: path), \
+                            mock.patch.object(
+                                appimage.subprocess, 'Popen',
+                                return_value=proc):
+                        ok, _message = appimage.run_setup_root()
+                self.assertTrue(ok)
+                self.assertEqual(proc.communicate_calls[0][1], 300.0)
+
+    def test_resolve_setup_timeout_rejects_invalid_values(self):
+        for raw in ('nan', 'NaN', 'inf', '-inf', '+inf', 'Infinity',
+                    '0', '-1', 'not-a-number'):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    appimage._resolve_setup_timeout(
+                        None, {'DS5_SETUP_TIMEOUT': raw}),
+                    float(appimage.SETUP_ROOT_TIMEOUT))
+        for value in (float('nan'), float('inf'), float('-inf'), 0, -3,
+                      'invalid', None):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    appimage._resolve_setup_timeout(value, {}),
+                    float(appimage.SETUP_ROOT_TIMEOUT))
+        self.assertEqual(
+            appimage._resolve_setup_timeout(
+                None, {'DS5_SETUP_TIMEOUT': '12.5'}), 12.5)
+        self.assertEqual(appimage._resolve_setup_timeout(7, {}), 7.0)
+
     def test_run_setup_root_falls_back_to_sudo_and_extra_args(self):
         self._make_script()
-        proc = SimpleNamespace(returncode=0, stdout='', stderr='')
+        proc = _FakePopen(stdout='', stderr='')
         with mock.patch.dict(os.environ, self.env, clear=True):
             with mock.patch.object(appimage, '_which',
                                    side_effect=lambda name, path=None:
                                    '/usr/bin/sudo' if name == 'sudo' else None), \
                     mock.patch.object(appimage, '_validate_privilege_tool',
                                       side_effect=lambda path: path), \
-                    mock.patch.object(appimage.subprocess, 'run',
-                                      return_value=proc) as run:
+                    mock.patch.object(appimage.subprocess, 'Popen',
+                                      return_value=proc) as popen:
                 ok, message = appimage.run_setup_root(['--uninstall'])
         self.assertTrue(ok)
         self.assertIn('完成', message)
         self.assertEqual(
-            run.call_args[0][0],
+            popen.call_args[0][0],
             ['/usr/bin/sudo', '/bin/sh', '-s', '--', '--uninstall'])
 
     def test_run_uninstall_system_uses_uninstall_arg(self):
         self._make_script()
-        proc = SimpleNamespace(returncode=0, stdout='', stderr='')
+        proc = _FakePopen(stdout='', stderr='')
         with mock.patch.dict(os.environ, self.env, clear=True):
             with mock.patch.object(appimage, '_which',
                                    side_effect=lambda name, path=None:
@@ -1220,12 +1686,12 @@ class SetupRootTests(AppImageTestCase):
                                    else None), \
                     mock.patch.object(appimage, '_validate_privilege_tool',
                                       side_effect=lambda path: path), \
-                    mock.patch.object(appimage.subprocess, 'run',
-                                      return_value=proc) as run:
+                    mock.patch.object(appimage.subprocess, 'Popen',
+                                      return_value=proc) as popen:
                 ok, message = appimage.run_uninstall_system()
         self.assertTrue(ok)
         self.assertEqual(
-            run.call_args[0][0],
+            popen.call_args[0][0],
             ['/usr/bin/pkexec', '/bin/sh', '-s', '--', '--uninstall'])
 
     def test_missing_privilege_tool_and_failure_exit(self):
@@ -1236,8 +1702,8 @@ class SetupRootTests(AppImageTestCase):
         self.assertFalse(ok)
         self.assertIn('pkexec', message)
         self.assertIn('sudo', message)
-        proc = SimpleNamespace(returncode=1, stdout='oops-out',
-                               stderr='oops-err')
+        proc = _FakePopen(returncode=1, stdout=b'oops-out',
+                          stderr=b'oops-err')
         with mock.patch.dict(os.environ, self.env, clear=True):
             with mock.patch.object(appimage, '_which',
                                    side_effect=lambda name, path=None:
@@ -1245,12 +1711,124 @@ class SetupRootTests(AppImageTestCase):
                                    else None), \
                     mock.patch.object(appimage, '_validate_privilege_tool',
                                       side_effect=lambda path: path), \
-                    mock.patch.object(appimage.subprocess, 'run',
+                    mock.patch.object(appimage.subprocess, 'Popen',
                                       return_value=proc):
                 ok, message = appimage.run_setup_root()
         self.assertFalse(ok)
         self.assertIn('退出码 1', message)
         self.assertIn('oops-err', message)
+
+    def test_run_setup_root_pkexec_failure_falls_back_to_sudo(self):
+        self._make_script()
+        pkexec_proc = _FakePopen(returncode=126, stdout=b'',
+                                 stderr=b'no polkit agent')
+        sudo_proc = _FakePopen(returncode=0, stdout=b'', stderr=b'')
+        which_map = {'pkexec': '/usr/bin/pkexec', 'sudo': '/usr/bin/sudo'}
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.object(
+                    appimage, '_which',
+                    side_effect=lambda name, path=None: which_map.get(name)), \
+                    mock.patch.object(appimage, '_validate_privilege_tool',
+                                      side_effect=lambda path: path), \
+                    mock.patch.object(
+                        appimage.subprocess, 'Popen',
+                        side_effect=[pkexec_proc, sudo_proc]) as popen:
+                ok, message = appimage.run_setup_root(['--uninstall'])
+        self.assertTrue(ok)
+        self.assertIn('完成', message)
+        self.assertIn('sudo', message)
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(
+            popen.call_args_list[0][0][0],
+            ['/usr/bin/pkexec', '/bin/sh', '-s', '--', '--uninstall'])
+        self.assertEqual(
+            popen.call_args_list[1][0][0],
+            ['/usr/bin/sudo', '/bin/sh', '-s', '--', '--uninstall'])
+        self.assertEqual(pkexec_proc.communicate_calls[0][1], 300.0)
+        self.assertEqual(sudo_proc.communicate_calls[0][1], 300.0)
+
+    def test_run_setup_root_start_failure_falls_back_to_sudo(self):
+        self._make_script()
+        sudo_proc = _FakePopen(returncode=0, stdout=b'', stderr=b'')
+        which_map = {'pkexec': '/usr/bin/pkexec', 'sudo': '/usr/bin/sudo'}
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.object(
+                    appimage, '_which',
+                    side_effect=lambda name, path=None: which_map.get(name)), \
+                    mock.patch.object(appimage, '_validate_privilege_tool',
+                                      side_effect=lambda path: path), \
+                    mock.patch.object(
+                        appimage.subprocess, 'Popen',
+                        side_effect=[OSError('exec format error'),
+                                     sudo_proc]) as popen:
+                ok, message = appimage.run_setup_root()
+        self.assertTrue(ok)
+        self.assertIn('完成', message)
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(
+            popen.call_args_list[1][0][0],
+            ['/usr/bin/sudo', '/bin/sh', '-s', '--'])
+
+    def test_run_setup_root_reports_combined_failure_for_all_candidates(self):
+        self._make_script()
+        pkexec_proc = _FakePopen(returncode=126, stdout=b'',
+                                 stderr=b'no polkit agent')
+        sudo_proc = _FakePopen(returncode=1, stdout=b'',
+                               stderr=b'sudo: a terminal is required')
+        which_map = {'pkexec': '/usr/bin/pkexec', 'sudo': '/usr/bin/sudo'}
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.object(
+                    appimage, '_which',
+                    side_effect=lambda name, path=None: which_map.get(name)), \
+                    mock.patch.object(appimage, '_validate_privilege_tool',
+                                      side_effect=lambda path: path), \
+                    mock.patch.object(
+                        appimage.subprocess, 'Popen',
+                        side_effect=[pkexec_proc, sudo_proc]) as popen:
+                ok, message = appimage.run_setup_root()
+        self.assertFalse(ok)
+        self.assertEqual(popen.call_count, 2)
+        self.assertIn('pkexec', message)
+        self.assertIn('sudo', message)
+        self.assertIn('126', message)
+        self.assertIn('退出码 1', message)
+        self.assertIn('no polkit agent', message)
+        self.assertIn('a terminal is required', message)
+
+    def test_run_setup_root_does_not_retry_invalid_or_fail_forever(self):
+        self._make_script()
+        from_which = {'pkexec': '/usr/bin/pkexec', 'sudo': '/usr/bin/sudo'}
+        proc = _FakePopen(returncode=1, stdout=b'', stderr=b'denied')
+
+        def validate(path):
+            return None
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.object(
+                    appimage, '_which',
+                    side_effect=lambda name, path=None: from_which.get(name)), \
+                    mock.patch.object(appimage, '_validate_privilege_tool',
+                                      side_effect=validate), \
+                    mock.patch.object(appimage.subprocess, 'Popen') as popen:
+                ok, message = appimage.run_setup_root()
+        self.assertFalse(ok)
+        self.assertIn('pkexec', message)
+        self.assertIn('sudo', message)
+        popen.assert_not_called()
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.object(
+                    appimage, '_which',
+                    side_effect=lambda name, path=None: from_which.get(name)), \
+                    mock.patch.object(appimage, '_validate_privilege_tool',
+                                      side_effect=lambda path: path), \
+                    mock.patch.object(
+                        appimage.subprocess, 'Popen',
+                        side_effect=[proc, proc]) as popen:
+                ok, message = appimage.run_setup_root()
+        self.assertFalse(ok)
+        self.assertEqual(popen.call_count, 2)
+        self.assertIn('denied', message)
 
     def test_source_mode_falls_back_to_repo_setup_script(self):
         env = dict(self.env)
@@ -1258,7 +1836,7 @@ class SetupRootTests(AppImageTestCase):
         env.pop('APPIMAGE', None)
         script = ROOT / 'tools' / 'setup_root.sh'
         self.assertTrue(script.is_file())
-        proc = SimpleNamespace(returncode=0, stdout='', stderr='')
+        proc = _FakePopen(stdout='', stderr='')
         with mock.patch.dict(os.environ, env, clear=True):
             with mock.patch.object(appimage, '_which',
                                    side_effect=lambda name, path=None:
@@ -1266,11 +1844,195 @@ class SetupRootTests(AppImageTestCase):
                                    else None), \
                     mock.patch.object(appimage, '_validate_privilege_tool',
                                       side_effect=lambda path: path), \
-                    mock.patch.object(appimage.subprocess, 'run',
-                                      return_value=proc) as run:
+                    mock.patch.object(appimage.subprocess, 'Popen',
+                                      return_value=proc):
                 ok, _message = appimage.run_setup_root()
         self.assertTrue(ok)
-        self.assertEqual(run.call_args.kwargs['input'], script.read_bytes())
+        self.assertEqual(proc.communicate_calls[0][0], script.read_bytes())
+
+    def test_run_setup_root_timeout_kills_process_group(self):
+        self._make_script()
+        proc = _TimeoutFakePopen()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(
+                    appimage, '_which',
+                    side_effect=lambda name, path=None:
+                    '/usr/bin/pkexec' if name == 'pkexec' else None), \
+                mock.patch.object(appimage, '_validate_privilege_tool',
+                                  side_effect=lambda path: path), \
+                mock.patch.object(appimage.subprocess, 'Popen',
+                                  return_value=proc), \
+                mock.patch.object(appimage.os, 'killpg') as killpg, \
+                mock.patch.object(appimage, 'SETUP_ROOT_KILL_GRACE', 0.25):
+            ok, message = appimage.run_setup_root(timeout=2)
+        self.assertFalse(ok)
+        self.assertIn('超时', message)
+        self.assertIn('进程组', message)
+        self.assertEqual(proc.communicate_calls[-1][1], 2.0)
+        self.assertEqual(
+            killpg.call_args_list,
+            [mock.call(proc.pid, signal.SIGTERM),
+             mock.call(proc.pid, signal.SIGKILL)])
+        self.assertEqual(proc.wait_calls, [0.25, 0.25])
+
+    def test_run_setup_root_timeout_terminates_real_child_process_group(self):
+        self._make_script()
+        pidfile = self.root / 'child.pid'
+        command = [
+            '/bin/sh', '-c',
+            'sleep 30 & echo $! > "$1"; wait', 'sh', str(pidfile)]
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(
+                    appimage, '_privilege_candidates',
+                    return_value=[(command, 'pkexec-test')]), \
+                mock.patch.object(appimage, 'SETUP_ROOT_KILL_GRACE', 0.2):
+            ok, message = appimage.run_setup_root(timeout=1.0)
+        self.assertFalse(ok)
+        self.assertIn('超时', message)
+        self.assertTrue(pidfile.is_file())
+        child_pid = int(pidfile.read_text().strip())
+
+        def still_running():
+            try:
+                stat_text = Path('/proc', str(child_pid), 'stat').read_text()
+            except OSError:
+                return False
+            return stat_text.rsplit(')', 1)[1].split()[0] != 'Z'
+
+        deadline = time.time() + 2
+        while time.time() < deadline and still_running():
+            time.sleep(0.02)
+        self.assertFalse(
+            still_running(), f'child process {child_pid} still running')
+
+    def test_cancel_active_setup_without_active_process_returns_false(self):
+        with mock.patch.object(appimage, '_active_setup_proc', None), \
+                mock.patch.object(appimage, '_active_setup_cancelled', False):
+            self.assertFalse(appimage.cancel_active_setup())
+            self.assertFalse(appimage.cancel_active_setup())
+
+    def test_cancel_active_setup_real_process_group_and_idempotent(self):
+        self._make_script()
+        pidfile = self.root / 'cancel-child.pid'
+        ready = self.root / 'cancel-ready'
+        sudo_marker = self.root / 'sudo-fallback-ran'
+        slow_command = [
+            '/bin/sh', '-c',
+            'trap "" TERM\n'
+            '( trap "" TERM; echo ready > "$2"; sleep 30 ) &\n'
+            'echo $! > "$1"\n'
+            'wait',
+            'sh', str(pidfile), str(ready)]
+        fallback_command = [
+            '/bin/sh', '-c', 'echo ran > "$1"', 'sh', str(sudo_marker)]
+        result = {}
+        candidates = [(slow_command, 'pkexec-test'),
+                      (fallback_command, 'sudo-test')]
+
+        def worker():
+            result['value'] = appimage.run_setup_root(timeout=30)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(
+                    appimage, '_privilege_candidates',
+                    return_value=candidates), \
+                mock.patch.object(appimage, 'SETUP_CANCEL_GRACE', 0.1):
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                    ready.is_file() and pidfile.is_file()):
+                time.sleep(0.02)
+            self.assertTrue(ready.is_file() and pidfile.is_file())
+            child_pid = int(pidfile.read_text().strip())
+            start = time.monotonic()
+            first = appimage.cancel_active_setup()
+            second = appimage.cancel_active_setup()
+            elapsed = time.monotonic() - start
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(first)
+        self.assertFalse(second)
+        self.assertLess(elapsed, 0.8)
+        self.assertFalse(sudo_marker.exists())
+        self.assertIn('value', result)
+        ok, message = result['value']
+        self.assertFalse(ok)
+        self.assertIn('取消', message)
+
+        def still_running():
+            try:
+                stat_text = Path('/proc', str(child_pid), 'stat').read_text()
+            except OSError:
+                return False
+            return stat_text.rsplit(')', 1)[1].split()[0] != 'Z'
+
+        deadline = time.time() + 2
+        while time.time() < deadline and still_running():
+            time.sleep(0.02)
+        self.assertFalse(
+            still_running(), f'cancelled child {child_pid} still running')
+
+    def test_terminate_process_group_kills_grandchild_after_parent_exit(self):
+        pidfile = self.root / 'grandchild.pid'
+        ready = self.root / 'grandchild-ready'
+        child_ready = self.root / 'grandchild-trap-ready'
+        script = (
+            'trap "exit 0" TERM\n'
+            '( trap "" TERM; echo ready > "$3"; sleep 30 ) &\n'
+            'echo $! > "$1"\n'
+            'echo ready > "$2"\n'
+            'wait\n')
+        proc = subprocess.Popen(
+            ['/bin/sh', '-c', script, 'sh', str(pidfile), str(ready),
+             str(child_ready)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline and not (
+                    ready.is_file() and child_ready.is_file()):
+                time.sleep(0.02)
+            self.assertTrue(ready.is_file() and child_ready.is_file())
+            child_pid = int(pidfile.read_text().strip())
+            self.assertTrue(appimage._process_group_alive(proc.pid))
+            appimage._terminate_process_group(proc, grace=0.5)
+            self.assertIsNotNone(proc.poll())
+            self.assertFalse(appimage._process_group_alive(proc.pid))
+
+            def still_running():
+                try:
+                    stat_text = Path('/proc', str(child_pid), 'stat').read_text()
+                except OSError:
+                    return False
+                return stat_text.rsplit(')', 1)[1].split()[0] != 'Z'
+
+            self.assertFalse(
+                still_running(),
+                f'grandchild {child_pid} survived process-group kill')
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def test_uninstall_reload_order_and_reset_failed(self):
+        text = (ROOT / 'tools' / 'setup_root.sh').read_text(encoding='utf-8')
+        uninstall = text[text.index('uninstall() {'):
+                          text.index('if [ "${1:-}" = "--uninstall" ]')]
+        rm_index = uninstall.index('rm -f "$SERVICE"')
+        disable_index = uninstall.index('systemctl disable --now')
+        reload_index = uninstall.index('systemctl daemon-reload')
+        self.assertLess(disable_index, rm_index)
+        self.assertLess(rm_index, reload_index)
+        self.assertIn('systemctl reset-failed dualsense-linux-perms.service',
+                      uninstall)
+        self.assertLess(reload_index,
+                        uninstall.index('systemctl reset-failed'))
 
     def test_cli_dispatch_and_exit_codes(self):
         with mock.patch.object(appimage, 'run_setup_root',

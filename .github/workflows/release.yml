@@ -107,7 +107,8 @@ jobs:
             libasound2 libopus0 libpulse0 libpipewire-0.3-0 \
             libpipewire-0.3-modules libspa-0.2-modules \
             pulseaudio-utils pipewire-bin \
-            squashfs-tools libfuse2 file curl ca-certificates
+            squashfs-tools libfuse2 file curl ca-certificates \
+            xvfb xauth
           # RNNoise is optional and may be absent from Ubuntu 22.04 repositories.
           if apt-cache show librnnoise0 >/dev/null 2>&1; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends librnnoise0 || \
@@ -134,6 +135,14 @@ jobs:
           import scipy  # noqa: F401
           print("Python", sys.version.split()[0], "with gi/GTK4/libadwaita/GdkPixbuf/numpy/scipy OK")
           PY
+
+      - name: Run unit tests
+        shell: bash
+        env:
+          PYTHON: /usr/bin/python3
+        run: |
+          set -euo pipefail
+          xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -v
 
       - name: Download appimagetool
         shell: bash

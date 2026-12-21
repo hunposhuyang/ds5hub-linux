@@ -281,6 +281,18 @@ class TrayAvailableTests(unittest.TestCase):
         tray._update_available()
         self.assertFalse(tray.available)
 
+    def test_dbus_error_domain_matches_real_glib_error(self):
+        from gi.repository import Gio, GLib  # noqa: E402
+        from ui.tray import _dbus_error_is_unsupported  # noqa: E402
+
+        domain = GLib.quark_from_string('g-dbus-error-quark')
+        unsupported = GLib.Error.new_literal(
+            domain, 'no such property', Gio.DBusError.UNKNOWN_PROPERTY)
+        self.assertTrue(_dbus_error_is_unsupported(unsupported))
+        transient = GLib.Error.new_literal(
+            domain, 'message timed out', Gio.DBusError.NO_REPLY)
+        self.assertFalse(_dbus_error_is_unsupported(transient))
+
     def test_query_host_registered_and_fallback(self):
         from gi.repository import GLib  # noqa: E402
 
@@ -292,8 +304,14 @@ class TrayAvailableTests(unittest.TestCase):
         self.assertTrue(tray._query_host_registered(WATCHER))
         bus.host_registered = False
         self.assertFalse(tray._query_host_registered(WATCHER))
-        bus.query_error = GLib.Error('property unsupported')
+        bus.query_error = GLib.Error(
+            'GDBus.Error:org.freedesktop.DBus.Error.UnknownProperty: '
+            'no such property')
         self.assertTrue(tray._query_host_registered(WATCHER))
+        bus.query_error = GLib.Error(
+            'GDBus.Error:org.freedesktop.DBus.Error.NoReply: '
+            'message timed out')
+        self.assertFalse(tray._query_host_registered(WATCHER))
 
         tray._bus = None
         self.assertFalse(tray._query_host_registered(WATCHER))
@@ -580,6 +598,184 @@ class AppSignalTests(unittest.TestCase):
         self.assertTrue(app2._quitting)
         self.assertEqual(app2.quit_calls, 1)
 
+    def test_quit_signal_forces_exit_during_privileged_operation(self):
+        app = self.app
+        win = mock.Mock()
+        app.win = win
+        app._uninstall_in_progress = True
+        app._show_operation_in_progress_dialog = mock.Mock()
+        self.assertTrue(app._on_quit_signal())
+        self.assertTrue(app._quitting)
+        win.close.assert_called_once_with()
+        self.assertFalse(app._show_operation_in_progress_dialog.called)
+
+    def test_shutdown_join_privileged_thread_is_bounded(self):
+        app = self.app
+        app.win = mock.Mock()
+        app.tray = mock.Mock()
+        timeouts = []
+
+        class StuckPrivilegedThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                timeouts.append(timeout)
+
+        app._privileged_thread = StuckPrivilegedThread()
+        app.do_shutdown()
+        self.assertEqual(len(timeouts), 1)
+        self.assertIsNotNone(timeouts[0])
+        self.assertGreater(timeouts[0], 0)
+        self.assertLessEqual(timeouts[0], 5)
+        self.assertTrue(app.tray.close.called)
+        self.assertEqual(app.base_shutdown_calls, 1)
+
+    def test_handle_signal_sync_first_quits_then_repeat_hard_exits(self):
+        app = self.app
+        win = mock.Mock()
+        app.win = win
+        exit_mock = mock.Mock()
+        with mock.patch.object(self.app_mod.os, '_exit', exit_mock), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'cancel_active_setup',
+                    return_value=False, create=True):
+            app._handle_signal_sync(signal.SIGTERM)
+            self.assertTrue(app._quitting)
+            self.assertEqual(win.close.call_count, 1)
+            exit_mock.assert_not_called()
+
+            app._handle_signal_sync(signal.SIGTERM)
+            self.assertEqual(win.close.call_count, 1)
+            exit_mock.assert_called_once_with(128 + signal.SIGTERM)
+
+    def test_python_signal_handler_escalates_repeated_signal(self):
+        app = self.app
+        win = mock.Mock()
+        app.win = win
+        installed = {}
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+            return signal.SIG_DFL
+
+        with mock.patch.object(
+                self.app_mod.signal, 'signal',
+                side_effect=fake_signal), \
+                mock.patch.object(
+                    self.app_mod.signal, 'getsignal',
+                    return_value=signal.SIG_DFL), \
+                mock.patch.object(
+                    self.app_mod.os, '_exit', mock.Mock()) as exit_mock, \
+                mock.patch.object(
+                    self.app_mod.appimage, 'cancel_active_setup',
+                    return_value=False, create=True):
+            app._install_signal_handlers()
+            self.assertIn(signal.SIGTERM, installed)
+            handler = installed[signal.SIGTERM]
+            handler(signal.SIGTERM, None)
+            self.assertTrue(app._quitting)
+            self.assertEqual(win.close.call_count, 1)
+            exit_mock.assert_not_called()
+            handler(signal.SIGTERM, None)
+            exit_mock.assert_called_once_with(128 + signal.SIGTERM)
+
+    def test_fallback_signal_handler_escalates_second_signal(self):
+        app = self.app
+        win = mock.Mock()
+        app.win = win
+        self.fake_glib.unix_signal_add = None
+        installed = {}
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+            return signal.SIG_DFL
+
+        with mock.patch.object(
+                self.app_mod.signal, 'signal',
+                side_effect=fake_signal), \
+                mock.patch.object(
+                    self.app_mod.signal, 'getsignal',
+                    return_value=signal.SIG_DFL), \
+                mock.patch.object(
+                    self.app_mod.os, '_exit', mock.Mock()) as exit_mock, \
+                mock.patch.object(
+                    self.app_mod.appimage, 'cancel_active_setup',
+                    return_value=False, create=True):
+            app._install_signal_handlers()
+            handler = installed[signal.SIGINT]
+            handler(signal.SIGINT, None)
+            self.assertEqual(app._pending_quit_signal, signal.SIGINT)
+            self.assertFalse(app._quitting)
+            self.assertFalse(win.close.called)
+            exit_mock.assert_not_called()
+            handler(signal.SIGINT, None)
+            exit_mock.assert_called_once_with(128 + signal.SIGINT)
+
+    def test_shutdown_cancels_stuck_privileged_thread(self):
+        app = self.app
+        app.tray = mock.Mock()
+        joins = []
+
+        class StuckPrivilegedThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                joins.append(timeout)
+
+        app._privileged_thread = StuckPrivilegedThread()
+        cancel = mock.Mock(return_value=True)
+        with mock.patch.object(
+                self.app_mod.appimage, 'cancel_active_setup',
+                cancel, create=True):
+            app.do_shutdown()
+        cancel.assert_called_once_with()
+        self.assertEqual(len(joins), 2)
+        self.assertEqual(
+            joins[0], self.app_mod.PRIVILEGED_SHUTDOWN_JOIN_TIMEOUT)
+        self.assertGreater(joins[1], 0)
+        self.assertLessEqual(
+            joins[1], self.app_mod.PRIVILEGED_CANCEL_JOIN_TIMEOUT)
+        self.assertTrue(app.tray.close.called)
+        self.assertEqual(app.base_shutdown_calls, 1)
+
+    def test_signal_source_removal_is_idempotent_and_restores_handlers(self):
+        app = self.app
+        installed = {}
+        previous = {
+            signal.SIGTERM: 'prev-term',
+            signal.SIGINT: 'prev-int',
+            signal.SIGHUP: 'prev-hup',
+        }
+
+        def fake_getsignal(sig):
+            return installed.get(sig, previous[sig])
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+
+        with mock.patch.object(
+                self.app_mod.signal, 'signal',
+                side_effect=fake_signal), \
+                mock.patch.object(
+                    self.app_mod.signal, 'getsignal',
+                    side_effect=fake_getsignal):
+            app._install_signal_handlers()
+            app._install_signal_handlers()
+            self.assertEqual(len(self.signal_calls), 3)
+            self.assertEqual(set(installed), set(previous))
+            sources = list(app._signal_sources)
+            app._remove_signal_sources()
+            self.assertEqual(
+                sorted(self.removed_sources), sorted(sources))
+            self.assertEqual(app._signal_sources, [])
+            self.assertEqual(installed, previous)
+            removed_count = len(self.removed_sources)
+            app._remove_signal_sources()
+            self.assertEqual(len(self.removed_sources), removed_count)
+            self.assertEqual(installed, previous)
+
     def test_fallback_signal_handler_sets_flag_and_timeout_polls(self):
         app = self.app
         self.fake_glib.unix_signal_add = None
@@ -735,6 +931,10 @@ class AppSignalTests(unittest.TestCase):
             self.assertTrue(self.idle_calls)
             callback, args = self.idle_calls[-1]
             callback(*args)
+            # Engine restart is asynchronous; run its worker explicitly.
+            self.assertFalse(app.engine.start.called)
+            start_target = thread_cls.call_args.kwargs['target']
+            start_target()
         self.assertTrue(app.engine.stop.called)
         self.assertFalse(app._uninstall_in_progress)
         self.assertTrue(app.engine.start.called)

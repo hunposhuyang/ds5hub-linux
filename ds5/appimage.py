@@ -7,14 +7,20 @@ from __future__ import annotations
 
 import argparse
 import glob
+import math
 import os
+import platform
 import re
 import shlex
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
@@ -23,9 +29,16 @@ PROMPT_MARKER_VERSION = 4
 PROMPT_MARKER_CONTENT = f'prompted v{PROMPT_MARKER_VERSION}\n'.encode()
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
+HID_DRIVER_HELPER_PATH = '/usr/local/libexec/dualsense-linux-hid-driver'
+SUDOERS_PATH = '/etc/sudoers.d/dualsense-linux-hid-driver'
+PERMISSIONS_STATE_PATH = '/var/lib/dualsense-linux/permissions-state'
+PERMISSIONS_STATE_VERSION = 1
 UDEV_RULE_VERSION = 4
 UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
 SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+SETUP_ROOT_TIMEOUT = 300
+SETUP_ROOT_KILL_GRACE = 5.0
+SETUP_CANCEL_GRACE = 0.2
 
 _DANGEROUS_ENV_PREFIXES = ('LD_', 'PYTHON')
 _DANGEROUS_ENV_NAMES = {
@@ -347,7 +360,22 @@ def manual_setup_hint(env=None):
         if not os.path.isabs(appimage_path):
             appimage_path = os.path.abspath(appimage_path)
         return shlex.quote(appimage_path) + ' --setup-root'
-    return './install.sh --setup-root'
+    appdir = appdir_path(env)
+    if appdir:
+        if not os.path.isabs(appdir):
+            appdir = os.path.abspath(appdir)
+        apprun = os.path.join(appdir, 'AppRun')
+        return shlex.quote(apprun) + ' --setup-root'
+    if os.path.isfile(os.path.join(os.getcwd(), 'install.sh')):
+        return './install.sh --setup-root'
+    repo_root = _repo_root()
+    setup_script = os.path.join(repo_root, 'tools', 'setup_root.sh')
+    if os.path.isfile(setup_script):
+        return 'sudo sh ' + shlex.quote(setup_script)
+    install_source = os.path.join(repo_root, 'tools', 'install-source.sh')
+    if os.path.isfile(install_source):
+        return 'sudo sh ' + shlex.quote(install_source) + ' --setup-root'
+    return 'sudo sh tools/setup_root.sh'
 
 
 def should_offer_setup_prompt():
@@ -379,10 +407,543 @@ def udev_rule_is_current(path):
                for line in text.splitlines())
 
 
+def _current_user():
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return ''
+
+
+def _current_groups(user=None):
+    names = set()
+    try:
+        import grp
+        import pwd
+    except Exception:
+        return names
+    try:
+        gids = set(os.getgroups())
+    except Exception:
+        gids = set()
+    try:
+        gids.add(os.getgid())
+    except Exception:
+        pass
+    if user:
+        try:
+            pw = pwd.getpwnam(user)
+            gids.add(pw.pw_gid)
+        except Exception:
+            pass
+    for gid in gids:
+        try:
+            names.add(grp.getgrgid(gid).gr_name)
+        except Exception:
+            continue
+    if user:
+        try:
+            for entry in grp.getgrall():
+                if user in entry.gr_mem:
+                    names.add(entry.gr_name)
+        except Exception:
+            pass
+    return names
+
+
+def _sudoers_lines(text):
+    pending = ''
+    for raw in (text or '').splitlines():
+        line = raw.rstrip('\r')
+        if pending:
+            line = pending + line
+            pending = ''
+        stripped = line.rstrip()
+        if stripped.endswith('\\'):
+            backslashes = len(stripped) - len(stripped.rstrip('\\'))
+            if backslashes % 2 == 1:
+                pending = stripped[:-1] + ' '
+                continue
+        yield line
+    if pending:
+        yield pending
+
+
+def _sudoers_user_spec_matches(spec, user, groups):
+    entries = []
+    for raw in re.split(r'[,\s]+', str(spec or '')):
+        entry = raw.strip()
+        if not entry:
+            continue
+        negated = entry.startswith('!')
+        if negated:
+            entry = entry[1:].strip()
+        entries.append((entry, negated))
+
+    def matches(entry):
+        if entry == 'ALL':
+            return True
+        if entry.startswith('%'):
+            group = entry[1:].strip()
+            if not group:
+                return False
+            if group.startswith('#'):
+                return False
+            return group in groups
+        if entry.startswith('+') or entry.startswith('#'):
+            return False
+        return bool(user and entry == user)
+
+    for entry, negated in entries:
+        if negated and matches(entry):
+            return False
+    return any(not negated and matches(entry) for entry, negated in entries)
+
+
+def _current_hostnames(host=None):
+    """Lower-cased host names used to match sudoers Host_List entries."""
+    if host is not None:
+        if isinstance(host, str):
+            values = [host]
+        else:
+            values = list(host)
+    else:
+        values = []
+        for getter in (socket.gethostname, platform.node, socket.getfqdn):
+            try:
+                value = getter()
+            except Exception:
+                continue
+            if value:
+                values.append(value)
+    names = set()
+    for value in values:
+        text = str(value or '').strip().lower().rstrip('.')
+        if text:
+            names.add(text)
+            if '.' in text:
+                names.add(text.split('.', 1)[0])
+    return names
+
+
+def _sudoers_host_spec_matches(spec, hostnames):
+    entries = []
+    for raw in re.split(r'[,\s]+', str(spec or '')):
+        entry = raw.strip()
+        if not entry:
+            continue
+        negated = entry.startswith('!')
+        if negated:
+            entry = entry[1:].strip()
+        entries.append((entry, negated))
+
+    def matches(entry):
+        if not entry:
+            return False
+        if entry.upper() == 'ALL':
+            return True
+        if entry.startswith(('%', '+', '#')):
+            return False
+        candidate = entry.lower().rstrip('.')
+        if not candidate:
+            return False
+        for name in hostnames or ():
+            hostname = str(name or '').strip().lower().rstrip('.')
+            if not hostname:
+                continue
+            if candidate == hostname:
+                return True
+            # Accept FQDN/short-name matches in either direction.
+            if '.' not in candidate and hostname.startswith(candidate + '.'):
+                return True
+            if '.' not in hostname and candidate.startswith(hostname + '.'):
+                return True
+        return False
+
+    for entry, negated in entries:
+        if negated and matches(entry):
+            return False
+    return any(not negated and matches(entry) for entry, negated in entries)
+
+
+def _sudoers_parse_spec_prefix(item, runas_ok, nopasswd):
+    """Strip leading Runas_Spec and Tag_Spec entries from one command spec."""
+    while item.startswith('('):
+        end = item.find(')')
+        if end == -1:
+            return None, runas_ok, nopasswd
+        runas_spec = item[1:end]
+        runas_ok = _sudoers_runas_is_root(runas_spec)
+        item = item[end + 1:].strip()
+    while True:
+        match = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$', item)
+        if not match:
+            break
+        tag = match.group(1).upper()
+        item = match.group(2).strip()
+        if tag == 'NOPASSWD':
+            nopasswd = True
+        elif tag == 'PASSWD':
+            nopasswd = False
+    return item, runas_ok, nopasswd
+
+
+def _sudoers_strip_comment(text):
+    """Remove an unescaped ``#`` comment from a sudoers line."""
+    text = str(text or '')
+    for index, ch in enumerate(text):
+        if ch != '#':
+            continue
+        backslashes = 0
+        pos = index - 1
+        while pos >= 0 and text[pos] == '\\':
+            backslashes += 1
+            pos -= 1
+        if backslashes % 2 == 0:
+            return text[:index]
+    return text
+
+
+def _sudoers_tokens_allow_helper(tokens, helper_path):
+    if '#' in tokens:
+        tokens = tokens[:tokens.index('#')]
+    if tokens and tokens[0].lower().startswith(
+            ('sha256:', 'sha224:', 'sha384:', 'sha512:')):
+        tokens = tokens[1:]
+    if not tokens or tokens[0] != helper_path:
+        return False
+    rest = tokens[1:]
+    if rest:
+        first = rest[0]
+        if first not in ('*', ''):
+            return False
+        if first == '*' and any(tok != '*' for tok in rest[1:]):
+            return False
+    return True
+
+
+def _sudoers_runas_is_root(spec):
+    runas_user = str(spec or '').split(':', 1)[0].strip().lower()
+    return runas_user in ('root', 'all', '0', '#0')
+
+
+def _sudoers_commands_allow_helper(right, helper_path):
+    nopasswd = False
+    runas_ok = True
+    right = _sudoers_strip_comment(right)
+    for raw_item in str(right or '').split(','):
+        item = raw_item.strip()
+        if not item:
+            continue
+        item, runas_ok, nopasswd = _sudoers_parse_spec_prefix(
+            item, runas_ok, nopasswd)
+        if item is None:
+            return False
+        # Support multiple command specs separated by ``:`` (e.g.
+        # ``NOPASSWD: /bin/true : /helper *``) in addition to commas.
+        for part in re.split(r'\s+:\s*', item):
+            part = part.strip()
+            if not part:
+                continue
+            part, runas_ok, nopasswd = _sudoers_parse_spec_prefix(
+                part, runas_ok, nopasswd)
+            if part is None:
+                return False
+            try:
+                tokens = shlex.split(part)
+            except ValueError:
+                tokens = part.split()
+            if (nopasswd and runas_ok
+                    and _sudoers_tokens_allow_helper(tokens, helper_path)):
+                return True
+    return False
+
+
+def _sudoers_directive_line(line):
+    first = (line.split(None, 1)[0] if line else '').lower()
+    for directive in ('defaults', 'user_alias', 'host_alias',
+                      'cmnd_alias', 'runas_alias'):
+        if first == directive:
+            return True
+        if (first.startswith(directive)
+                and len(first) > len(directive)
+                and first[len(directive)] in ('@', '!', '#', ':', '/')):
+            return True
+    return False
+
+
+def sudoers_text_ok(text, user=None, groups=None, helper_path=None, host=None):
+    """Whether a sudoers text grants the current user the strict helper.
+
+    Parses user/host and command specs instead of substring matching so
+    comments or arguments containing the helper path cannot spoof a grant.
+    A matching rule must also target this host (``ALL`` or the current
+    hostname, including FQDN/short-name matches).
+    """
+    helper = helper_path or HID_DRIVER_HELPER_PATH
+    if user is None:
+        user = _current_user()
+    if groups is None:
+        groups = _current_groups(user)
+    hostnames = _current_hostnames(host)
+    for raw in _sudoers_lines(text):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('@'):
+            continue
+        line = _sudoers_strip_comment(line).strip()
+        if not line or _sudoers_directive_line(line):
+            continue
+        if '=' not in line:
+            continue
+        left, right = line.split('=', 1)
+        left = re.sub(r'\s*,\s*', ',', left.strip())
+        left_tokens = left.split()
+        if len(left_tokens) < 2:
+            continue
+        matched = False
+        # Standard sudoers separates User_List from Host_List with
+        # whitespace while commas (with optional surrounding spaces) join
+        # list entries.  Also accept whitespace-separated list entries by
+        # trying split points, so both ``alice ALL`` and ``alice bob ALL``
+        # / ``alice host1 host2`` work unambiguously.
+        for index in range(1, len(left_tokens)):
+            user_spec = ','.join(left_tokens[:index])
+            host_spec = ','.join(left_tokens[index:])
+            if (_sudoers_user_spec_matches(user_spec, user, groups)
+                    and _sudoers_host_spec_matches(host_spec, hostnames)):
+                matched = True
+                break
+        if not matched:
+            continue
+        if _sudoers_commands_allow_helper(right, helper):
+            return True
+    return False
+
+
+def sudoers_state(path, text_checker=None):
+    """Return 'ok', 'missing', 'outdated' or 'unverified' for the drop-in."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return 'missing'
+    except PermissionError:
+        return 'unverified'
+    except OSError:
+        return 'missing'
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except PermissionError:
+        return 'unverified'
+    except OSError:
+        return 'missing'
+    checker = text_checker or sudoers_text_ok
+    try:
+        ok = bool(checker(text))
+    except Exception:
+        ok = False
+    return 'ok' if ok else 'outdated'
+
+
+# Root-owned state marker written by tools/setup_root.sh after a successful
+# install.  It lets unprivileged processes confirm a sudoers drop-in that
+# lives inside a root-only /etc/sudoers.d directory (0750 root:root) without
+# weakening the actual-content check when the file is readable.
+def _permissions_state_stat_safe(st):
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_uid != 0:
+        return False
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return False
+    return True
+
+
+def parse_permissions_state(text):
+    """Parse the KEY=VALUE state marker; return dict or None if malformed."""
+    data = {}
+    for raw in (text or '').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if '=' not in line:
+            return None
+        key, value = line.split('=', 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or key in data:
+            return None
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in key + value):
+            return None
+        data[key] = value
+    return data or None
+
+
+def read_permissions_state(path=None):
+    """Read and validate the root-owned permissions state marker.
+
+    Returns the parsed mapping only when the marker is a regular file owned
+    by root with no group/other write permission (validated both on lstat and
+    on the opened file descriptor).  Any failure returns None so callers fall
+    back conservatively to 'unverified'.
+    """
+    path = PERMISSIONS_STATE_PATH if path is None else path
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    if not _permissions_state_stat_safe(lst):
+        return None
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if not _permissions_state_stat_safe(st):
+                return None
+            content = f.read(4097)
+    except OSError:
+        return None
+    if len(content) > 4096:
+        return None
+    return parse_permissions_state(content.decode('utf-8', errors='replace'))
+
+
+def _expected_permissions_state(rule, perms_helper, hid_helper, sudoers):
+    return {
+        'FORMAT': str(PERMISSIONS_STATE_VERSION),
+        'UDEV_RULE_VERSION': str(UDEV_RULE_VERSION),
+        'UDEV_RULE': str(rule),
+        'PERMS_HELPER': str(perms_helper),
+        'HID_DRIVER_HELPER': str(hid_helper),
+        'SUDOERS': str(sudoers),
+    }
+
+
+def permissions_state_matches(data, *, rule_path=None, perms_helper_path=None,
+                              hid_driver_helper_path=None, sudoers_path=None):
+    """Whether a parsed state marker matches the current format and paths."""
+    if not isinstance(data, dict):
+        return False
+    rule = UDEV_RULE_PATH if rule_path is None else rule_path
+    perms_helper = (PERMS_HELPER_PATH if perms_helper_path is None
+                    else perms_helper_path)
+    hid_helper = (HID_DRIVER_HELPER_PATH
+                  if hid_driver_helper_path is None
+                  else hid_driver_helper_path)
+    sudoers = SUDOERS_PATH if sudoers_path is None else sudoers_path
+    return data == _expected_permissions_state(
+        rule, perms_helper, hid_helper, sudoers)
+
+
+def permissions_state_valid(path=None, *, rule_path=None,
+                            perms_helper_path=None,
+                            hid_driver_helper_path=None, sudoers_path=None):
+    return permissions_state_matches(
+        read_permissions_state(path),
+        rule_path=rule_path,
+        perms_helper_path=perms_helper_path,
+        hid_driver_helper_path=hid_driver_helper_path,
+        sudoers_path=sudoers_path)
+
+
+def permission_setup_status(*, rule_path=None, perms_helper_path=None,
+                            hid_driver_helper_path=None, sudoers_path=None,
+                            vhci_attrs=None, sudoers_state_fn=None,
+                            udev_rule_checker=None, state_path=None):
+    """Check every component installed by setup_root for permissions.
+
+    Returns ``{'ok': bool, 'missing': [...], 'outdated': [...],
+    'unverified': [...], 'state_confirmed': [...]}``.  ``state_confirmed``
+    lists components that could not be read directly but were confirmed by
+    the root-owned state marker written by setup_root.sh.
+    """
+    rule = UDEV_RULE_PATH if rule_path is None else rule_path
+    perms_helper = (PERMS_HELPER_PATH if perms_helper_path is None
+                    else perms_helper_path)
+    hid_helper = (HID_DRIVER_HELPER_PATH
+                  if hid_driver_helper_path is None
+                  else hid_driver_helper_path)
+    sudoers = SUDOERS_PATH if sudoers_path is None else sudoers_path
+    missing = []
+    outdated = []
+    unverified = []
+    state_confirmed = []
+    if not os.path.isfile(rule):
+        missing.append('udev 规则')
+    else:
+        checker = udev_rule_checker or udev_rule_is_current
+        if not checker(rule):
+            outdated.append('udev 规则')
+    if not os.path.isfile(perms_helper):
+        missing.append('权限 helper')
+    if not os.path.isfile(hid_helper):
+        missing.append('驱动 helper')
+    if sudoers_state_fn is None:
+        helper_for_check = hid_helper
+
+        def state_fn(path):
+            return sudoers_state(
+                path,
+                text_checker=lambda text: sudoers_text_ok(
+                    text, helper_path=helper_for_check))
+    else:
+        state_fn = sudoers_state_fn
+    try:
+        sudoers_value = state_fn(sudoers)
+    except Exception:
+        sudoers_value = 'unverified'
+    if sudoers_value == 'missing':
+        missing.append('sudoers')
+    elif sudoers_value == 'outdated':
+        outdated.append('sudoers')
+    elif sudoers_value == 'unverified':
+        marker_path = (PERMISSIONS_STATE_PATH if state_path is None
+                       else state_path)
+        marker = None
+        try:
+            marker = read_permissions_state(marker_path)
+        except Exception:
+            marker = None
+        if permissions_state_matches(
+                marker,
+                rule_path=rule,
+                perms_helper_path=perms_helper,
+                hid_driver_helper_path=hid_helper,
+                sudoers_path=sudoers):
+            state_confirmed.append('sudoers')
+        else:
+            unverified.append('sudoers')
+    if vhci_attrs is None:
+        attrs = sorted(set(
+            glob.glob('/sys/devices/platform/vhci_hcd.*/attach')
+            + glob.glob('/sys/devices/platform/vhci_hcd.*/detach')))
+    else:
+        attrs = [str(a) for a in vhci_attrs]
+    existing = [a for a in attrs if os.path.exists(a)]
+    if existing and not all(os.access(a, os.W_OK) for a in existing):
+        missing.append('vhci 权限')
+    return {
+        'ok': not missing and not outdated and not unverified,
+        'missing': missing,
+        'outdated': outdated,
+        'unverified': unverified,
+        'state_confirmed': state_confirmed,
+    }
+
+
 def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
                             rule_path=None, helper_path=None,
                             udev_rule_path=None, perms_helper_path=None,
-                            vhci=None):
+                            vhci=None, hid_helper=None,
+                            hid_driver_helper_path=None, hid_helper_path=None,
+                            sudoers=None, sudoers_path=None,
+                            state_path=None):
     if udev_rule is None:
         udev_rule = rule_path if rule_path is not None else udev_rule_path
     if helper is None:
@@ -390,26 +951,23 @@ def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
                   else perms_helper_path)
     if vhci_attrs is None:
         vhci_attrs = vhci
+    if hid_driver_helper_path is None:
+        hid_driver_helper_path = (hid_helper if hid_helper is not None
+                                  else hid_helper_path)
+    if sudoers_path is None:
+        sudoers_path = sudoers
     rule = udev_rule if udev_rule is not None else UDEV_RULE_PATH
     helper_file = helper if helper is not None else PERMS_HELPER_PATH
     if rule is None or helper_file is None:
         return True
-    if not os.path.isfile(rule) or not os.path.isfile(helper_file):
-        return True
-    if not udev_rule_is_current(rule):
-        # Older installs lack the current permissions/helper setup; prompt to
-        # rerun setup_root.
-        return True
-    if vhci_attrs is None:
-        attrs = sorted(set(
-            glob.glob('/sys/devices/platform/vhci_hcd.*/attach')
-            + glob.glob('/sys/devices/platform/vhci_hcd.*/detach')))
-    else:
-        attrs = [str(a) for a in vhci_attrs]
-    for attr in attrs:
-        if os.path.exists(attr) and not os.access(attr, os.W_OK):
-            return True
-    return False
+    status = permission_setup_status(
+        rule_path=rule,
+        perms_helper_path=helper_file,
+        hid_driver_helper_path=hid_driver_helper_path,
+        sudoers_path=sudoers_path,
+        vhci_attrs=vhci_attrs,
+        state_path=state_path)
+    return not status['ok']
 
 
 def prompt_marker_path(env=None):
@@ -547,7 +1105,13 @@ def _read_valid_setup_script(path):
 
 
 def _validate_privilege_tool(path):
-    """Validate a pkexec/sudo candidate resolved from the fixed SAFE_PATH."""
+    """Validate a pkexec/sudo candidate resolved from the fixed SAFE_PATH.
+
+    Symlink candidates are allowed only when ``os.path.realpath`` resolves
+    them to an absolute, root-owned, non-group/other-writable executable
+    regular file.  A resolved path that is itself a symlink (e.g. a swap
+    race) or a non-regular file is rejected.
+    """
     if not path or not isinstance(path, str):
         return None
     if not os.path.isabs(path):
@@ -573,8 +1137,16 @@ def _validate_privilege_tool(path):
     return resolved
 
 
-def _privilege_command(extra_args=None):
-    tool = None
+def _privilege_tool_command(tool, extra_args=None):
+    command = [tool, '/bin/sh', '-s', '--']
+    if extra_args:
+        command.extend(str(arg) for arg in extra_args)
+    return command
+
+
+def _privilege_candidates(extra_args=None):
+    """Return all validated elevation commands in preference order."""
+    candidates = []
     for name in ('pkexec', 'sudo'):
         candidate = _which(name, path=SAFE_PATH)
         if not candidate:
@@ -582,21 +1154,206 @@ def _privilege_command(extra_args=None):
         validated = _validate_privilege_tool(candidate)
         if not validated:
             continue
-        tool = validated
-        break
-    if not tool:
+        candidates.append(
+            (_privilege_tool_command(validated, extra_args), validated))
+    return candidates
+
+
+def _privilege_command(extra_args=None):
+    candidates = _privilege_candidates(extra_args)
+    if not candidates:
         return None, None
-    command = [tool, '/bin/sh', '-s', '--']
-    if extra_args:
-        command.extend(str(arg) for arg in extra_args)
-    return command, tool
+    return candidates[0]
 
 
-def run_setup_root(extra_args=None, *, script_path=None, env=None):
+_active_setup_lock = threading.Lock()
+_active_setup_proc = None
+_active_setup_cancelled = False
+
+
+def _reset_setup_cancellation():
+    global _active_setup_cancelled
+    with _active_setup_lock:
+        if _active_setup_proc is None:
+            _active_setup_cancelled = False
+
+
+def _register_active_setup(proc):
+    global _active_setup_proc
+    with _active_setup_lock:
+        _active_setup_proc = proc
+
+
+def _unregister_active_setup(proc):
+    global _active_setup_proc
+    with _active_setup_lock:
+        if _active_setup_proc is proc:
+            _active_setup_proc = None
+
+
+def _setup_was_cancelled():
+    with _active_setup_lock:
+        return _active_setup_cancelled
+
+
+def _process_group_alive(pgid):
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _signal_process_group(pgid, signum):
+    if not isinstance(pgid, int) or pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signum)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _wait_process_group_gone(pgid, timeout):
+    if timeout is None or timeout <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    while _process_group_alive(pgid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.01, remaining))
+
+
+def _close_process_streams(proc):
+    for name in ('stdin', 'stdout', 'stderr'):
+        stream = getattr(proc, name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def cancel_active_setup():
+    """Cancel the currently running root setup/uninstall subprocess.
+
+    Safe to call from the UI/main thread at any time, including when no
+    privileged operation is active (returns False).  Sends SIGTERM to the
+    active process group, waits at most a short grace period (bounded well
+    below one second), escalates to SIGKILL if needed, and reaps the child.
+    Idempotent: the active handle is detached before signalling so repeated
+    or concurrent calls do not signal again.  Returns True when an active
+    operation was cancelled.
+    """
+    global _active_setup_proc, _active_setup_cancelled
+    with _active_setup_lock:
+        proc = _active_setup_proc
+        if proc is None:
+            return False
+        _active_setup_proc = None
+        _active_setup_cancelled = True
+    _terminate_process_group(
+        proc, grace=SETUP_CANCEL_GRACE, close_streams=False)
+    return True
+
+
+def _resolve_setup_timeout(timeout, env):
+    def _parse(value):
+        if value is None:
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(parsed) or parsed <= 0:
+            return None
+        return parsed
+
+    if timeout is None:
+        raw = (env.get('DS5_SETUP_TIMEOUT') or '').strip()
+        parsed = _parse(raw) if raw else None
+        return parsed if parsed is not None else float(SETUP_ROOT_TIMEOUT)
+    parsed = _parse(timeout)
+    return parsed if parsed is not None else float(SETUP_ROOT_TIMEOUT)
+
+
+def _terminate_process_group(proc, grace=None, *, close_streams=True):
+    """Terminate ``proc`` and its whole session/process group.
+
+    The child is started with ``start_new_session=True`` so sudo/pkexec and
+    any root helper children share its process group.  Send SIGTERM first,
+    wait up to ``grace`` seconds, then escalate to SIGKILL and reap the child.
+    If the direct child exits on SIGTERM while a grandchild ignores SIGTERM,
+    the surviving process group members are detected and SIGKILLed too.
+    """
+    grace = SETUP_ROOT_KILL_GRACE if grace is None else grace
+    pid = getattr(proc, 'pid', None)
+    valid_pid = isinstance(pid, int) and pid > 0
+    if valid_pid:
+        _signal_process_group(pid, signal.SIGTERM)
+    timed_out = False
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except OSError:
+        pass
+    # Only probe the process group when the direct child exited on SIGTERM;
+    # on timeout we already escalate to SIGKILL unconditionally.
+    group_alive = (not timed_out and valid_pid
+                   and _process_group_alive(pid))
+    if timed_out or group_alive:
+        if valid_pid:
+            _signal_process_group(pid, signal.SIGKILL)
+        if timed_out:
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=grace)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
+        else:
+            # The direct child is already reaped; confirm the SIGKILL
+            # cleared any grandchildren still in its process group.
+            _wait_process_group_gone(pid, min(max(float(grace), 0.0), 0.5))
+    if close_streams:
+        _close_process_streams(proc)
+
+
+def _format_privilege_failure(tool, returncode, stdout, stderr):
+    output = ((stderr or '') + '\n' + (stdout or '')).strip()
+    if len(output) > 400:
+        output = output[-400:]
+    if returncode in (126, 127):
+        message = f'未获得管理员授权或无法运行 {tool}（退出码 {returncode}）。'
+    else:
+        message = f'系统权限配置失败（退出码 {returncode}）。'
+    if output:
+        message += '\n' + output
+    return message
+
+
+def run_setup_root(extra_args=None, *, script_path=None, env=None,
+                   timeout=None):
     """Run setup_root.sh as root via pkexec (preferred) or sudo.
 
     The script contents are read and validated by this unprivileged process
     and piped over stdin, so root never opens a user-writable path.
+    Validated candidates are tried in order (pkexec then sudo); a failing
+    front-end falls back to the next validated one at most once each.
     Returns ``(ok, message)``.
     """
     env = _env(env)
@@ -607,36 +1364,77 @@ def run_setup_root(extra_args=None, *, script_path=None, env=None):
     if error:
         return False, error
 
-    command, tool = _privilege_command(extra_args)
-    if not command:
+    candidates = _privilege_candidates(extra_args)
+    if not candidates:
         return False, '未找到 pkexec 或 sudo，无法请求管理员权限'
 
     child_env = _clean_host_env(env, fixed_path=True)
-    try:
-        proc = subprocess.run(
-            command, input=content, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=child_env)
-    except OSError as exc:
-        return False, f'无法执行 {tool}: {exc}'
+    run_timeout = _resolve_setup_timeout(timeout, env)
+    _reset_setup_cancellation()
+    failures = []
+    for command, tool in candidates:
+        if _setup_was_cancelled():
+            return False, '系统权限操作已取消。'
+        try:
+            proc = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=child_env,
+                start_new_session=True)
+        except OSError as exc:
+            failures.append((tool, f'无法执行 {tool}: {exc}'))
+            continue
+        except Exception as exc:
+            failures.append((tool, f'执行 {tool} 失败: {exc}'))
+            continue
+        _register_active_setup(proc)
+        try:
+            try:
+                stdout, stderr = proc.communicate(
+                    input=content, timeout=run_timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(proc)
+                if _setup_was_cancelled():
+                    return False, f'{tool} 系统权限操作已取消。'
+                return False, (
+                    f'{tool} 执行超时（超过 {run_timeout:g} 秒），'
+                    '已终止进程组并中止系统权限操作。'
+                    '请确认授权对话框未卡住后重试。')
+            except Exception as exc:
+                if _setup_was_cancelled():
+                    _terminate_process_group(
+                        proc, grace=SETUP_CANCEL_GRACE)
+                    return False, f'{tool} 系统权限操作已取消。'
+                _terminate_process_group(proc)
+                failures.append((tool, f'执行 {tool} 失败: {exc}'))
+                continue
+        finally:
+            _unregister_active_setup(proc)
+            _close_process_streams(proc)
 
-    stdout = proc.stdout
-    stderr = proc.stderr
-    if isinstance(stdout, bytes):
-        stdout = stdout.decode('utf-8', errors='replace')
-    if isinstance(stderr, bytes):
-        stderr = stderr.decode('utf-8', errors='replace')
-    if proc.returncode == 0:
-        return True, '系统权限配置完成。'
-    output = ((stderr or '') + '\n' + (stdout or '')).strip()
-    if len(output) > 400:
-        output = output[-400:]
-    if proc.returncode in (126, 127):
-        message = f'未获得管理员授权或无法运行 {tool}（退出码 {proc.returncode}）。'
-    else:
-        message = f'系统权限配置失败（退出码 {proc.returncode}）。'
-    if output:
-        message += '\n' + output
-    return False, message
+        if _setup_was_cancelled():
+            return False, f'{tool} 系统权限操作已取消。'
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode('utf-8', errors='replace')
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode('utf-8', errors='replace')
+        returncode = getattr(proc, 'returncode', None)
+        if returncode == 0:
+            if failures:
+                return True, (
+                    f'系统权限配置完成（已回退使用 {tool}）。')
+            return True, '系统权限配置完成。'
+        failures.append(
+            (tool, _format_privilege_failure(
+                tool, returncode, stdout, stderr)))
+
+    if not failures:
+        return False, '未找到 pkexec 或 sudo，无法请求管理员权限'
+    if len(failures) == 1:
+        return False, failures[0][1]
+    lines = ['系统权限配置失败（已尝试全部已验证的提权工具）:']
+    for failed_tool, message in failures:
+        lines.append(f'- {failed_tool}: {message}')
+    return False, '\n'.join(lines)
 
 
 def run_uninstall_system():

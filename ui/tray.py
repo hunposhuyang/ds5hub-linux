@@ -32,6 +32,8 @@ MENU_SHOW = 1
 MENU_SEPARATOR = 2
 MENU_QUIT = 3
 MENU_REVISION = 1
+REGISTRATION_RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
+MAX_REGISTRATION_RETRIES = len(REGISTRATION_RETRY_DELAYS)
 
 _ITEM_XML = f"""
 <node>
@@ -188,6 +190,86 @@ def load_icon_pixmaps(icon_dir=None):
     return pixmaps
 
 
+def _glib_timeout_add(msec, callback):
+    add = getattr(GLib, 'timeout_add', None)
+    if add is None:
+        return None
+    try:
+        return add(msec, callback)
+    except Exception:
+        return None
+
+
+def _glib_source_remove(source_id):
+    remove = getattr(GLib, 'source_remove', None)
+    if remove is None:
+        return
+    try:
+        remove(source_id)
+    except Exception:
+        pass
+
+
+_UNSUPPORTED_DBUS_ERROR_TOKENS = (
+    'org.freedesktop.DBus.Error.UnknownProperty',
+    'org.freedesktop.DBus.Error.UnknownMethod',
+    'org.freedesktop.DBus.Error.UnknownInterface',
+    'org.freedesktop.DBus.Error.UnknownObject',
+    'org.freedesktop.DBus.Error.NotSupported',
+    'UnknownProperty',
+    'UnknownMethod',
+    'UnknownInterface',
+    'NotSupported',
+)
+
+
+def _dbus_error_domain():
+    quark_from_string = getattr(GLib, 'quark_from_string', None)
+    if callable(quark_from_string):
+        try:
+            return quark_from_string('g-dbus-error-quark')
+        except Exception:
+            pass
+    return None
+
+
+def _dbus_error_is_unsupported(exc):
+    """True only for D-Bus errors indicating the property/interface is absent.
+
+    Timeouts, ServiceUnknown and other transient/transport errors must not
+    be treated as "watcher usable".
+    """
+    dbus_error = getattr(Gio, 'DBusError', None)
+    matches = getattr(exc, 'matches', None)
+    domain = _dbus_error_domain()
+    if dbus_error is not None and domain is not None and callable(matches):
+        for name in ('UNKNOWN_PROPERTY', 'UNKNOWN_METHOD',
+                     'UNKNOWN_INTERFACE', 'UNKNOWN_OBJECT',
+                     'NOT_SUPPORTED'):
+            code = getattr(dbus_error, name, None)
+            if code is None:
+                continue
+            try:
+                if exc.matches(domain, code):
+                    return True
+            except Exception:
+                pass
+    texts = []
+    for attr in ('message',):
+        try:
+            value = getattr(exc, attr, None)
+            if value:
+                texts.append(str(value))
+        except Exception:
+            pass
+    try:
+        texts.append(str(exc))
+    except Exception:
+        pass
+    text = '\n'.join(texts)
+    return any(token in text for token in _UNSUPPORTED_DBUS_ERROR_TOKENS)
+
+
 def menu_properties(item_id):
     if item_id == MENU_ROOT:
         return {'children-display': GLib.Variant('s', 'submenu')}
@@ -241,6 +323,11 @@ class TrayIcon:
         self._owner_id = None
         self._sni_id = None
         self._menu_id = None
+        self._registrations_in_flight = set()
+        self._retry_sources = {}
+        self._retry_attempts = {}
+        self._failed_watchers = set()
+        self._name_lost = False
         self.available = False
         try:
             self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -312,10 +399,45 @@ class TrayIcon:
                     WATCHER_IFACE, 'IsStatusNotifierHostRegistered')),
                 None, Gio.DBusCallFlags.NONE, 750, None)
             return bool(result.get_child_value(0).get_variant().get_boolean())
-        except (GLib.Error, TypeError, ValueError, AttributeError):
+        except (GLib.Error, TypeError, ValueError, AttributeError) as exc:
             # Non-KDE watchers may not implement the property: keep the
-            # historical "watcher present means usable" assumption.
+            # historical "watcher present means usable" assumption only for
+            # unsupported-interface errors.  Timeouts / unavailable services
+            # must not be treated as available.
+            return _dbus_error_is_unsupported(exc)
+
+    @property
+    def pending(self):
+        """True while tray registration/ownership is still being established."""
+        if self._closed:
+            return False
+        if getattr(self, '_registrations_in_flight', None):
             return True
+        if getattr(self, '_retry_sources', None):
+            return True
+        if (getattr(self, '_owner_id', None) is not None
+                and not self._owned
+                and not getattr(self, '_name_lost', False)):
+            return True
+        if self._owned:
+            failed = getattr(self, '_failed_watchers', None) or set()
+            for watcher in self._watchers:
+                if (watcher not in failed
+                        and self._host_ok.get(watcher, False)
+                        and watcher not in self._registered):
+                    return True
+        return False
+
+    @property
+    def failed(self):
+        """True when tray registration permanently failed or ownership was lost."""
+        if self._closed or self.available:
+            return False
+        if getattr(self, '_name_lost', False):
+            return True
+        if self.pending:
+            return False
+        return bool(getattr(self, '_failed_watchers', None))
 
     def _update_available(self):
         if self._closed or not self._owned:
@@ -338,6 +460,7 @@ class TrayIcon:
         self._update_available()
         if reregister and self._owned:
             for watcher in became_available:
+                self._cancel_registration_retry(watcher)
                 self._register_with_watcher(watcher)
 
     def _on_host_status_signal(self, _conn, _sender, _path, _iface,
@@ -356,20 +479,126 @@ class TrayIcon:
             return
         self._refresh_watcher_hosts(reregister=True)
 
+    def _inflight_registrations(self):
+        value = getattr(self, '_registrations_in_flight', None)
+        if value is None:
+            value = set()
+            self._registrations_in_flight = value
+        return value
+
+    def _retry_state(self):
+        sources = getattr(self, '_retry_sources', None)
+        if sources is None:
+            sources = {}
+            self._retry_sources = sources
+        attempts = getattr(self, '_retry_attempts', None)
+        if attempts is None:
+            attempts = {}
+            self._retry_attempts = attempts
+        return sources, attempts
+
+    def _failed_state(self):
+        failed = getattr(self, '_failed_watchers', None)
+        if failed is None:
+            failed = set()
+            self._failed_watchers = failed
+        return failed
+
+    def _notify_show_window(self):
+        callback = getattr(self, '_on_show', None)
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            pass
+
+    def _mark_registration_failed(self, watcher):
+        self._failed_state().add(watcher)
+        sources, _attempts = self._retry_state()
+        source_id = sources.pop(watcher, None)
+        if source_id is not None:
+            _glib_source_remove(source_id)
+        self._update_available()
+        print(f'tray: giving up registering with {watcher}',
+              file=sys.stderr)
+        if not self.available:
+            self._notify_show_window()
+
+    def _schedule_registration_retry(self, watcher):
+        if self._closed or not self._owned:
+            return
+        if watcher not in self._watchers:
+            return
+        sources, attempts = self._retry_state()
+        if watcher in sources:
+            return
+        attempt = attempts.get(watcher, 0) + 1
+        if attempt > MAX_REGISTRATION_RETRIES:
+            attempts[watcher] = attempt
+            self._mark_registration_failed(watcher)
+            return
+        attempts[watcher] = attempt
+        delays = REGISTRATION_RETRY_DELAYS
+        delay = delays[min(attempt - 1, len(delays) - 1)]
+
+        def retry():
+            current_sources, _attempts = self._retry_state()
+            current_sources.pop(watcher, None)
+            if self._closed or not self._owned:
+                return False
+            if watcher not in self._watchers:
+                return False
+            if watcher not in self._registered:
+                self._register_with_watcher(watcher)
+            return False
+
+        source_id = _glib_timeout_add(delay * 1000, retry)
+        if source_id is not None:
+            sources[watcher] = source_id
+        else:
+            self._mark_registration_failed(watcher)
+
+    def _cancel_registration_retry(self, watcher):
+        sources, attempts = self._retry_state()
+        source_id = sources.pop(watcher, None)
+        if source_id is not None:
+            _glib_source_remove(source_id)
+        attempts.pop(watcher, None)
+        self._failed_state().discard(watcher)
+
+    def _cancel_all_registration_retries(self):
+        sources, attempts = self._retry_state()
+        for watcher in list(sources):
+            source_id = sources.pop(watcher)
+            if source_id is not None:
+                _glib_source_remove(source_id)
+        attempts.clear()
+        self._failed_state().clear()
+
     def _on_name_acquired(self, _conn, _name):
         if self._closed:
             return
+        self._name_lost = False
         self._owned = True
+        self._failed_state().clear()
         for watcher in list(self._watchers):
             self._host_ok[watcher] = self._query_host_registered(watcher)
         self._update_available()
         for watcher in list(self._watchers):
+            self._cancel_registration_retry(watcher)
             self._register_with_watcher(watcher)
 
     def _on_name_lost(self, _conn, _name):
+        if self._closed:
+            return
+        self._name_lost = True
         self._owned = False
         self._registered.clear()
+        self._inflight_registrations().clear()
+        self._cancel_all_registration_retries()
         self._update_available()
+        self._notify_show_window()
 
     def _on_name_owner_changed(self, _conn, _sender, _path, _iface,
                                _signal, params):
@@ -380,6 +609,8 @@ class TrayIcon:
         if name not in WATCHER_NAMES:
             return
         if new:
+            self._cancel_registration_retry(name)
+            self._inflight_registrations().discard(name)
             self._watchers.add(name)
             self._registered.discard(name)
             self._host_ok[name] = self._query_host_registered(name)
@@ -387,6 +618,8 @@ class TrayIcon:
             if self._owned:
                 self._register_with_watcher(name)
         else:
+            self._cancel_registration_retry(name)
+            self._inflight_registrations().discard(name)
             self._watchers.discard(name)
             self._registered.discard(name)
             self._host_ok.pop(name, None)
@@ -395,14 +628,23 @@ class TrayIcon:
     def _register_with_watcher(self, watcher):
         if self._bus is None or self._closed:
             return
-        self._bus.call(
-            watcher, WATCHER_PATH, WATCHER_IFACE,
-            'RegisterStatusNotifierItem',
-            GLib.Variant('(s)', (self._bus_name,)), None,
-            Gio.DBusCallFlags.NONE, 2000, None,
-            self._on_registered, watcher)
+        self._inflight_registrations().add(watcher)
+        try:
+            self._bus.call(
+                watcher, WATCHER_PATH, WATCHER_IFACE,
+                'RegisterStatusNotifierItem',
+                GLib.Variant('(s)', (self._bus_name,)), None,
+                Gio.DBusCallFlags.NONE, 2000, None,
+                self._on_registered, watcher)
+        except GLib.Error as exc:
+            self._inflight_registrations().discard(watcher)
+            if not self._closed:
+                print(f'tray: register with {watcher} failed: {exc}',
+                      file=sys.stderr)
+                self._schedule_registration_retry(watcher)
 
     def _on_registered(self, conn, result, watcher):
+        self._inflight_registrations().discard(watcher)
         try:
             conn.call_finish(result)
         except GLib.Error as exc:
@@ -411,9 +653,11 @@ class TrayIcon:
                 self._update_available()
                 print(f'tray: register with {watcher} failed: {exc}',
                       file=sys.stderr)
+                self._schedule_registration_retry(watcher)
             return
         if self._closed:
             return
+        self._cancel_registration_retry(watcher)
         self._registered.add(watcher)
         self._update_available()
 
@@ -539,6 +783,8 @@ class TrayIcon:
             return
         self._closed = True
         self.available = False
+        self._inflight_registrations().clear()
+        self._cancel_all_registration_retries()
         bus = self._bus
         self._bus = None
         if bus is not None:
