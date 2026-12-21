@@ -328,12 +328,24 @@ def _parse_input(data: bytes | bytearray | memoryview, base: int) -> dict:
 
 def parse_input_usb(data: bytes | bytearray | memoryview) -> dict:
     """Parse a 64-byte USB input report 0x01."""
-    return _parse_input(data, 1)
+    raw = bytes(data)
+    if len(raw) < USB_INPUT_SIZE:
+        raise ValueError('USB input report is too short')
+    if raw[0] != USB_INPUT_ID:
+        raise ValueError(
+            f'expected USB input report id 0x{USB_INPUT_ID:02x}, got 0x{raw[0]:02x}')
+    return _parse_input(raw, 1)
 
 
 def parse_input_bt(data: bytes | bytearray | memoryview) -> dict:
     """Parse a 78-byte Bluetooth input report 0x31 (common block at byte 2)."""
-    return _parse_input(data, 2)
+    raw = bytes(data)
+    if len(raw) < BT_INPUT_SIZE:
+        raise ValueError('Bluetooth input report is too short')
+    if raw[0] != BT_INPUT_ID:
+        raise ValueError(
+            f'expected Bluetooth input report id 0x{BT_INPUT_ID:02x}, got 0x{raw[0]:02x}')
+    return _parse_input(raw, 2)
 
 
 def battery_status_byte(status: int) -> tuple[int, str]:

@@ -12,10 +12,12 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -23,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from ds5.usbip import descriptors as desc  # noqa: E402
 from ds5.usbip import protocol as proto  # noqa: E402
+from ds5.usbip import server as server_module  # noqa: E402
 from ds5.usbip import vhci  # noqa: E402
 from ds5.usbip.server import DeviceBackend, UsbipServer  # noqa: E402
 
@@ -35,6 +38,15 @@ def recv_exact(sock: socket.socket, size: int) -> bytes:
             raise AssertionError(f"socket closed after {len(data)}/{size} bytes")
         data += chunk
     return bytes(data)
+
+
+def wait_until(predicate, timeout: float = 2.0, interval: float = 0.01) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
 
 
 def recv_ret_submit(sock: socket.socket, request_direction: int) -> proto.RetSubmit:
@@ -115,6 +127,66 @@ class RecordingBackend(DeviceBackend):
     def set_feature_report(self, report_id: int, data: bytes) -> bool:
         self.feature_set_calls.append((report_id, data))
         return report_id in self.feature_set_ok
+
+
+class ChunkBackend(RecordingBackend):
+    def __init__(self, chunks=None, error=None) -> None:
+        super().__init__()
+        self.chunks = chunks
+        self.error = error
+        self.chunk_calls: list[list[int]] = []
+
+    def fill_iso_in_packets(self, sizes):
+        self.chunk_calls.append(list(sizes))
+        if self.error is not None:
+            raise self.error
+        return self.chunks
+
+
+class FailingBackend(RecordingBackend):
+    def __init__(self, fail=()) -> None:
+        super().__init__()
+        self.fail = set(fail)
+
+    def _check(self, name: str) -> None:
+        if name in self.fail:
+            raise RuntimeError(f"{name} boom")
+
+    def on_alt_setting(self, interface, alternate):
+        self._check("on_alt_setting")
+        return super().on_alt_setting(interface, alternate)
+
+    def on_hid_out(self, report):
+        self._check("on_hid_out")
+        return super().on_hid_out(report)
+
+    def on_audio_control(self, unit, selector, channel, value):
+        self._check("on_audio_control")
+        return super().on_audio_control(unit, selector, channel, value)
+
+    def get_audio_control(self, unit, selector, channel):
+        self._check("get_audio_control")
+        return super().get_audio_control(unit, selector, channel)
+
+    def set_feature_report(self, report_id, data):
+        self._check("set_feature_report")
+        return super().set_feature_report(report_id, data)
+
+    def get_feature_report(self, report_id, length):
+        self._check("get_feature_report")
+        return super().get_feature_report(report_id, length)
+
+    def take_hid_in(self, maxlen):
+        self._check("take_hid_in")
+        return super().take_hid_in(maxlen)
+
+    def submit_iso_out(self, frames):
+        self._check("submit_iso_out")
+        return super().submit_iso_out(frames)
+
+    def fill_iso_in(self, max_bytes):
+        self._check("fill_iso_in")
+        return super().fill_iso_in(max_bytes)
 
 
 class UsbipTestBase(unittest.TestCase):
@@ -302,6 +374,71 @@ class DescriptorTests(unittest.TestCase):
             data["hid_report_descriptor"], saved["hid_report_descriptor"]
         )
 
+    def test_truncated_configuration_descriptor_and_fallback(self) -> None:
+        saved = desc.load_descriptors()
+        device = saved["device_descriptor"]
+        with self.assertRaises(ValueError):
+            desc._extract_configuration_descriptor(device + b"\x09\x02")
+        with self.assertRaises(ValueError):
+            desc._extract_configuration_descriptor(device + b"\x09\x02\x09")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "usb"
+            devdir = root / "1-1"
+            devdir.mkdir(parents=True)
+            (devdir / "idVendor").write_text("054c\n")
+            (devdir / "idProduct").write_text("0ce6\n")
+            (devdir / "descriptors").write_bytes(device + b"\x09\x02")
+            hid_root = Path(tmp) / "hid"
+            hid_root.mkdir()
+            data = desc.capture_real(
+                sysfs_root=root, hid_root=hid_root, fallback=True
+            )
+            self.assertEqual(data["configuration_descriptor"],
+                             saved["configuration_descriptor"])
+            with self.assertRaises(ValueError):
+                desc.capture_real(
+                    sysfs_root=root, hid_root=hid_root, fallback=False
+                )
+
+    def test_capture_fallback_on_invalid_descriptor_layout(self) -> None:
+        saved = desc.load_descriptors()
+        device = saved["device_descriptor"]
+        bad_config = bytes.fromhex("090209000001008032")  # 9-byte header only
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "usb"
+            devdir = root / "1-1"
+            devdir.mkdir(parents=True)
+            (devdir / "idVendor").write_text("054c\n")
+            (devdir / "idProduct").write_text("0ce6\n")
+            (devdir / "descriptors").write_bytes(device + bad_config)
+            hid_dir = Path(tmp) / "hid" / "0003:054c:0ce6.0001"
+            hid_dir.mkdir(parents=True)
+            (hid_dir / "report_descriptor").write_bytes(
+                saved["hid_report_descriptor"]
+            )
+            data = desc.capture_real(
+                sysfs_root=root, hid_root=Path(tmp) / "hid", fallback=True
+            )
+            self.assertEqual(data["configuration_descriptor"],
+                             saved["configuration_descriptor"])
+
+    def test_usb_string_descriptor_length_boundary(self) -> None:
+        text = "a" * 126
+        encoded = desc.usb_string_descriptor(text)
+        self.assertEqual(len(encoded), 254)
+        self.assertEqual(encoded[0], 254)
+        self.assertEqual(encoded[1], 0x03)
+        self.assertEqual(encoded[2:].decode("utf-16le"), text)
+        with self.assertRaises(ValueError) as ctx:
+            desc.usb_string_descriptor("a" * 127)
+        self.assertIn("126", str(ctx.exception))
+        # Non-BMP characters occupy two UTF-16 code units (4 bytes).
+        emoji = desc.usb_string_descriptor("\U0001f600" * 63)
+        self.assertEqual(len(emoji), 254)
+        with self.assertRaises(ValueError):
+            desc.usb_string_descriptor("\U0001f600" * 64)
+
 
 class ProtocolTests(unittest.TestCase):
     def test_op_roundtrips(self) -> None:
@@ -332,12 +469,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(decoded.path, device.path)
         self.assertEqual(decoded.busid, "1-1")
         self.assertEqual(decoded.busnum, 1)
-        self.assertEqual(decoded.devnum, 1)
+        self.assertEqual(decoded.devnum, 2)
         self.assertEqual(decoded.speed, 3)
         self.assertEqual(decoded.idVendor, 0x054C)
         self.assertEqual(decoded.idProduct, 0x0CE6)
         self.assertEqual(decoded.bcdDevice, 0x0100)
         self.assertEqual(decoded.interfaces, device.interfaces)
+        self.assertEqual(device.devid, proto.DEFAULT_DEVID)
+        self.assertEqual(vhci.DEVID, proto.DEFAULT_DEVID)
 
         import_req = proto.encode_op_req_import("1-1")
         self.assertEqual(len(import_req), 40)
@@ -458,8 +597,186 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(ret_unlink), 48)
         self.assertEqual(proto.decode_ret_unlink(ret_unlink), (101, 0))
 
+    def test_decode_submit_header_rejects_invalid_direction(self) -> None:
+        for direction in (2, 3, 0xFFFFFFFF):
+            header = proto.encode_submit_header(
+                1, direction, 0, transfer_buffer_length=0
+            )
+            with self.assertRaises(ValueError):
+                proto.decode_submit_header(header)
+
+    def test_encode_cmd_submit_strict_consistency(self) -> None:
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_OUT, 3, out_data=b"",
+                transfer_buffer_length=4,
+            )
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_OUT, 3, out_data=b"abc",
+                transfer_buffer_length=2,
+            )
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_IN, 0, out_data=b"x"
+            )
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_IN, 0, out_data=b"x",
+                transfer_buffer_length=1,
+            )
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_IN, 0, transfer_buffer_length=-1
+            )
+        iso = [proto.IsoPacket(0, 48), proto.IsoPacket(48, 48)]
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_OUT, 1, out_data=bytes(96),
+                iso_packets=iso, number_of_packets=3,
+            )
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_OUT, 1, out_data=b"",
+                iso_packets=iso, number_of_packets=0,
+            )
+        with self.assertRaises(ValueError):
+            proto.encode_cmd_submit(
+                1, proto.USBIP_DIR_OUT, 1, out_data=bytes(96),
+                number_of_packets=proto.USBIP_MAX_ISO_PACKETS + 1,
+            )
+
+        # Auto-derivation paths still work.
+        in_packet = proto.encode_cmd_submit(
+            2, proto.USBIP_DIR_IN, 0, transfer_buffer_length=8
+        )
+        decoded = proto.decode_cmd_submit(in_packet)
+        self.assertEqual(decoded.header.direction, proto.USBIP_DIR_IN)
+        self.assertEqual(decoded.header.transfer_buffer_length, 8)
+        self.assertEqual(decoded.data, b"")
+        auto_iso = proto.encode_cmd_submit(
+            3, proto.USBIP_DIR_OUT, 1, out_data=bytes(96), iso_packets=iso
+        )
+        decoded_iso = proto.decode_cmd_submit(auto_iso)
+        self.assertEqual(decoded_iso.header.number_of_packets, 2)
+        self.assertEqual(decoded_iso.iso_packets, iso)
+
+    def test_non_iso_zero_packets_supported(self) -> None:
+        self.assertTrue(proto.is_non_iso(0))
+        self.assertTrue(proto.is_non_iso(-1))
+        self.assertTrue(proto.is_non_iso(0xFFFFFFFF))
+        self.assertFalse(proto.is_non_iso(1))
+
+        header = proto.decode_submit_header(proto.encode_submit_header(
+            5, proto.USBIP_DIR_IN, 0, number_of_packets=0
+        ))
+        self.assertEqual(header.number_of_packets, 0)
+        self.assertFalse(header.is_iso)
+
+        packet = proto.encode_cmd_submit(
+            5, proto.USBIP_DIR_IN, 0, transfer_buffer_length=1,
+            number_of_packets=0,
+        )
+        decoded = proto.decode_cmd_submit(packet)
+        self.assertEqual(decoded.header.number_of_packets, 0)
+        self.assertEqual(decoded.iso_packets, [])
+
+        ret = proto.decode_ret_submit(proto.encode_ret_submit(
+            5, 0, 0, number_of_packets=0
+        ))
+        self.assertEqual(ret.number_of_packets, 0)
+        self.assertFalse(ret.is_iso)
+
+    def test_decode_length_boundaries(self) -> None:
+        out_packet = proto.encode_cmd_submit(
+            1, proto.USBIP_DIR_OUT, 3, out_data=b"abcd"
+        )
+        with self.assertRaises(ValueError):
+            proto.decode_cmd_submit(out_packet[:-1])
+        iso = [proto.IsoPacket(i * 24, 24) for i in range(2)]
+        iso_packet = proto.encode_cmd_submit(
+            2, proto.USBIP_DIR_IN, 2, iso_packets=iso
+        )
+        with self.assertRaises(ValueError):
+            proto.decode_cmd_submit(iso_packet[:-1])
+        with self.assertRaises(ValueError):
+            proto.decode_cmd_submit(iso_packet[:proto.HEADER_SIZE])
+        # Invalid negative number_of_packets other than the -1 sentinel.
+        bad_header = proto.encode_submit_header(
+            3, proto.USBIP_DIR_IN, 0, number_of_packets=-2
+        )
+        with self.assertRaises(ValueError):
+            proto.decode_submit_header(bad_header)
+        with self.assertRaises(ValueError):
+            proto.decode_ret_submit(
+                struct.pack(">IIIIIiiiiiII", proto.RET_SUBMIT, 1, 0, 0, 0,
+                            0, 0, 0, -2, 0, 0, 0)
+            )
+        with self.assertRaises(ValueError):
+            proto.decode_cmd_unlink(b"\x00" * 16)
+
 
 class ServerTests(UsbipTestBase):
+    def test_control_zero_length_and_direction_validation(self) -> None:
+        sock = self.open_import()
+        # GET_DESCRIPTOR with either wLength or transfer_buffer_length zero.
+        setup = self.setup(0x80, 0x06, 0x0100, 0, 18)
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_IN, 0, setup=setup, transfer_length=0
+        )
+        self.assertEqual(
+            (ret.status, ret.actual_length, ret.payload), (0, 0, b"")
+        )
+        setup = self.setup(0x80, 0x06, 0x0100, 0, 0)
+        ret = self.submit(
+            sock, 2, proto.USBIP_DIR_IN, 0, setup=setup, transfer_length=18
+        )
+        self.assertEqual(
+            (ret.status, ret.actual_length, ret.payload), (0, 0, b"")
+        )
+
+        # HID GET_REPORT with either length zero.
+        self.backend.feature_get[0x05] = bytes([0x05]) + bytes(40)
+        setup = self.setup(0xA1, 0x01, 0x0305, 3, 64)
+        ret = self.submit(
+            sock, 3, proto.USBIP_DIR_IN, 0, setup=setup, transfer_length=0
+        )
+        self.assertEqual(
+            (ret.status, ret.actual_length, ret.payload), (0, 0, b"")
+        )
+        setup = self.setup(0xA1, 0x01, 0x0305, 3, 0)
+        ret = self.submit(
+            sock, 4, proto.USBIP_DIR_IN, 0, setup=setup, transfer_length=64
+        )
+        self.assertEqual(
+            (ret.status, ret.actual_length, ret.payload), (0, 0, b"")
+        )
+
+        # setup direction bit must agree with CMD_SUBMIT direction.
+        setup_in = self.setup(0x80, 0x06, 0x0100, 0, 18)
+        ret = self.submit(
+            sock, 5, proto.USBIP_DIR_OUT, 0, setup=setup_in,
+            out_data=b"", transfer_length=0,
+        )
+        self.assertEqual((ret.status, ret.actual_length), (-32, 0))
+        setup_out = self.setup(0x00, 0x09, 1, 0, 0)
+        ret = self.submit(
+            sock, 6, proto.USBIP_DIR_IN, 0, setup=setup_out,
+            transfer_length=0,
+        )
+        self.assertEqual((ret.status, ret.actual_length), (-32, 0))
+        setup_in_data = self.setup(0x80, 0x06, 0x0100, 0, 8)
+        ret = self.submit(
+            sock, 7, proto.USBIP_DIR_OUT, 0, setup=setup_in_data,
+            out_data=b"\x00" * 8, transfer_length=8,
+        )
+        self.assertEqual((ret.status, ret.actual_length), (-32, 0))
+
+        # The connection stays usable after rejected control requests.
+        ret = self.control_in(sock, 8, 0x80, 0x06, 0x0100, 0, 18)
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(len(ret.payload), 18)
+
     def test_live_devlist_and_import(self) -> None:
         sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=5)
         self.addCleanup(sock.close)
@@ -473,7 +790,9 @@ class ServerTests(UsbipTestBase):
         self.assertEqual(device.path, f"/sys/devices/platform/dualsense-linux/usb1/1-1")
         self.assertEqual(device.busid, "1-1")
         self.assertEqual(device.busnum, 1)
-        self.assertEqual(device.devnum, 1)
+        self.assertEqual(device.devnum, 2)
+        self.assertEqual(device.devid, proto.DEFAULT_DEVID)
+        self.assertEqual(self.server.device.devid, proto.DEFAULT_DEVID)
         self.assertEqual(device.speed, 3)
         self.assertEqual(device.idVendor, 0x054C)
         self.assertEqual(device.idProduct, 0x0CE6)
@@ -784,11 +1103,142 @@ class ServerTests(UsbipTestBase):
         self.assertGreater(len(self.backend.alt_calls), before)
         self.assertEqual(self.backend.alt_calls[-1], (2, 0))
 
+    def test_second_import_rejected_and_first_session_usable(self) -> None:
+        sock1 = self.open_import()
+        sock2 = socket.create_connection(("127.0.0.1", self.server.port), timeout=5)
+        self.addCleanup(sock2.close)
+        sock2.sendall(proto.encode_op_req_import("1-1"))
+        header = recv_exact(sock2, 8)
+        status, device = proto.decode_op_rep_import(header)
+        self.assertNotEqual(status, 0)
+        self.assertIsNone(device)
+
+        ret = self.control_in(sock1, 1, 0x80, 0x06, 0x0100, 0, 18)
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(len(ret.payload), 18)
+
+        sock1.close()
+        self.assertTrue(wait_until(lambda: self.server._active_session is None))
+        sock3 = self.open_import()
+        ret = self.control_in(sock3, 2, 0x80, 0x06, 0x0100, 0, 18)
+        self.assertEqual(ret.status, 0)
+
+    def test_concurrent_imports_only_one_succeeds(self) -> None:
+        barrier = threading.Barrier(2)
+        results: list[tuple[int, socket.socket]] = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            sock = socket.create_connection(
+                ("127.0.0.1", self.server.port), timeout=5
+            )
+            try:
+                barrier.wait(timeout=2.0)
+                sock.sendall(proto.encode_op_req_import("1-1"))
+                header = recv_exact(sock, 8)
+                version, code, status = proto.decode_op_header(header)
+                if version != proto.USBIP_VERSION:
+                    raise AssertionError(f"bad version {version}")
+                if code != proto.OP_REP_IMPORT:
+                    raise AssertionError(f"bad code {code}")
+                if status == 0:
+                    body = recv_exact(sock, 312)
+                    status2, device = proto.decode_op_rep_import(header + body)
+                    if status2 != 0 or device is None:
+                        raise AssertionError("successful reply without device")
+                results.append((status, sock))
+            except BaseException as exc:
+                errors.append(exc)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+        try:
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(sum(1 for status, _ in results if status == 0), 1)
+            self.assertNotEqual(
+                sorted(status for status, _ in results), [0, 0]
+            )
+            for _status, sock in results:
+                sock.close()
+            self.assertTrue(wait_until(lambda: not self.server._clients))
+        finally:
+            for _status, sock in results:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def test_invalid_submit_direction_closes_connection(self) -> None:
+        sock = self.open_import()
+        header = proto.encode_submit_header(
+            9, 2, 0, transfer_buffer_length=4
+        )
+        sock.sendall(header)
+        sock.settimeout(1.0)
+        try:
+            data = sock.recv(1)
+        except ConnectionResetError:
+            data = b""
+        self.assertEqual(data, b"")
+
+    def test_uac_sampling_frequency_endpoint_recipient(self) -> None:
+        sock = self.open_import()
+        freq = (48000).to_bytes(3, "little")
+        seq = 0
+
+        def next_seq() -> int:
+            nonlocal seq
+            seq += 1
+            return seq
+
+        for index in (0x01, 0x82):
+            ret = self.control_out(
+                sock, next_seq(), 0x22, 0x01, 0x0100, index, freq
+            )
+            self.assertEqual(ret.status, 0)
+            ret = self.control_in(
+                sock, next_seq(), 0xA2, 0x81, 0x0100, index, 3
+            )
+            self.assertEqual(ret.status, 0)
+            self.assertEqual(ret.payload, freq)
+
+        # Interface-recipient sampling-frequency requests still work.
+        ret = self.control_out(sock, next_seq(), 0x21, 0x01, 0x0100, 0x02, freq)
+        self.assertEqual(ret.status, 0)
+        ret = self.control_in(sock, next_seq(), 0xA1, 0x81, 0x0100, 0x02, 3)
+        self.assertEqual(ret.payload, freq)
+
+        # SET_CUR must carry exactly 3 bytes.
+        ret = self.control_out(
+            sock, next_seq(), 0x22, 0x01, 0x0100, 0x82, freq[:2]
+        )
+        self.assertEqual(ret.status, -32)
+        setup = self.setup(0x22, 0x01, 0x0100, 0x82, 3)
+        ret = self.submit(
+            sock, next_seq(), proto.USBIP_DIR_OUT, 0,
+            setup=setup, out_data=freq[:2], transfer_length=2,
+        )
+        self.assertEqual(ret.status, -32)
+        # Non-audio endpoint recipient stalls.
+        ret = self.control_in(
+            sock, next_seq(), 0xA2, 0x81, 0x0100, 0x84, 3
+        )
+        self.assertEqual(ret.status, -32)
+
     def test_unlink_and_unknown_endpoint(self) -> None:
         sock = self.open_import()
         sock.sendall(proto.encode_cmd_unlink(77, 1))
         reply = recv_exact(sock, 48)
-        self.assertEqual(proto.decode_ret_unlink(reply), (77, proto.STATUS_ECONNRESET))
+        # Unknown/already-completed URBs are acknowledged with status 0.
+        self.assertEqual(proto.decode_ret_unlink(reply), (77, proto.STATUS_OK))
 
         ret = self.submit(
             sock, 78, proto.USBIP_DIR_IN, 0x07, transfer_length=8
@@ -844,6 +1294,384 @@ class ServerResourceTests(UsbipTestBase):
             server.stop()
 
 
+class ServerHostTests(unittest.TestCase):
+    def test_non_loopback_hosts_are_rejected(self) -> None:
+        for host in ("0.0.0.0", "::", "192.168.1.10", "10.0.0.1"):
+            with self.subTest(host=host):
+                with self.assertRaises(ValueError) as ctx:
+                    UsbipServer(RecordingBackend(), host=host, port=0)
+                self.assertIn("loopback", str(ctx.exception))
+
+    def test_host_mutated_to_non_loopback_is_rejected_at_start(self) -> None:
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        try:
+            server.host = "0.0.0.0"
+            with self.assertRaises(ValueError):
+                server.start()
+        finally:
+            server.stop()
+
+    def test_loopback_hosts_are_accepted_and_localhost_binds(self) -> None:
+        for host in ("127.0.0.1", "127.0.0.2", "localhost", "::1", "[::1]"):
+            with self.subTest(host=host):
+                server = UsbipServer(RecordingBackend(), host=host, port=0)
+                self.assertTrue(server._bind_host)
+                server.stop()
+
+        server = UsbipServer(RecordingBackend(), host="localhost", port=0)
+        server.start()
+        try:
+            self.assertGreater(server.port, 0)
+            sock = socket.create_connection(
+                ("127.0.0.1", server.port), timeout=2
+            )
+            sock.close()
+        finally:
+            server.stop()
+
+        if socket.has_ipv6:
+            v6 = UsbipServer(RecordingBackend(), host="::1", port=0)
+            try:
+                v6.start()
+            except OSError:
+                pass
+            else:
+                try:
+                    sock6 = socket.create_connection(
+                        ("::1", v6.port), timeout=2
+                    )
+                    sock6.close()
+                finally:
+                    v6.stop()
+
+    def test_cli_rejects_non_loopback_host(self) -> None:
+        import contextlib
+        import io
+
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(stderr):
+                server_module.main(["--host", "0.0.0.0", "--port", "0"])
+        self.assertNotEqual(ctx.exception.code, 0)
+        self.assertIn("loopback", stderr.getvalue())
+
+
+class ServerRobustnessTests(UsbipTestBase):
+    def _open_import_on(self, server: UsbipServer, busid: str = "1-1"):
+        sock = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(proto.encode_op_req_import(busid))
+        header = recv_exact(sock, 8)
+        version, code, status = proto.decode_op_header(header)
+        self.assertEqual((version, code, status),
+                         (proto.USBIP_VERSION, proto.OP_REP_IMPORT, 0))
+        body = recv_exact(sock, 312)
+        status2, device = proto.decode_op_rep_import(header + body)
+        self.assertEqual(status2, 0)
+        self.assertIsNotNone(device)
+        return sock
+
+    def test_iso_in_lengths_clamped_to_transfer_buffer(self) -> None:
+        backend = ChunkBackend(chunks=[b"A" * 100, b"B" * 100, b"C" * 100])
+        self.server.backend = backend
+        sock = self.open_import()
+        iso = [proto.IsoPacket(i * 100, 100) for i in range(3)]
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=150, iso_packets=iso,
+        )
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(ret.actual_length, 150)
+        self.assertEqual(ret.payload, b"A" * 100 + b"B" * 50)
+        self.assertEqual(backend.chunk_calls[-1], [100, 50, 0])
+        self.assertEqual(sum(p.length for p in ret.iso_packets), 150)
+        self.assertEqual(
+            [p.actual_length for p in ret.iso_packets], [100, 50, 0]
+        )
+
+        # The fill_iso_in fallback path follows the same transfer budget.
+        fallback = RecordingBackend()
+        fallback.iso_in_fill = bytes(range(256)) * 2
+        self.server.backend = fallback
+        ret = self.submit(
+            sock, 2, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=150, iso_packets=iso,
+        )
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(ret.actual_length, 150)
+        self.assertEqual(len(ret.payload), 150)
+        self.assertEqual(sum(p.length for p in ret.iso_packets), 150)
+        self.assertEqual(
+            sum(p.actual_length for p in ret.iso_packets), 150
+        )
+
+        # Zero transfer buffer yields no data even when packets request some.
+        ret = self.submit(
+            sock, 3, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=0, iso_packets=iso,
+        )
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(ret.actual_length, 0)
+        self.assertEqual(ret.payload, b"")
+        self.assertEqual([p.length for p in ret.iso_packets], [0, 0, 0])
+        self.assertEqual(
+            [p.actual_length for p in ret.iso_packets], [0, 0, 0]
+        )
+
+    def test_iso_oversized_transfer_is_rejected_with_stall(self) -> None:
+        sock = self.open_import()
+        iso = [proto.IsoPacket(0, 24), proto.IsoPacket(24, 24)]
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=server_module.ISO_MAX_TRANSFER + 1,
+            iso_packets=iso,
+        )
+        self.assertEqual(ret.status, -32)
+        self.assertEqual(ret.actual_length, 0)
+        self.assertEqual(len(ret.iso_packets), 2)
+        self.assertTrue(all(
+            p.status == -32 and p.actual_length == 0
+            for p in ret.iso_packets
+        ))
+        self.assertEqual(self.backend.iso_in_requests, [])
+        # Rejection does not tear down the session.
+        ret = self.control_in(sock, 2, 0x80, 0x06, 0x0100, 0, 18)
+        self.assertEqual(ret.status, 0)
+
+    def test_iso_in_chunks_are_normalized(self) -> None:
+        backend = ChunkBackend(
+            chunks=[b"abc", object(), None, "text", 123, bytearray(b"ok")]
+        )
+        self.server.backend = backend
+        sock = self.open_import()
+        iso = [proto.IsoPacket(i * 24, 24) for i in range(8)]
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=192, iso_packets=iso,
+        )
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(ret.actual_length, 5)
+        self.assertEqual(len(ret.iso_packets), 8)
+        self.assertEqual([p.actual_length for p in ret.iso_packets],
+                         [3, 0, 0, 0, 0, 2, 0, 0])
+        self.assertEqual(backend.chunk_calls, [[24] * 8])
+        # A non-iterable chunks value must not tear down the connection.
+        backend.chunks = 123
+        ret = self.submit(
+            sock, 2, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=192, iso_packets=iso,
+        )
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(ret.actual_length, 0)
+        self.assertEqual(len(ret.iso_packets), 8)
+        self.assertTrue(all(p.actual_length == 0 for p in ret.iso_packets))
+        # The connection is still usable afterwards.
+        ret = self.control_in(sock, 3, 0x80, 0x06, 0x0100, 0, 18)
+        self.assertEqual(ret.status, 0)
+
+    def test_backend_exception_logged_and_control_requests_stall(self) -> None:
+        backend = FailingBackend({
+            "on_alt_setting", "on_hid_out", "on_audio_control",
+            "get_audio_control", "set_feature_report", "get_feature_report",
+            "take_hid_in",
+        })
+        self.server.backend = backend
+        sock = self.open_import()
+        out_report = bytes([0x02]) + bytes(63)
+
+        with self.assertLogs("ds5.usbip.server", level="WARNING") as logged:
+            ret = self.control_out(sock, 1, 0x01, 0x0B, 1, 2)
+            self.assertEqual(ret.status, -32)
+            self.assertIn("on_alt_setting", self.server.last_error or "")
+            self.assertFalse(backend.alt_calls)
+
+            ret = self.submit(
+                sock, 2, proto.USBIP_DIR_OUT, 0x03,
+                out_data=out_report, transfer_length=64,
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertEqual(ret.actual_length, 0)
+            self.assertIn("on_hid_out", self.server.last_error or "")
+
+            ret = self.control_out(
+                sock, 3, 0x21, 0x09, 0x0200, 3, out_report
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertIn("on_hid_out", self.server.last_error or "")
+
+            ret = self.control_out(
+                sock, 4, 0x21, 0x01, 0x0100, 0x0200, b"\x01"
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertIn("on_audio_control", self.server.last_error or "")
+
+            ret = self.control_in(
+                sock, 5, 0xA1, 0x81, 0x0100, 0x0200, 1
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertIn("get_audio_control", self.server.last_error or "")
+
+            feature = bytes([0x05]) + bytes(63)
+            ret = self.control_out(
+                sock, 6, 0x21, 0x09, 0x0305, 3, feature
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertIn("set_feature_report", self.server.last_error or "")
+
+            ret = self.control_in(
+                sock, 7, 0xA1, 0x01, 0x0305, 3, 64
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertIn("get_feature_report", self.server.last_error or "")
+
+            ret = self.submit(
+                sock, 8, proto.USBIP_DIR_IN, 0x04, transfer_length=64
+            )
+            self.assertEqual(ret.status, -32)
+            self.assertEqual(ret.actual_length, 0)
+            self.assertIn("take_hid_in", self.server.last_error or "")
+
+        self.assertTrue(any("backend.on_hid_out failed" in line
+                            for line in logged.output))
+        # Returning None is still a successful callback (not an exception).
+        self.server.backend = RecordingBackend()
+        ret = self.control_out(sock, 9, 0x01, 0x0B, 1, 2)
+        self.assertEqual(ret.status, 0)
+
+    def test_non_control_backend_errors_are_visible(self) -> None:
+        backend = FailingBackend({"submit_iso_out"})
+        self.server.backend = backend
+        sock = self.open_import()
+        with self.assertLogs("ds5.usbip.server", level="WARNING"):
+            ret = self.submit(
+                sock, 1, proto.USBIP_DIR_OUT, 0x01,
+                out_data=bytes(384), transfer_length=384,
+                iso_packets=[proto.IsoPacket(i * 48, 48) for i in range(8)],
+            )
+            self.assertEqual(ret.status, 0)
+            self.assertIn("submit_iso_out", self.server.last_error or "")
+        backend2 = ChunkBackend(error=RuntimeError("chunk boom"))
+        self.server.backend = backend2
+        with self.assertLogs("ds5.usbip.server", level="WARNING"):
+            ret = self.submit(
+                sock, 2, proto.USBIP_DIR_IN, 0x02,
+                transfer_length=192,
+                iso_packets=[proto.IsoPacket(i * 24, 24) for i in range(8)],
+            )
+            self.assertEqual(ret.status, 0)
+            self.assertEqual(ret.actual_length, 192)
+            self.assertIn("fill_iso_in_packets", self.server.last_error or "")
+
+    def test_connection_limit_closes_extra_clients(self) -> None:
+        server = UsbipServer(
+            RecordingBackend(), host="127.0.0.1", port=0, max_clients=2
+        )
+        server.start()
+        self.addCleanup(server.stop)
+        socks = []
+        try:
+            for _ in range(2):
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.port), timeout=5
+                )
+                socks.append(sock)
+            self.assertTrue(wait_until(lambda: len(server._clients) == 2))
+            extra = socket.create_connection(
+                ("127.0.0.1", server.port), timeout=5
+            )
+            extra.settimeout(1.0)
+            try:
+                data = extra.recv(1)
+            except (ConnectionResetError, OSError):
+                data = b""
+            finally:
+                extra.close()
+            self.assertEqual(data, b"")
+
+            socks.pop().close()
+            self.assertTrue(wait_until(lambda: len(server._clients) < 2))
+            sock = socket.create_connection(
+                ("127.0.0.1", server.port), timeout=5
+            )
+            socks.append(sock)
+            sock.sendall(proto.encode_op_req_devlist())
+            reply = recv_exact(sock, 12 + 312 + 16)
+            status, devices = proto.decode_op_rep_devlist(reply)
+            self.assertEqual(status, 0)
+            self.assertEqual(len(devices), 1)
+        finally:
+            for sock in socks:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def test_client_read_timeout_cleans_up_connection(self) -> None:
+        server = UsbipServer(
+            RecordingBackend(), host="127.0.0.1", port=0, client_timeout=0.1
+        )
+        server.start()
+        self.addCleanup(server.stop)
+        sock = self._open_import_on(server)
+        # Idle imported session times out and is cleaned up.
+        self.assertTrue(wait_until(lambda: not server._clients, timeout=2.0))
+        self.assertTrue(wait_until(lambda: server._active_session is None))
+        self.assertTrue(wait_until(lambda: not server._client_threads))
+        self.assertEqual(server._send_locks, {})
+        self.assertEqual(server._iso_clock, {})
+        self.assertEqual(server._pace_heap, [])
+        try:
+            sock.recv(1)
+        except OSError:
+            pass
+
+        # Connecting and sending nothing also times out cleanly.
+        idle = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        self.addCleanup(idle.close)
+        idle.settimeout(2.0)
+        try:
+            self.assertEqual(idle.recv(1), b"")
+        except ConnectionResetError:
+            pass
+        self.assertTrue(wait_until(lambda: not server._clients, timeout=2.0))
+        self.assertTrue(wait_until(lambda: not server._client_threads))
+        self.assertEqual(server.last_error, None)
+
+    def test_disconnect_cleans_pacing_state_and_reconnect_works(self) -> None:
+        sock = self.open_import()
+        iso = [proto.IsoPacket(i * 24, 24) for i in range(8)]
+        ret = self.submit(
+            sock, 1, proto.USBIP_DIR_IN, 0x02,
+            transfer_length=192, iso_packets=iso, start_frame=5,
+        )
+        self.assertEqual(ret.status, 0)
+        with self.server._pace_cv:
+            clock_keys = list(self.server._iso_clock)
+        self.assertTrue(clock_keys)
+        with self.server._clients_lock:
+            server_clients = list(self.server._clients)
+        self.assertTrue(
+            all(any(key[0] is server_client
+                    for server_client in server_clients)
+                for key in clock_keys)
+        )
+
+        sock.close()
+        self.assertTrue(wait_until(lambda: not self.server._clients))
+        self.assertTrue(wait_until(lambda: not self.server._client_threads))
+        self.assertEqual(self.server._send_locks, {})
+        self.assertEqual(self.server._send_lock_users, {})
+        self.assertEqual(self.server._iso_clock, {})
+        self.assertEqual(self.server._iso_frames, {})
+        self.assertEqual(self.server._pace_heap, [])
+        self.assertEqual(self.server._pace_entries, {})
+        self.assertEqual(self.server._pace_by_key, {})
+
+        sock2 = self.open_import()
+        ret = self.control_in(sock2, 2, 0x80, 0x06, 0x0100, 0, 18)
+        self.assertEqual(ret.status, 0)
+
+
 class IsoPacingTests(UsbipTestBase):
     @staticmethod
     def _iso_out(seq, n_packets, start_frame=0):
@@ -884,6 +1712,55 @@ class IsoPacingTests(UsbipTestBase):
         self.assertEqual(ret.status, 0)
         self.assertLess(elapsed, 0.2)
 
+    def test_pending_iso_cancel_returns_true_and_removes_entry(self):
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        client = object()
+        server._enqueue_iso(client, (1, 0), 8, 5, b"reply", 0)
+        self.assertTrue(server._cancel_iso(client, 5))
+        self.assertEqual(server._pace_heap, [])
+        self.assertFalse(server._cancel_iso(client, 5))
+
+    def test_unlink_while_pacer_sending_waits_for_ret_submit(self):
+        sock = self.open_import()
+        server = self.server
+        orig_send = server._send
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(setattr, server, "_send", orig_send)
+
+        def blocking_send(client, data):
+            if threading.current_thread().name == "ds5-usbip-pacer" \
+                    and not entered.is_set():
+                entered.set()
+                release.wait(2.0)
+            return orig_send(client, data)
+
+        server._send = blocking_send
+        iso = [proto.IsoPacket(i * 48, 48) for i in range(8)]
+        packet = proto.encode_cmd_submit(
+            1, proto.USBIP_DIR_OUT, 1, b"\x00" * 8, bytes(384), iso,
+            transfer_buffer_length=384, start_frame=0,
+            number_of_packets=8,
+        )
+        sock.sendall(packet)
+        self.assertTrue(entered.wait(1.0))
+        sock.sendall(proto.encode_cmd_unlink(99, 1))
+        # The pacer is inside send: RET_UNLINK must wait for RET_SUBMIT.
+        sock.settimeout(0.1)
+        with self.assertRaises(socket.timeout):
+            sock.recv(1)
+        sock.settimeout(5.0)
+        release.set()
+        ret = recv_ret_submit(sock, proto.USBIP_DIR_OUT)
+        self.assertEqual(ret.seqnum, 1)
+        self.assertEqual(ret.status, 0)
+        self.assertEqual(len(ret.iso_packets), 8)
+        unlink = recv_exact(sock, proto.HEADER_SIZE)
+        self.assertEqual(
+            proto.decode_ret_unlink(unlink), (99, proto.STATUS_OK)
+        )
+
     def test_iso_replies_keep_rhythm_without_bursting(self):
         sock = self.open_import()
         for seq in (1, 2):
@@ -894,6 +1771,98 @@ class IsoPacingTests(UsbipTestBase):
             self.assertEqual(ret.status, 0)
             times.append(time.monotonic())
         self.assertGreaterEqual(times[1] - times[0], 0.004)
+
+    def test_pacing_queue_bounds_reject_with_stall_and_cleanup(self):
+        server = self.server
+        server.iso_pace_max_per_endpoint = 2
+        server.iso_pace_max_global = 4
+        orig_send = server._send
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(setattr, server, "_send", orig_send)
+
+        def blocking_send(client, data):
+            if threading.current_thread().name == "ds5-usbip-pacer" \
+                    and not entered.is_set():
+                entered.set()
+                release.wait(2.0)
+            return orig_send(client, data)
+
+        server._send = blocking_send
+        sock = self.open_import()
+
+        def active_entries():
+            with server._pace_cv:
+                return len(server._pace_entries)
+
+        sock.sendall(self._iso_out(1, 8))
+        self.assertTrue(entered.wait(1.0))
+        sock.sendall(self._iso_out(2, 8))
+        self.assertTrue(wait_until(lambda: active_entries() == 2))
+        sock.sendall(self._iso_out(3, 8))
+        stall = recv_ret_submit(sock, proto.USBIP_DIR_OUT)
+        self.assertEqual(stall.seqnum, 3)
+        self.assertEqual(stall.status, -32)
+        self.assertEqual(stall.actual_length, 0)
+        self.assertEqual(len(stall.iso_packets), 8)
+        self.assertTrue(all(p.status == -32 for p in stall.iso_packets))
+        self.assertGreaterEqual(server.iso_pace_rejected, 1)
+
+        release.set()
+        replies = [
+            recv_ret_submit(sock, proto.USBIP_DIR_OUT) for _ in range(2)
+        ]
+        self.assertEqual([r.seqnum for r in replies], [1, 2])
+        self.assertTrue(all(r.status == 0 for r in replies))
+
+        sock.close()
+        self.assertTrue(wait_until(lambda: not server._clients))
+        self.assertTrue(wait_until(lambda: not server._client_threads))
+        self.assertEqual(server._pace_heap, [])
+        self.assertEqual(server._pace_entries, {})
+        self.assertEqual(server._pace_by_key, {})
+
+    def test_pacing_queue_limits_by_endpoint_global_and_bytes(self):
+        server = UsbipServer(
+            RecordingBackend(), host="127.0.0.1", port=0,
+            iso_pace_max_per_endpoint=2, iso_pace_max_global=3,
+        )
+        client = object()
+        self.assertTrue(server._enqueue_iso(
+            client, (1, 0), 1, 1, b"x" * 200, 0))
+        self.assertTrue(server._enqueue_iso(
+            client, (1, 0), 1, 2, b"x" * 200, 0))
+        self.assertFalse(server._enqueue_iso(
+            client, (1, 0), 1, 3, b"x" * 200, 0))
+        self.assertTrue(server._enqueue_iso(
+            client, (2, 0), 1, 4, b"x" * 200, 0))
+        self.assertFalse(server._enqueue_iso(
+            client, (2, 0), 1, 5, b"x" * 200, 0))
+
+        small = UsbipServer(
+            RecordingBackend(), host="127.0.0.1", port=0,
+            iso_pace_max_per_endpoint=10, iso_pace_max_global=10,
+            iso_pace_max_bytes_per_endpoint=500,
+        )
+        self.assertTrue(small._enqueue_iso(
+            client, (1, 0), 1, 6, b"x" * 300, 0))
+        self.assertFalse(small._enqueue_iso(
+            client, (1, 0), 1, 7, b"x" * 300, 0))
+        self.assertTrue(small._enqueue_iso(
+            client, (2, 0), 1, 8, b"x" * 300, 0))
+
+    def test_stop_clears_bounded_pacing_state(self):
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        client = object()
+        for index in range(3):
+            self.assertTrue(server._enqueue_iso(
+                client, (1, 0), 1, index + 1, b"reply", 0))
+        self.assertEqual(len(server._pace_entries), 3)
+        server.stop()
+        self.assertEqual(server._pace_entries, {})
+        self.assertEqual(server._pace_heap, [])
+        self.assertEqual(server._pace_by_key, {})
 
 
 class VhciTests(unittest.TestCase):
@@ -917,22 +1886,32 @@ class VhciTests(unittest.TestCase):
             vhci.detach(1, vhci_root=root)
             self.assertEqual((root / "detach").read_text(), "1")
 
-    def test_detach_by_busid_resolves_status_port_or_writes_busid(self) -> None:
+    def test_detach_by_busid_resolves_status_port_or_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "detach").write_text("")
             (root / "status").write_text(
                 "hub port sta spd dev      sockfd local_busid\n"
                 "hs  0000 004 000 00000000  000000 0-0\n"
-                "hs  0003 006 003 00010002  000005 1-1\n"
+                "hs  0003 006 003 00010002  000005 8-1\n"
             )
-            vhci.detach("1-1", vhci_root=root)
+            vhci.detach("8-1", vhci_root=root)
             self.assertEqual((root / "detach").read_text(), "3")
+            # The remote USB/IP busid is not the kernel's local virtual busid.
+            with self.assertRaises(vhci.DetachError):
+                vhci.detach("1-1", vhci_root=root)
+            self.assertEqual((root / "detach").read_text(), "3")
+            vhci.detach("3", vhci_root=root)
+            with self.assertRaises(vhci.DetachError):
+                vhci.detach("-1", vhci_root=root)
+            with self.assertRaises(vhci.DetachError):
+                vhci.detach(-1, vhci_root=root)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "detach").write_text("")
-            vhci.detach("1-1", vhci_root=root)
-            self.assertEqual((root / "detach").read_text(), "1-1")
+            with self.assertRaises(vhci.DetachError):
+                vhci.detach("1-1", vhci_root=root)
+            self.assertEqual((root / "detach").read_text(), "")
 
     def test_missing_vhci_gives_modprobe_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -940,6 +1919,30 @@ class VhciTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 vhci.attach("1-1", vhci_root=missing)
             self.assertIn("sudo modprobe vhci-hcd", str(ctx.exception))
+
+    def test_three_field_attach_resolves_port_from_post_attach_status(self):
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        server.start()
+        self.addCleanup(server.stop)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "attach").write_text("")
+            (root / "detach").write_text("")
+            (root / "status").write_text(
+                "hub port sta spd dev      sockfd local_busid\n"
+                "hs  0003 006 003 00010002 000005 8-1\n"
+            )
+            with mock.patch("ds5.usbip.vhci._find_free_port",
+                            return_value=None):
+                port = vhci.attach(
+                    "1-1", host="127.0.0.1", port=server.port,
+                    vhci_root=root,
+                )
+            self.assertEqual(port, 3)
+            fields = (root / "attach").read_text().split()
+            self.assertEqual(len(fields), 3)
+            vhci.detach(port, vhci_root=root)
+            self.assertEqual((root / "detach").read_text().strip(), "3")
 
     def test_attach_three_field_fallback_and_four_field_kernel_format(self) -> None:
         server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)

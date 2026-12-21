@@ -74,7 +74,7 @@ class UsbipDevice:
     path: str = "/sys/devices/platform/dualsense-linux/usb1/1-1"
     busid: str = "1-1"
     busnum: int = 1
-    devnum: int = 1
+    devnum: int = 2
     speed: int = USB_SPEED_HIGH
     idVendor: int = 0x054C
     idProduct: int = 0x0CE6
@@ -168,7 +168,9 @@ class RetSubmit:
 
 
 def is_non_iso(number_of_packets: int) -> bool:
-    return number_of_packets in (NON_ISO_SIGNED, NON_ISO_PACKETS)
+    # Linux urbs for non-isochronous endpoints commonly report 0 packets;
+    # older callers/tests use -1 / 0xffffffff as a sentinel.
+    return number_of_packets in (NON_ISO_SIGNED, NON_ISO_PACKETS, 0)
 
 
 def _signed32(value: int) -> int:
@@ -385,6 +387,8 @@ def encode_iso_packets(packets: Iterable[IsoPacket]) -> bytes:
 
 
 def decode_iso_packets(data: bytes, count: int, offset: int = 0) -> list[IsoPacket]:
+    if count < 0:
+        raise ValueError(f"negative iso packet count: {count}")
     packets: list[IsoPacket] = []
     for _ in range(count):
         packet, offset = decode_iso_packet(data, offset)
@@ -412,7 +416,12 @@ def encode_submit_header(
     setup = bytes(setup)
     if len(setup) != 8:
         raise ValueError("setup packet must be 8 bytes")
-    packets = NON_ISO_SIGNED if is_non_iso(number_of_packets) else _signed32(number_of_packets)
+    if number_of_packets == 0:
+        packets = 0
+    elif is_non_iso(number_of_packets):
+        packets = NON_ISO_SIGNED
+    else:
+        packets = _signed32(number_of_packets)
     return struct.pack(
         ">IIIIIIiiii8s",
         CMD_SUBMIT,
@@ -446,6 +455,12 @@ def decode_submit_header(data: bytes) -> SubmitHeader:
     ) = struct.unpack_from(">IIIIIIiiii8s", data, 0)
     if command != CMD_SUBMIT:
         raise ValueError(f"not CMD_SUBMIT: {command}")
+    if direction not in (USBIP_DIR_OUT, USBIP_DIR_IN):
+        raise ValueError(f"invalid CMD_SUBMIT direction: {direction}")
+    if length < 0:
+        raise ValueError(f"negative transfer_buffer_length: {length}")
+    if packets < 0 and packets != NON_ISO_SIGNED:
+        raise ValueError(f"invalid number_of_packets: {packets}")
     return SubmitHeader(
         seqnum=seqnum,
         devid=devid,
@@ -476,10 +491,43 @@ def encode_cmd_submit(
     devid: int = DEFAULT_DEVID,
 ) -> bytes:
     """Encode a complete CMD_SUBMIT PDU: header, OUT data, iso descriptors."""
+    if direction not in (USBIP_DIR_OUT, USBIP_DIR_IN):
+        raise ValueError(f"invalid CMD_SUBMIT direction: {direction}")
+    out_data = b"" if out_data is None else bytes(out_data)
     if transfer_buffer_length is None:
-        transfer_buffer_length = len(out_data) if direction == USBIP_DIR_OUT else 0
-    if is_non_iso(number_of_packets) and iso_packets is not None:
-        number_of_packets = len(iso_packets)
+        transfer_buffer_length = (
+            len(out_data) if direction == USBIP_DIR_OUT else 0
+        )
+    if transfer_buffer_length < 0:
+        raise ValueError("transfer_buffer_length must be non-negative")
+    if direction == USBIP_DIR_OUT:
+        if len(out_data) != transfer_buffer_length:
+            raise ValueError("OUT data length does not match transfer_buffer_length")
+    elif out_data:
+        raise ValueError("IN transfer must not include out_data")
+
+    if number_of_packets < 0 and number_of_packets != NON_ISO_SIGNED:
+        raise ValueError(f"invalid number_of_packets: {number_of_packets}")
+    if (
+        number_of_packets not in (NON_ISO_SIGNED, NON_ISO_PACKETS)
+        and number_of_packets > USBIP_MAX_ISO_PACKETS
+    ):
+        raise ValueError(
+            f"number_of_packets {number_of_packets} exceeds {USBIP_MAX_ISO_PACKETS}"
+        )
+
+    if iso_packets is not None:
+        iso_packets = list(iso_packets)
+    if number_of_packets in (NON_ISO_SIGNED, NON_ISO_PACKETS):
+        if iso_packets is not None:
+            number_of_packets = len(iso_packets)
+    elif is_non_iso(number_of_packets):
+        # Explicit 0 packets is non-ISO; an ISO descriptor list is inconsistent.
+        if iso_packets:
+            raise ValueError("iso_packets provided for a non-ISO transfer")
+    elif iso_packets is not None and len(iso_packets) != number_of_packets:
+        raise ValueError("iso_packets length does not match number_of_packets")
+
     header = encode_submit_header(
         seqnum,
         direction,
@@ -494,8 +542,6 @@ def encode_cmd_submit(
     )
     out = bytearray(header)
     if direction == USBIP_DIR_OUT and out_data:
-        if len(out_data) != transfer_buffer_length:
-            raise ValueError("OUT data length does not match transfer_buffer_length")
         out += out_data
     if not is_non_iso(number_of_packets):
         if iso_packets is None:
@@ -592,8 +638,10 @@ def encode_ret_submit(
     ep: int = 0,
 ) -> bytes:
     """Encode a complete RET_SUBMIT PDU: header, IN payload, iso descriptors."""
+    if number_of_packets < 0 and number_of_packets != NON_ISO_SIGNED:
+        raise ValueError(f"invalid number_of_packets: {number_of_packets}")
     if is_non_iso(number_of_packets):
-        packets_wire = NON_ISO_SIGNED
+        packets_wire = 0 if number_of_packets == 0 else NON_ISO_SIGNED
     else:
         packets_wire = _signed32(number_of_packets)
     header = struct.pack(
@@ -647,6 +695,10 @@ def decode_ret_submit(data: bytes, payload_length: int | None = None) -> RetSubm
     ) = struct.unpack_from(">IIIIIiiiiiII", data, 0)
     if command != RET_SUBMIT:
         raise ValueError(f"not RET_SUBMIT: {command}")
+    if packets < 0 and packets != NON_ISO_SIGNED:
+        raise ValueError(f"invalid number_of_packets: {packets}")
+    if payload_length is not None and payload_length < 0:
+        raise ValueError(f"negative payload_length: {payload_length}")
     offset = HEADER_SIZE
     iso_bytes = 0 if is_non_iso(packets) else packets * ISO_DESCRIPTOR_SIZE
     if payload_length is None:

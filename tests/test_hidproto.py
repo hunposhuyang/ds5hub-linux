@@ -391,9 +391,37 @@ class TestInputParsing(unittest.TestCase):
         with self.assertRaises(ValueError):
             hp.parse_input_usb(bytes(63))
         with self.assertRaises(ValueError):
+            hp.parse_input_usb(bytes([hp.USB_INPUT_ID]) + bytes(62))
+        with self.assertRaises(ValueError):
             hp.parse_input_bt(bytes(64))
         with self.assertRaises(ValueError):
+            hp.parse_input_bt(bytes([hp.BT_INPUT_ID]) + bytes(76))
+        with self.assertRaises(ValueError):
             hp.battery(bytes(10))
+
+    def test_parse_input_validates_report_id(self):
+        usb = self._make_usb()
+        usb[0] = 0x31
+        with self.assertRaises(ValueError):
+            hp.parse_input_usb(usb)
+        usb[0] = 0x00
+        with self.assertRaises(ValueError):
+            hp.parse_input_usb(usb)
+
+        bt = bytearray(78)
+        bt[0] = 0x01
+        with self.assertRaises(ValueError):
+            hp.parse_input_bt(bt)
+        bt[0] = 0x00
+        with self.assertRaises(ValueError):
+            hp.parse_input_bt(bt)
+
+        # Exact minimum sizes with the correct report IDs still parse.
+        self.assertEqual(hp.parse_input_usb(self._make_usb())['l2'], 100)
+        valid_bt = bytearray(78)
+        valid_bt[0] = hp.BT_INPUT_ID
+        valid_bt[2:65] = self._make_usb()[1:64]
+        self.assertEqual(hp.parse_input_bt(valid_bt)['l2'], 100)
 
 
 class TestTriggerOff(unittest.TestCase):

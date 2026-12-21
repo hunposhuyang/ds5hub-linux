@@ -42,6 +42,10 @@ USBIP_DEVICE_WIRE_SIZE = 256 + 32 + 24  # usbip_usb_device without interfaces
 VDEV_ST_NULL = 4
 
 
+class DetachError(RuntimeError, ValueError):
+    """The detach target could not be resolved to a vhci port."""
+
+
 class VhciStatus(NamedTuple):
     hub: str
     port: int
@@ -127,6 +131,38 @@ def _find_free_port(vhci_root: Path) -> int | None:
         if entry.hub == "hs" and entry.status == VDEV_ST_NULL:
             return entry.port
     raise RuntimeError("no free high-speed vhci port available")
+
+
+def resolve_attached_port(
+    busid: str | None = None,
+    vhci_root: str | Path = DEFAULT_VHCI_ROOT,
+    *,
+    devid: int = DEVID,
+) -> int | None:
+    """Resolve the vhci port of an attached device from the status table.
+
+    The remote USB/IP busid (for example ``1-1``) is not necessarily the
+    kernel's ``local_busid`` (for example ``8-1``), so match an active entry
+    by ``local_busid`` first and then by ``devid``.  Returns ``None`` when the
+    status table cannot be read or has no matching active entry.
+    """
+    try:
+        entries = parse_status(status(vhci_root))
+    except Exception:
+        return None
+    active = [entry for entry in entries if entry.status != VDEV_ST_NULL]
+    if busid:
+        for entry in active:
+            if entry.local_busid == busid:
+                return entry.port
+    try:
+        wanted_devid = int(devid)
+    except (TypeError, ValueError):
+        return None
+    for entry in active:
+        if entry.devid == wanted_devid:
+            return entry.port
+    return None
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -221,41 +257,60 @@ def attach(
             return free_port
 
         # Simplified 3-field form from the toolkit contract: sockfd devid speed
-        # (devid in hex, speed 2 = high).
+        # (devid in hex, speed 2 = high).  The kernel chooses a port itself;
+        # when it exposes the status table we can still resolve the port that
+        # was just assigned so callers can detach it later.
         _write_sysfs(root, "attach", f"{sockfd} 0x{devid:08x} {speed}")
-        return None
+        return resolve_attached_port(busid, root, devid=devid)
     finally:
         # vhci-hcd takes its own reference to the socket during attach.
         sock.close()
 
 
 def detach(port: int | str, vhci_root: str | Path = DEFAULT_VHCI_ROOT) -> None:
-    """Detach the virtual device on the given vhci port or busid.
+    """Detach the virtual device on the given vhci port or local busid.
 
-    A busid resolves to its current vhci port via the status table when one is
-    available; simplified 3-field fixtures without a status table receive the
-    busid directly.
+    The kernel ``detach`` attribute only accepts a port number.  A string
+    target is accepted when it is a decimal port number or occurs in the
+    ``local_busid`` column of the status table (which is the virtual busid
+    such as ``8-1``, not the remote USB/IP busid).
     """
     root = _require_vhci_dir(vhci_root)
     detach_path = root / "detach"
     if not detach_path.exists():
         raise RuntimeError(f"missing vhci detach attribute: {detach_path}")
     if isinstance(port, int) and not isinstance(port, bool):
+        if port < 0:
+            raise DetachError(f"invalid vhci port: {port}")
         target = str(port)
     else:
-        value = str(port)
+        value = str(port).strip()
         try:
-            target = str(int(value))
+            numeric = int(value, 10)
         except ValueError:
+            numeric = None
+        if numeric is not None:
+            if numeric < 0:
+                raise DetachError(f"invalid vhci port: {value!r}")
+            target = str(numeric)
+        else:
             resolved = None
             try:
-                for entry in parse_status(status(vhci_root)):
-                    if entry.local_busid == value:
-                        resolved = entry.port
-                        break
-            except RuntimeError:
-                pass
-            target = str(resolved) if resolved is not None else value
+                entries = parse_status(status(vhci_root))
+            except RuntimeError as exc:
+                raise DetachError(
+                    f"cannot resolve vhci detach target {value!r}: {exc}"
+                ) from exc
+            for entry in entries:
+                if entry.local_busid == value:
+                    resolved = entry.port
+                    break
+            if resolved is None:
+                raise DetachError(
+                    f"cannot resolve vhci detach target {value!r}: "
+                    "no matching local_busid in vhci status"
+                )
+            target = str(resolved)
     _write_sysfs(root, "detach", target)
 
 

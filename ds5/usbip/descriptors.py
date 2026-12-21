@@ -395,13 +395,15 @@ def _extract_device_descriptor(data: bytes) -> bytes:
 
 def _extract_configuration_descriptor(data: bytes) -> bytes:
     offset = 18
-    if offset + 2 > len(data):
-        raise ValueError("USB descriptors file has no configuration descriptor")
+    if offset + 4 > len(data):
+        raise ValueError("USB descriptors file has no complete configuration descriptor")
     length = data[offset]
     desc_type = data[offset + 1]
     if desc_type != DT_CONFIGURATION or length < 9:
         raise ValueError("second descriptor is not a configuration descriptor")
     total_length = _u16(data, offset + 2)
+    if total_length < 9:
+        raise ValueError(f"invalid configuration wTotalLength {total_length}")
     if offset + total_length > len(data):
         raise ValueError(
             f"configuration wTotalLength {total_length} exceeds descriptors file size"
@@ -448,7 +450,7 @@ def capture_real(
                 "serial": serial,
             },
         }
-    except (FileNotFoundError, OSError) as exc:
+    except (OSError, ValueError, IndexError) as exc:
         if not fallback:
             raise
         json_file = Path(json_path)
@@ -484,7 +486,9 @@ def load_descriptors(path: str | Path = DEFAULT_JSON_PATH) -> dict[str, Any]:
 def usb_string_descriptor(text: str) -> bytes:
     """Build a UTF-16LE USB string descriptor."""
     encoded = text.encode("utf-16le")
-    if len(encoded) > 254:
+    # bLength is a single byte including the 2-byte header, so the UTF-16LE
+    # payload can be at most 252 bytes (126 code units).
+    if len(encoded) > 252:
         raise ValueError("USB string descriptor is limited to 126 UTF-16 code units")
     return bytes((len(encoded) + 2, DT_STRING)) + encoded
 

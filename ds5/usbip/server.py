@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import heapq
+import ipaddress
 import logging
 import socket
 import time
@@ -62,6 +63,79 @@ UAC_VOLUME_RANGES = {
     5: (0, 12288, 122),
 }
 UAC_SAMPLING_FREQ = 48000
+
+# Pacing queue bounds: a single connection must not be able to make the
+# server accumulate an unbounded number of full ISO replies (each reply may
+# carry megabytes of payload plus up to USBIP_MAX_ISO_PACKETS descriptors).
+ISO_PACE_MAX_PER_ENDPOINT = 16
+ISO_PACE_MAX_GLOBAL = 64
+ISO_PACE_MAX_BYTES_PER_ENDPOINT = 512 * 1024
+ISO_PACE_MAX_BYTES_GLOBAL = 2 * 1024 * 1024
+ISO_MAX_TRANSFER = 1024 * 1024
+
+
+def _normalize_loopback_host(host: Any) -> tuple[str, int]:
+    """Validate that *host* is loopback-only and return (address, family).
+
+    The USB/IP server exposes an unauthenticated virtual USB device.  It must
+    therefore never bind to a non-loopback interface.  Numeric loopback
+    addresses (127.0.0.0/8 and ::1) are accepted directly; hostnames such as
+    ``localhost`` are resolved and accepted only when every resolved address
+    is loopback.
+    """
+    if not isinstance(host, str):
+        raise ValueError(
+            f"USB/IP server host must be a loopback address, got {host!r}"
+        )
+    text = host.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if not text:
+        raise ValueError("USB/IP server host must not be empty")
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        address = None
+    if address is not None:
+        if not address.is_loopback:
+            raise ValueError(
+                "USB/IP server host must be a loopback address "
+                f"(127.0.0.0/8 or ::1), got {host!r}"
+            )
+        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        return str(address), family
+
+    try:
+        infos = socket.getaddrinfo(text, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(
+            f"USB/IP server host {host!r} cannot be resolved: {exc}"
+        ) from exc
+    resolved: list[tuple[int, str]] = []
+    for info in infos:
+        family, sockaddr = info[0], info[4]
+        raw = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if not address.is_loopback:
+            raise ValueError(
+                "USB/IP server host must resolve only to loopback addresses, "
+                f"got {host!r} -> {sockaddr[0]}"
+            )
+        resolved.append((family, str(address)))
+    if not resolved:
+        raise ValueError(
+            f"USB/IP server host {host!r} does not resolve to a loopback address"
+        )
+    # Prefer IPv4 for hostnames like localhost so the dual-stack socket does
+    # not silently bind a different address family than the caller expects.
+    for family, address in resolved:
+        if family == socket.AF_INET:
+            return address, socket.AF_INET
+    family, address = resolved[0]
+    return address, socket.AF_INET6
 
 
 class DeviceBackend:
@@ -134,6 +208,16 @@ class _Session:
     hid_protocol: int = 1
 
 
+@dataclass
+class _PaceEntry:
+    token: int
+    client: socket.socket
+    seqnum: int
+    reply: bytes
+    state: str = "pending"  # pending | sending | sent | removed
+    pace_key: tuple[Any, int, int] | None = None
+
+
 def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
     if size == 0:
         return b""
@@ -141,7 +225,9 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
     while len(chunks) < size:
         try:
             chunk = sock.recv(size - len(chunks))
-        except (ConnectionResetError, BrokenPipeError):
+        except socket.timeout:
+            return None
+        except OSError:
             return None
         if not chunk:
             return None
@@ -161,6 +247,30 @@ def _iso_response_packets(
             elif actual_length > packet.offset:
                 packet_actual = actual_length - packet.offset
         result.append(IsoPacket(packet.offset, packet.length, packet_actual, status))
+    return result
+
+
+def _iso_in_response_packets(
+    iso_packets: list[IsoPacket], payload_length: int, transfer_length: int
+) -> list[IsoPacket]:
+    """Build ISO IN packet replies capped by the URB transfer buffer.
+
+    The sum of the reported packet lengths never exceeds
+    ``transfer_length``, and the sum of ``actual_length`` values never
+    exceeds ``payload_length``.
+    """
+    remaining_budget = max(0, int(transfer_length))
+    remaining_payload = max(0, int(payload_length))
+    result: list[IsoPacket] = []
+    offset = 0
+    for packet in iso_packets:
+        requested = max(0, int(packet.length))
+        length = min(requested, remaining_budget)
+        remaining_budget -= length
+        actual = min(length, remaining_payload)
+        remaining_payload -= actual
+        result.append(IsoPacket(offset, length, actual, STATUS_OK))
+        offset += actual
     return result
 
 
@@ -191,12 +301,37 @@ class UsbipServer:
         busid: str = "1-1",
         device: UsbipDevice | None = None,
         trace: bool = False,
+        max_clients: int = 8,
+        client_timeout: float | None = 30.0,
+        read_timeout: float | None = None,
+        timeout: float | None = None,
+        iso_pace_max_per_endpoint: int | None = None,
+        iso_pace_max_global: int | None = None,
+        iso_pace_max_bytes_per_endpoint: int | None = None,
+        iso_pace_max_bytes_global: int | None = None,
     ) -> None:
+        if int(max_clients) < 1:
+            raise ValueError("max_clients must be at least 1")
+        if read_timeout is not None:
+            client_timeout = read_timeout
+        if timeout is not None:
+            client_timeout = timeout
+        # Reject non-loopback binds up front: this server has no
+        # authentication and exposes a virtual USB device to whoever can
+        # reach the port.
+        self._bind_host, self._bind_family = _normalize_loopback_host(host)
         self.backend = backend if backend is not None else DeviceBackend()
         self.host = host
         self.port = port
+        self.iso_pace_max_per_endpoint = iso_pace_max_per_endpoint
+        self.iso_pace_max_global = iso_pace_max_global
+        self.iso_pace_max_bytes_per_endpoint = iso_pace_max_bytes_per_endpoint
+        self.iso_pace_max_bytes_global = iso_pace_max_bytes_global
+        self.iso_pace_rejected = 0
         self.busid = busid
         self._trace = trace
+        self.max_clients = int(max_clients)
+        self.client_timeout = client_timeout
         self.descriptors = (
             descriptors if descriptors is not None else descriptor_mod.load_descriptors()
         )
@@ -211,15 +346,23 @@ class UsbipServer:
         self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
         self._client_threads: list[threading.Thread] = []
+        self._session_lock = threading.Lock()
+        self._active_session: socket.socket | None = None
         self._audio_state: dict[tuple[int, int, int], int] = {}
         self._audio_lock = threading.Lock()
         self._pace_cv = threading.Condition()
         self._pace_heap: list = []
         self._pace_seq = 0
-        self._iso_clock: dict[tuple[int, int], float] = {}
-        self._iso_frames: dict[tuple[int, int], tuple[int, int]] = {}
+        self._pace_entries: dict[int, _PaceEntry] = {}
+        self._pace_by_key: dict[tuple[socket.socket, int], int] = {}
+        self._iso_clock: dict[tuple[socket.socket, int, int], float] = {}
+        self._iso_frames: dict[tuple[socket.socket, int, int], tuple[int, int]] = {}
         self._send_locks: dict[int, threading.Lock] = {}
+        self._send_lock_users: dict[int, int] = {}
+        self._send_locks_guard = threading.Lock()
         self._pacer: threading.Thread | None = None
+        self._error_lock = threading.Lock()
+        self._last_error: str | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -235,7 +378,7 @@ class UsbipServer:
             path=f"/sys/devices/platform/dualsense-linux/usb1/{busid}",
             busid=busid,
             busnum=1,
-            devnum=1,
+            devnum=2,
             speed=3,  # USB_SPEED_HIGH
             idVendor=dd[8] | (dd[9] << 8),
             idProduct=dd[10] | (dd[11] << 8),
@@ -252,10 +395,17 @@ class UsbipServer:
     def start(self) -> "UsbipServer":
         if self._accept_thread is not None and self._accept_thread.is_alive():
             return self
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bind_host, family = _normalize_loopback_host(self.host)
+        self._bind_host, self._bind_family = bind_host, family
+        sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.host, self.port))
+            if family == socket.AF_INET6:
+                try:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            sock.bind((bind_host, self.port))
             sock.listen(8)
             sock.settimeout(0.2)
         except Exception:
@@ -310,10 +460,18 @@ class UsbipServer:
             pacer.join(timeout=2.0)
         if pacer is None or not pacer.is_alive():
             self._pacer = None
+        with self._session_lock:
+            self._active_session = None
         with self._pace_cv:
             self._pace_heap.clear()
+            self._pace_entries.clear()
+            self._pace_by_key.clear()
             self._iso_clock.clear()
             self._iso_frames.clear()
+        with self._send_locks_guard:
+            for key in list(self._send_locks):
+                if self._send_lock_users.get(key, 0) == 0:
+                    self._send_locks.pop(key, None)
 
     def serve_forever(self) -> None:
         self.start()
@@ -348,16 +506,67 @@ class UsbipServer:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            if self.client_timeout is not None:
+                try:
+                    client.settimeout(self.client_timeout)
+                except OSError:
+                    pass
+            over_limit = False
+            thread = None
             with self._clients_lock:
-                self._clients.add(client)
-            thread = threading.Thread(
-                target=self._client_entry,
-                args=(client,),
-                name="ds5-usbip-client",
-                daemon=True,
-            )
-            self._client_threads.append(thread)
+                if len(self._clients) >= self.max_clients:
+                    over_limit = True
+                else:
+                    self._clients.add(client)
+                    thread = threading.Thread(
+                        target=self._client_entry,
+                        args=(client,),
+                        name="ds5-usbip-client",
+                        daemon=True,
+                    )
+                    self._client_threads.append(thread)
+            if over_limit:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
             thread.start()
+
+    def _cleanup_client_state(self, client: socket.socket) -> None:
+        with self._pace_cv:
+            removed: list[_PaceEntry] = []
+            kept_heap = []
+            for item in self._pace_heap:
+                if (
+                    len(item) >= 5
+                    and item[2] is client
+                ):
+                    token = item[1]
+                    entry = self._pace_entries.get(token)
+                    if entry is not None and entry.state == "pending":
+                        entry.state = "removed"
+                        removed.append(entry)
+                    continue
+                kept_heap.append(item)
+            if removed:
+                self._pace_heap[:] = kept_heap
+                heapq.heapify(self._pace_heap)
+                for entry in removed:
+                    if self._pace_entries.get(entry.token) is entry:
+                        self._pace_entries.pop(entry.token, None)
+                    key = (entry.client, entry.seqnum)
+                    if self._pace_by_key.get(key) == entry.token:
+                        self._pace_by_key.pop(key, None)
+            for table in (self._iso_clock, self._iso_frames):
+                for key in list(table):
+                    if isinstance(key, tuple) and key and key[0] is client:
+                        del table[key]
+            self._pace_cv.notify_all()
+        key = id(client)
+        with self._send_locks_guard:
+            if self._send_lock_users.get(key, 0) == 0:
+                self._send_locks.pop(key, None)
 
     def _client_entry(self, client: socket.socket) -> None:
         try:
@@ -366,8 +575,14 @@ class UsbipServer:
             if self._trace:
                 log.debug("usbip client error: %s", exc)
         finally:
+            self._cleanup_client_state(client)
             with self._clients_lock:
                 self._clients.discard(client)
+                current = threading.current_thread()
+                try:
+                    self._client_threads.remove(current)
+                except ValueError:
+                    pass
             try:
                 client.close()
             except OSError:
@@ -396,15 +611,30 @@ class UsbipServer:
             if wanted != self.device.busid:
                 client.sendall(encode_op_rep_import(None, status=1))
                 return
-            client.sendall(encode_op_rep_import(self.device, status=0))
-            self._urb_loop(client)
+            with self._session_lock:
+                if self._active_session is not None:
+                    busy = True
+                else:
+                    self._active_session = client
+                    busy = False
+            if busy:
+                client.sendall(encode_op_rep_import(None, status=1))
+                return
+            try:
+                client.sendall(encode_op_rep_import(self.device, status=0))
+                self._urb_loop(client)
+            finally:
+                with self._session_lock:
+                    if self._active_session is client:
+                        self._active_session = None
             return
 
     # -- URB loop ----------------------------------------------------------
 
-    def _reset_alternates(self, session: _Session) -> None:
+    def _reset_alternates(self, session: _Session) -> bool:
         session.alternate_settings = {0: 0, 1: 0, 2: 0, 3: 0}
-        self._backend_call("on_alt_setting", 2, 0)
+        ok, _ = self._backend_call_result("on_alt_setting", 2, 0)
+        return ok
 
     def _urb_loop(self, client: socket.socket) -> None:
         session = _Session()
@@ -422,8 +652,9 @@ class UsbipServer:
 
             if command == CMD_UNLINK:
                 outer_seq, victim = decode_cmd_unlink(header)
-                self._cancel_iso(client, victim)
-                self._send(client, encode_ret_unlink(outer_seq, STATUS_ECONNRESET))
+                cancelled = self._cancel_iso(client, victim)
+                status = STATUS_ECONNRESET if cancelled else STATUS_OK
+                self._send(client, encode_ret_unlink(outer_seq, status))
                 continue
 
             if command != CMD_SUBMIT:
@@ -461,38 +692,164 @@ class UsbipServer:
                     return
                 iso_packets = decode_iso_packets(iso_raw, count)
 
-            reply = self._dispatch_urb(session, submit, out_data, iso_packets)
             ep_no = submit.ep & 0x0F
-            if submit.is_iso and ep_no in (1, 2) and submit.number_of_packets > 0:
-                self._enqueue_iso(client, (ep_no, submit.direction),
-                                  submit.number_of_packets, submit.seqnum, reply,
-                                  submit.start_frame)
+            paced_iso = (
+                submit.is_iso
+                and ep_no in (1, 2)
+                and submit.number_of_packets > 0
+            )
+            if paced_iso and not self._iso_urb_allowed(
+                client, (ep_no, submit.direction), length,
+                submit.number_of_packets,
+            ):
+                self.iso_pace_rejected += 1
+                self._send(client, self._iso_stall_reply(submit, iso_packets))
+                continue
+
+            reply = self._dispatch_urb(session, submit, out_data, iso_packets)
+            if paced_iso:
+                accepted = self._enqueue_iso(
+                    client, (ep_no, submit.direction),
+                    submit.number_of_packets, submit.seqnum, reply,
+                    submit.start_frame,
+                )
+                if not accepted:
+                    self.iso_pace_rejected += 1
+                    self._send(client, self._iso_stall_reply(submit, iso_packets))
             else:
                 self._send(client, reply)
 
     def _send(self, client: socket.socket, data: bytes) -> None:
-        lock = self._send_locks.setdefault(id(client), threading.Lock())
-        with lock:
-            client.sendall(data)
+        key = id(client)
+        with self._send_locks_guard:
+            lock = self._send_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._send_locks[key] = lock
+            self._send_lock_users[key] = self._send_lock_users.get(key, 0) + 1
+        try:
+            with lock:
+                client.sendall(data)
+        finally:
+            with self._send_locks_guard:
+                remaining = self._send_lock_users.get(key, 1) - 1
+                if remaining <= 0:
+                    self._send_lock_users.pop(key, None)
+                    if self._send_locks.get(key) is lock:
+                        self._send_locks.pop(key, None)
+                else:
+                    self._send_lock_users[key] = remaining
 
     # USB SOF frame numbers are 1 ms units and wrap at 11 bits.
     ISO_FRAME_SECONDS = 0.001
     ISO_FRAME_MASK = 0x7FF
     ISO_MAX_FRAME_GAP = 200
 
+    def _iso_pace_limits(self) -> tuple[int, int, int, int]:
+        def pick(instance_name, legacy_name, default):
+            value = getattr(self, instance_name, None)
+            if value is None:
+                value = getattr(self, legacy_name, None)
+            if value is None:
+                value = default
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                return default
+
+        return (
+            pick("iso_pace_max_per_endpoint", "ISO_PACE_MAX_PER_ENDPOINT",
+                 ISO_PACE_MAX_PER_ENDPOINT),
+            pick("iso_pace_max_global", "ISO_PACE_MAX_GLOBAL",
+                 ISO_PACE_MAX_GLOBAL),
+            pick("iso_pace_max_bytes_per_endpoint",
+                 "ISO_PACE_MAX_BYTES_PER_ENDPOINT",
+                 ISO_PACE_MAX_BYTES_PER_ENDPOINT),
+            pick("iso_pace_max_bytes_global", "ISO_PACE_MAX_BYTES_GLOBAL",
+                 ISO_PACE_MAX_BYTES_GLOBAL),
+        )
+
+    def _iso_pace_available_locked(self, pace_key, reply_size: int) -> bool:
+        max_ep, max_global, max_ep_bytes, max_global_bytes = (
+            self._iso_pace_limits()
+        )
+        active = [
+            entry for entry in self._pace_entries.values()
+            if entry.state in ("pending", "sending")
+        ]
+        if max_ep <= 0 or max_global <= 0:
+            return False
+        if len(active) >= max_global:
+            return False
+        if sum(1 for entry in active if entry.pace_key == pace_key) >= max_ep:
+            return False
+        size = max(0, int(reply_size))
+        if max_ep_bytes <= 0 or max_global_bytes <= 0:
+            return size == 0
+        ep_bytes = sum(
+            len(entry.reply) for entry in active
+            if entry.pace_key == pace_key
+        )
+        global_bytes = sum(len(entry.reply) for entry in active)
+        if ep_bytes + size > max_ep_bytes:
+            return False
+        if global_bytes + size > max_global_bytes:
+            return False
+        return True
+
+    def _iso_urb_allowed(self, client, ep_key, transfer_length,
+                         n_packets) -> bool:
+        max_transfer = getattr(self, "ISO_MAX_TRANSFER", None)
+        if max_transfer is None:
+            max_transfer = ISO_MAX_TRANSFER
+        try:
+            max_transfer = int(max_transfer)
+        except (TypeError, ValueError):
+            max_transfer = ISO_MAX_TRANSFER
+        if max_transfer > 0 and int(transfer_length) > max_transfer:
+            return False
+        estimate = (
+            HEADER_SIZE
+            + max(0, int(transfer_length))
+            + max(0, int(n_packets)) * ISO_DESCRIPTOR_SIZE
+        )
+        pace_key = (client, ep_key[0], ep_key[1])
+        with self._pace_cv:
+            return self._iso_pace_available_locked(pace_key, estimate)
+
+    def _iso_stall_reply(self, submit, iso_packets) -> bytes:
+        iso_reply = None
+        if submit.is_iso:
+            iso_reply = [
+                IsoPacket(packet.offset, packet.length, 0, STATUS_STALL)
+                for packet in iso_packets
+            ]
+        return encode_ret_submit(
+            submit.seqnum,
+            STATUS_STALL,
+            0,
+            start_frame=submit.start_frame if submit.is_iso else 0,
+            number_of_packets=submit.number_of_packets,
+            iso_packets=iso_reply,
+        )
+
     def _enqueue_iso(self, client, ep_key, n_packets, seqnum, reply,
-                     start_frame=0) -> None:
+                     start_frame=0) -> bool:
         now = time.monotonic()
         packets = max(1, int(n_packets))
         duration = packets * self.ISO_FRAME_SECONDS
         frame = int(start_frame) & self.ISO_FRAME_MASK
+        ep_no, direction = ep_key
+        pace_key = (client, ep_no, direction)
         with self._pace_cv:
-            next_due = self._iso_clock.get(ep_key)
+            if not self._iso_pace_available_locked(pace_key, len(reply)):
+                return False
+            next_due = self._iso_clock.get(pace_key)
             if next_due is None:
                 due = now
             else:
                 due = max(now, next_due)
-                prev = self._iso_frames.get(ep_key)
+                prev = self._iso_frames.get(pace_key)
                 if prev is not None:
                     prev_frame, prev_packets = prev
                     delta = (frame - prev_frame) & self.ISO_FRAME_MASK
@@ -501,20 +858,67 @@ class UsbipServer:
                         if gap > 0:
                             due = max(now, next_due
                                       + gap * self.ISO_FRAME_SECONDS)
-            self._iso_clock[ep_key] = due + duration
-            self._iso_frames[ep_key] = (frame, packets)
+            self._iso_clock[pace_key] = due + duration
+            self._iso_frames[pace_key] = (frame, packets)
             self._pace_seq += 1
-            heapq.heappush(self._pace_heap, [due, self._pace_seq, client, seqnum, reply])
-            self._pace_cv.notify()
+            token = self._pace_seq
+            entry = _PaceEntry(
+                token, client, int(seqnum), bytes(reply), "pending",
+                pace_key=pace_key,
+            )
+            self._pace_entries[token] = entry
+            self._pace_by_key[(client, int(seqnum))] = token
+            heapq.heappush(
+                self._pace_heap,
+                [due, token, client, int(seqnum), bytes(reply)],
+            )
+            self._pace_cv.notify_all()
+            return True
 
     def _cancel_iso(self, client, victim_seqnum) -> bool:
+        key = (client, int(victim_seqnum))
         with self._pace_cv:
-            for i, item in enumerate(self._pace_heap):
-                if item[2] is client and item[3] == victim_seqnum:
-                    del self._pace_heap[i]
-                    heapq.heapify(self._pace_heap)
-                    return True
-        return False
+            token = self._pace_by_key.get(key)
+            entry = self._pace_entries.get(token) if token is not None else None
+            if entry is None:
+                # Compatibility for callers/tests that inject the legacy
+                # 5-element heap entry directly.
+                for index, item in enumerate(self._pace_heap):
+                    if (
+                        len(item) >= 5
+                        and item[2] is client
+                        and item[3] == int(victim_seqnum)
+                    ):
+                        del self._pace_heap[index]
+                        heapq.heapify(self._pace_heap)
+                        return True
+                return False
+            if entry.state == "pending":
+                entry.state = "removed"
+                self._pace_by_key.pop(key, None)
+                self._pace_entries.pop(entry.token, None)
+                self._pace_heap[:] = [
+                    item for item in self._pace_heap
+                    if not (len(item) >= 2 and item[1] == entry.token)
+                ]
+                heapq.heapify(self._pace_heap)
+                self._pace_cv.notify_all()
+                return True
+            if entry.state == "sending":
+                # A RET_SUBMIT is already being handed to the socket.  Wait
+                # until it has been sent so the caller can safely send
+                # RET_UNLINK(status=0) afterwards, preserving the ordering
+                # RET_SUBMIT -> RET_UNLINK.
+                while entry.state == "sending":
+                    self._pace_cv.wait()
+                if self._pace_entries.get(entry.token) is entry:
+                    self._pace_entries.pop(entry.token, None)
+                if self._pace_by_key.get(key) == entry.token:
+                    self._pace_by_key.pop(key, None)
+                return False
+            if token is not None and self._pace_by_key.get(key) == token:
+                self._pace_by_key.pop(key, None)
+            return False
 
     def _pacer_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -527,22 +931,79 @@ class UsbipServer:
                 if wait > 0:
                     self._pace_cv.wait(min(wait, 0.005))
                     continue
-                _due, _seq, client, _seqnum, reply = heapq.heappop(self._pace_heap)
+                item = heapq.heappop(self._pace_heap)
+                if len(item) < 5:
+                    continue
+                _due, token, client, _seqnum, reply = item[:5]
+                entry = self._pace_entries.get(token)
+                if entry is not None:
+                    if entry.state != "pending":
+                        continue
+                    entry.state = "sending"
             try:
                 self._send(client, reply)
             except OSError:
                 pass
+            except Exception:
+                log.exception("usbip pacer send failed")
+            finally:
+                if entry is not None:
+                    with self._pace_cv:
+                        entry.state = "sent"
+                        if self._pace_entries.get(token) is entry:
+                            self._pace_entries.pop(token, None)
+                        key = (entry.client, entry.seqnum)
+                        if self._pace_by_key.get(key) == token:
+                            self._pace_by_key.pop(key, None)
+                        self._pace_cv.notify_all()
 
-    def _backend_call(self, name: str, *args: Any) -> Any:
+    def _record_error(self, message: str) -> None:
+        with self._error_lock:
+            self._last_error = message
+
+    @property
+    def last_error(self) -> str | None:
+        with self._error_lock:
+            return self._last_error
+
+    def _backend_call_result(self, name: str, *args: Any) -> tuple[bool, Any]:
         fn = getattr(self.backend, name, None)
         if fn is None:
-            return None
+            return True, None
         try:
-            return fn(*args)
-        except Exception:
+            return True, fn(*args)
+        except Exception as exc:
+            message = f"backend.{name} failed: {exc}"
+            with self._error_lock:
+                self._last_error = message
             if self._trace:
                 log.exception("backend.%s failed", name)
-            return None
+            else:
+                log.warning("backend.%s failed: %s", name, exc)
+            return False, None
+
+    def _backend_call(self, name: str, *args: Any) -> Any:
+        _ok, value = self._backend_call_result(name, *args)
+        return value
+
+    @staticmethod
+    def _normalize_iso_chunks(chunks: Any, count: int) -> list[bytes]:
+        try:
+            raw_chunks = list(chunks)
+        except Exception:
+            raw_chunks = []
+        result: list[bytes] = []
+        for index in range(count):
+            raw = raw_chunks[index] if index < len(raw_chunks) else b""
+            if raw is None or isinstance(raw, int):
+                data = b""
+            else:
+                try:
+                    data = bytes(raw)
+                except (TypeError, ValueError, OverflowError):
+                    data = b""
+            result.append(data)
+        return result
 
     def _dispatch_urb(
         self,
@@ -558,7 +1019,8 @@ class UsbipServer:
         # Control endpoint 0.
         if ep_number == 0:
             status, in_data = self._handle_control(
-                session, submit.setup, out_data, submit.transfer_buffer_length
+                session, submit.setup, out_data, submit.transfer_buffer_length,
+                direction=direction,
             )
             if status != STATUS_OK:
                 return encode_ret_submit(
@@ -567,12 +1029,13 @@ class UsbipServer:
                     0,
                     number_of_packets=NON_ISO_PACKETS,
                 )
-            if submit.setup and (submit.setup[0] & 0x80):
-                payload = bytes(in_data)
+            if len(submit.setup) == 8 and (submit.setup[0] & 0x80):
+                max_payload = max(0, int(submit.transfer_buffer_length))
+                payload = bytes(in_data)[:max_payload]
                 actual = len(payload)
             else:
                 payload = b""
-                actual = submit.transfer_buffer_length
+                actual = max(0, int(submit.transfer_buffer_length))
             return encode_ret_submit(
                 submit.seqnum,
                 STATUS_OK,
@@ -606,19 +1069,31 @@ class UsbipServer:
         # ISO IN: EP 0x82, 2ch S16LE 48 kHz microphone.
         if endpoint_address == 0x82 and direction == USBIP_DIR_IN:
             if submit.is_iso and iso_packets:
-                chunks = self._backend_call(
-                    "fill_iso_in_packets", [p.length for p in iso_packets]
-                )
+                # Never let the per-packet lengths request more total audio
+                # than the URB transfer buffer can hold.
+                budget = max(0, int(submit.transfer_buffer_length))
+                sizes: list[int] = []
+                remaining = budget
+                for packet in iso_packets:
+                    size = min(max(0, int(packet.length)), remaining)
+                    sizes.append(size)
+                    remaining -= size
+                chunks = self._backend_call("fill_iso_in_packets", sizes)
                 if chunks is not None:
-                    _dbg('iso_in', f'n={len(iso_packets)} sizes={[p.length for p in iso_packets][:4]} chunks={[len(c) for c in chunks][:4]}')
+                    normalized = self._normalize_iso_chunks(
+                        chunks, len(iso_packets)
+                    )
+                    _dbg('iso_in', f'n={len(iso_packets)} sizes={sizes[:4]} chunks={[len(c) for c in normalized][:4]}')
                     payload = bytearray()
                     iso_reply = []
-                    for packet, chunk in zip(iso_packets, chunks):
-                        data = bytes(chunk)[:packet.length]
+                    offset = 0
+                    for size, chunk in zip(sizes, normalized):
+                        data = chunk[:size] if size > 0 else b""
                         iso_reply.append(
-                            IsoPacket(len(payload), packet.length, len(data), STATUS_OK)
+                            IsoPacket(offset, size, len(data), STATUS_OK)
                         )
                         payload.extend(data)
+                        offset += len(data)
                     payload = bytes(payload)
                     return encode_ret_submit(
                         submit.seqnum,
@@ -631,12 +1106,12 @@ class UsbipServer:
                     )
             _dbg('iso_in_fallback', f'is_iso={submit.is_iso} n={len(iso_packets)} len={submit.transfer_buffer_length}')
             requested = max(0, submit.transfer_buffer_length)
-            filled = self._backend_call("fill_iso_in", requested)
-            if filled is None:
+            ok, filled = self._backend_call_result("fill_iso_in", requested)
+            if not ok or filled is None:
                 filled = bytes(requested)
             try:
                 filled = bytes(filled)
-            except TypeError:
+            except (TypeError, ValueError):
                 filled = bytes(requested)
             if len(filled) >= requested:
                 payload = filled[:requested]
@@ -646,7 +1121,9 @@ class UsbipServer:
                 payload = filled + bytes(requested - len(filled))
             actual = len(payload)
             iso_reply = (
-                _iso_response_packets(iso_packets, actual, STATUS_OK)
+                _iso_in_response_packets(
+                    iso_packets, actual, submit.transfer_buffer_length
+                )
                 if submit.is_iso
                 else None
             )
@@ -662,7 +1139,14 @@ class UsbipServer:
 
         # HID interrupt OUT: EP 0x03, report 0x02.
         if endpoint_address == 0x03 and direction == USBIP_DIR_OUT:
-            self._backend_call("on_hid_out", bytes(out_data))
+            ok, _ = self._backend_call_result("on_hid_out", bytes(out_data))
+            if not ok:
+                return encode_ret_submit(
+                    submit.seqnum,
+                    STATUS_STALL,
+                    0,
+                    number_of_packets=NON_ISO_PACKETS,
+                )
             return encode_ret_submit(
                 submit.seqnum,
                 STATUS_OK,
@@ -673,7 +1157,14 @@ class UsbipServer:
         # HID interrupt IN: EP 0x84, report 0x01.
         if endpoint_address == 0x84 and direction == USBIP_DIR_IN:
             requested = max(0, submit.transfer_buffer_length)
-            report = self._backend_call("take_hid_in", requested)
+            ok, report = self._backend_call_result("take_hid_in", requested)
+            if not ok:
+                return encode_ret_submit(
+                    submit.seqnum,
+                    STATUS_STALL,
+                    0,
+                    number_of_packets=NON_ISO_PACKETS,
+                )
             if report is None:
                 payload = b""
             else:
@@ -713,6 +1204,7 @@ class UsbipServer:
         setup: bytes,
         out_data: bytes,
         transfer_length: int,
+        direction: int | None = None,
     ) -> tuple[int, bytes]:
         if len(setup) != 8:
             return STATUS_STALL, b""
@@ -722,14 +1214,14 @@ class UsbipServer:
         dir_in = bool(bm_request_type & 0x80)
         req_type = (bm_request_type >> 5) & 0x03
         recipient = bm_request_type & 0x1F
+        if direction is not None:
+            expected_dir = USBIP_DIR_IN if dir_in else USBIP_DIR_OUT
+            if int(direction) != expected_dir:
+                return STATUS_STALL, b""
 
-        if dir_in:
-            if transfer_length > 0:
-                limit = min(w_length, transfer_length) if w_length else transfer_length
-            else:
-                limit = w_length
-        else:
-            limit = w_length
+        # Either zero requests zero bytes: a malformed setup wLength or
+        # transfer_buffer_length must never cause extra data to be returned.
+        limit = min(int(w_length), max(0, int(transfer_length)))
 
         # ---- Standard requests ------------------------------------------
         if req_type == 0x00:
@@ -754,7 +1246,8 @@ class UsbipServer:
                 if value not in (0, 1):
                     return STATUS_STALL, b""
                 session.configuration = value
-                self._reset_alternates(session)
+                if not self._reset_alternates(session):
+                    return STATUS_STALL, b""
                 return STATUS_OK, b""
 
             if request == 0x08 and dir_in:
@@ -768,8 +1261,12 @@ class UsbipServer:
                 allowed = {0: (0,), 1: (0, 1), 2: (0, 1), 3: (0,)}.get(interface)
                 if allowed is None or alternate not in allowed:
                     return STATUS_STALL, b""
+                ok, _ = self._backend_call_result(
+                    "on_alt_setting", interface, alternate
+                )
+                if not ok:
+                    return STATUS_STALL, b""
                 session.alternate_settings[interface] = alternate
-                self._backend_call("on_alt_setting", interface, alternate)
                 return STATUS_OK, b""
 
             if request == 0x0A and dir_in:
@@ -799,43 +1296,62 @@ class UsbipServer:
 
         # ---- Class requests ---------------------------------------------
         if req_type == 0x01:
-            interface = w_index & 0xFF
-            if interface != 3:
-                _dbg('uac', f'rt={bm_request_type:02x} req={request:02x} val={w_value:04x} idx={w_index:04x} len={w_length} in={dir_in}')
+            if recipient == 0x01:
+                interface = w_index & 0xFF
+                if interface != 3:
+                    _dbg('uac', f'rt={bm_request_type:02x} req={request:02x} val={w_value:04x} idx={w_index:04x} len={w_length} in={dir_in}')
 
-            if recipient == 0x01 and interface == 0x03:
-                return self._handle_hid_control(
-                    session,
-                    request,
-                    w_value,
-                    w_index,
-                    w_length,
-                    dir_in,
-                    out_data,
-                    limit,
-                )
+                if interface == 0x03:
+                    return self._handle_hid_control(
+                        session,
+                        request,
+                        w_value,
+                        w_index,
+                        w_length,
+                        dir_in,
+                        out_data,
+                        limit,
+                    )
 
-            if recipient in (0x01, 0x02) and interface == 0x00:
-                return self._handle_uac_ac(
-                    request,
-                    w_value,
-                    w_index,
-                    w_length,
-                    dir_in,
-                    out_data,
-                    limit,
-                )
+                if interface == 0x00:
+                    return self._handle_uac_ac(
+                        request,
+                        w_value,
+                        w_index,
+                        w_length,
+                        dir_in,
+                        out_data,
+                        limit,
+                    )
 
-            if recipient in (0x01, 0x02) and interface in (0x01, 0x02):
-                return self._handle_uac_as(
-                    request,
-                    w_value,
-                    w_index,
-                    w_length,
-                    dir_in,
-                    out_data,
-                    limit,
-                )
+                if interface in (0x01, 0x02):
+                    return self._handle_uac_as(
+                        request,
+                        w_value,
+                        w_index,
+                        w_length,
+                        dir_in,
+                        out_data,
+                        limit,
+                    )
+
+                return STATUS_STALL, b""
+
+            if recipient == 0x02:
+                # Endpoint recipient class requests carry the endpoint address
+                # in wIndex (0x01 OUT / 0x82 IN for UAC1 sampling frequency).
+                endpoint = w_index & 0xFF
+                if endpoint in (0x01, 0x82):
+                    return self._handle_uac_as(
+                        request,
+                        w_value,
+                        w_index,
+                        w_length,
+                        dir_in,
+                        out_data,
+                        limit,
+                    )
+                return STATUS_STALL, b""
 
             return STATUS_STALL, b""
 
@@ -870,14 +1386,18 @@ class UsbipServer:
             report_type = (w_value >> 8) & 0xFF
             report_id = w_value & 0xFF
             if report_type == 0x03:
-                ok = self._backend_call(
+                call_ok, ok = self._backend_call_result(
                     "set_feature_report", report_id, bytes(out_data)
                 )
-                if not ok:
+                if not call_ok or not ok:
                     return STATUS_STALL, b""
                 return STATUS_OK, b""
             if report_type == 0x02:
-                self._backend_call("on_hid_out", bytes(out_data))
+                call_ok, _ = self._backend_call_result(
+                    "on_hid_out", bytes(out_data)
+                )
+                if not call_ok:
+                    return STATUS_STALL, b""
                 return STATUS_OK, b""
             return STATUS_STALL, b""
 
@@ -887,15 +1407,19 @@ class UsbipServer:
             report_id = w_value & 0xFF
             if report_type != 0x03:
                 return STATUS_STALL, b""
-            length = limit if limit > 0 else w_length
-            report = self._backend_call("get_feature_report", report_id, length)
-            if report is None:
+            length = max(0, int(limit))
+            if length == 0:
+                return STATUS_OK, b""
+            call_ok, report = self._backend_call_result(
+                "get_feature_report", report_id, length
+            )
+            if not call_ok or report is None:
                 return STATUS_STALL, b""
             try:
                 data = bytes(report)
             except TypeError:
                 return STATUS_STALL, b""
-            return STATUS_OK, data[:limit] if limit >= 0 else data
+            return STATUS_OK, data[:length]
 
         if request == 0x0A and not dir_in:
             # SET_IDLE
@@ -980,25 +1504,33 @@ class UsbipServer:
                 value = self._decode_audio_value(selector, raw)
             except ValueError:
                 return STATUS_STALL, b""
-            self._set_cached_audio(unit, selector, channel, value)
-            self._backend_call(
+            call_ok, _ = self._backend_call_result(
                 "on_audio_control", unit, selector, channel, value
             )
+            if not call_ok:
+                return STATUS_STALL, b""
+            self._set_cached_audio(unit, selector, channel, value)
             return STATUS_OK, b""
 
         if request == 0x81 and dir_in:
             # GET_CUR
             value = self._get_cached_audio(unit, selector, channel)
-            override = self._backend_call("get_audio_control", unit, selector, channel)
+            call_ok, override = self._backend_call_result(
+                "get_audio_control", unit, selector, channel
+            )
+            if not call_ok:
+                return STATUS_STALL, b""
             if override is not None:
                 try:
                     value = self._coerce_audio_value(selector, override)
                 except (TypeError, ValueError):
                     pass
             # Let the callback observe/override GET as well.
-            result = self._backend_call(
+            call_ok, result = self._backend_call_result(
                 "on_audio_control", unit, selector, channel, value
             )
+            if not call_ok:
+                return STATUS_STALL, b""
             if result is not None:
                 try:
                     value = self._coerce_audio_value(selector, result)
@@ -1029,12 +1561,15 @@ class UsbipServer:
         out_data: bytes,
         limit: int,
     ) -> tuple[int, bytes]:
-        # AudioStreaming interfaces: support UAC1 sampling-frequency control
-        # (selector 1) on the ISO endpoints, fixed at 48 kHz.
+        # AudioStreaming interfaces/endpoints: support UAC1 sampling-frequency
+        # control (selector 1), fixed at 48 kHz.
         selector = (w_value >> 8) & 0xFF
         if selector != 0x01:
             return STATUS_STALL, b""
         if request == 0x01 and not dir_in:
+            # SET_CUR carries a 3-byte little-endian sample frequency.
+            if w_length != 3 or len(out_data) != 3:
+                return STATUS_STALL, b""
             return STATUS_OK, b""
         if request in (0x81, 0x82, 0x83, 0x84) and dir_in:
             value = int(UAC_SAMPLING_FREQ).to_bytes(3, "little")
@@ -1050,9 +1585,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trace", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.trace else logging.INFO)
-    server = UsbipServer(
-        host=args.host, port=args.port, busid=args.busid, trace=args.trace
-    )
+    try:
+        server = UsbipServer(
+            host=args.host, port=args.port, busid=args.busid, trace=args.trace
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     server.serve_forever()
     return 0
 
