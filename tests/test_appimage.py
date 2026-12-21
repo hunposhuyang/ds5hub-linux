@@ -1095,6 +1095,55 @@ class PermissionSetupTests(AppImageTestCase):
                 self.assertFalse(appimage.should_prompt_setup())
                 self.assertFalse(Path(appimage.prompt_marker_path()).exists())
 
+    def test_first_run_marker_and_reminder_are_independent_of_permission(self):
+        env = dict(self.env)
+        env.update({'APPIMAGE': str(self.root / 'DualSense.AppImage'),
+                    'DISPLAY': ':0'})
+        with mock.patch.dict(os.environ, env, clear=True):
+            marker = appimage.first_run_marker_path()
+            self.assertEqual(
+                marker,
+                str(self.config_home / 'dualsense-linux' /
+                    '.first-run-prompted'))
+            self.assertFalse(appimage.first_run_prompted())
+            with mock.patch.object(
+                    appimage, 'permission_setup_needed',
+                    side_effect=AssertionError('must not check permission')):
+                self.assertTrue(appimage.should_show_first_run_prompt())
+            self.assertTrue(appimage.mark_first_run_prompted())
+            self.assertTrue(Path(marker).is_file())
+            # Idempotent and remains done even while permission is missing.
+            self.assertTrue(appimage.mark_first_run_prompted())
+            with mock.patch.object(
+                    appimage, 'permission_setup_needed',
+                    side_effect=AssertionError('must not check permission')):
+                self.assertFalse(appimage.should_show_first_run_prompt())
+
+    def test_first_run_prompt_requires_appimage_and_graphical_session(self):
+        env = dict(self.env)
+        env['DISPLAY'] = ':0'
+        env.pop('APPIMAGE', None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(appimage.should_show_first_run_prompt())
+        env = dict(self.env)
+        env['APPIMAGE'] = str(self.root / 'DualSense.AppImage')
+        env.pop('DISPLAY', None)
+        env.pop('WAYLAND_DISPLAY', None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(appimage.should_show_first_run_prompt())
+        env['WAYLAND_DISPLAY'] = 'wayland-0'
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(appimage.should_show_first_run_prompt())
+
+    def test_legacy_permission_prompt_marker_marks_first_run_done(self):
+        env = dict(self.env)
+        env.update({'APPIMAGE': str(self.root / 'DualSense.AppImage'),
+                    'DISPLAY': ':0'})
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(appimage.mark_prompted())
+            self.assertTrue(appimage.first_run_prompted())
+            self.assertFalse(appimage.should_show_first_run_prompt())
+
     def test_data_and_config_home_reject_unsafe_paths(self):
         bad_paths = [
             'relative/path',

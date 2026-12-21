@@ -897,14 +897,54 @@ class AppSignalTests(unittest.TestCase):
         self.assertIn('检测失败', texts['driver'])
         self.assertNotIn('\n', texts['driver'])
 
-    def test_setup_finished_marks_prompted_and_refreshes(self):
+    def test_diagnostics_warning_state_severity(self):
+        state_fn = self.app_mod._diagnostics_warning_state
+        ok_summary = {
+            'driver': {'ok': True, 'missing': []},
+            'dependencies': {'ok': True, 'missing': []},
+            'permission': {'ok': True, 'missing': [], 'outdated': []},
+        }
+        self.assertIsNone(state_fn(ok_summary))
+        missing = dict(ok_summary)
+        missing['permission'] = {
+            'ok': False, 'missing': ['udev 规则'], 'outdated': [],
+            'unverified': [],
+        }
+        severity, message = state_fn(missing)
+        self.assertEqual(severity, 'error')
+        self.assertIn('配置页', message)
+        outdated = dict(ok_summary)
+        outdated['permission'] = {
+            'ok': False, 'missing': [], 'outdated': ['sudoers'],
+            'unverified': [],
+        }
+        severity, message = state_fn(outdated)
+        self.assertEqual(severity, 'error')
+        unverified = dict(ok_summary)
+        unverified['permission'] = {
+            'ok': False, 'missing': [], 'outdated': [],
+            'unverified': ['sudoers'],
+        }
+        severity, message = state_fn(unverified)
+        self.assertEqual(severity, 'warning')
+        self.assertIn('未确认', message)
+        bad_driver = dict(ok_summary)
+        bad_driver['driver'] = {'ok': False, 'missing': ['vhci-hcd']}
+        severity, message = state_fn(bad_driver)
+        self.assertEqual(severity, 'error')
+        self.assertIn('驱动', message)
+        severity, message = state_fn(error='boom\nline')
+        self.assertEqual(severity, 'warning')
+        self.assertIn('检测失败', message)
+
+    def test_setup_finished_refreshes_without_rewriting_first_run_marker(self):
         app = self.app
         app.win = mock.Mock()
         app._setup_in_progress = True
         with mock.patch.object(
-                self.app_mod.appimage, 'mark_prompted') as mark:
+                self.app_mod.appimage, 'mark_first_run_prompted') as mark:
             app._on_setup_finished(True, 'done')
-        mark.assert_called_once_with()
+        mark.assert_not_called()
         self.assertFalse(app._setup_in_progress)
         self.assertTrue(app.win._refresh_diagnostics.called)
         dialog = app._setup_result_dialog
@@ -920,7 +960,7 @@ class AppSignalTests(unittest.TestCase):
                 self.app_mod.appimage, 'run_uninstall_system',
                 return_value=(True, 'ok')) as run, \
                 mock.patch.object(
-                    self.app_mod.appimage, 'mark_prompted') as mark, \
+                    self.app_mod.appimage, 'mark_first_run_prompted') as mark, \
                 mock.patch.object(self.app_mod.threading, 'Thread') as thread_cls:
             app._start_uninstall_system()
             self.assertTrue(app._uninstall_in_progress)
@@ -938,7 +978,7 @@ class AppSignalTests(unittest.TestCase):
         self.assertTrue(app.engine.stop.called)
         self.assertFalse(app._uninstall_in_progress)
         self.assertTrue(app.engine.start.called)
-        mark.assert_called_once_with()
+        mark.assert_not_called()
         self.assertTrue(app.win._refresh_diagnostics.called)
         dialog = app._setup_result_dialog
         self.assertEqual(dialog.kwargs.get('heading'), '系统权限卸载完成')

@@ -27,6 +27,9 @@ DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
 PROMPT_MARKER_NAME = '.appimage-system-setup-prompted'
 PROMPT_MARKER_VERSION = 4
 PROMPT_MARKER_CONTENT = f'prompted v{PROMPT_MARKER_VERSION}\n'.encode()
+FIRST_RUN_MARKER_NAME = '.first-run-prompted'
+FIRST_RUN_MARKER_VERSION = 1
+FIRST_RUN_MARKER_CONTENT = f'first-run v{FIRST_RUN_MARKER_VERSION}\n'.encode()
 UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
 PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
 HID_DRIVER_HELPER_PATH = '/usr/local/libexec/dualsense-linux-hid-driver'
@@ -972,17 +975,17 @@ def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
 
 def prompt_marker_path(env=None):
     env = _env(env)
-    return os.path.join(
+    return _safe_child(
         _config_home(env), 'dualsense-linux', PROMPT_MARKER_NAME)
 
 
-def _prompt_marker_current(path):
+def _prompt_marker_current(path, expected=PROMPT_MARKER_CONTENT):
     try:
         with open(path, 'rb') as f:
             content = f.read(128)
     except OSError:
         return False
-    return content.strip() == PROMPT_MARKER_CONTENT.strip()
+    return content.strip() == expected.strip()
 
 
 def mark_prompted(env=None):
@@ -992,6 +995,48 @@ def mark_prompted(env=None):
         return True
     except OSError:
         return False
+
+
+def first_run_marker_path():
+    return _safe_child(
+        _config_home(os.environ), 'dualsense-linux', FIRST_RUN_MARKER_NAME)
+
+
+def first_run_prompted():
+    """Whether the one-time first-run welcome/reminder was already shown."""
+    marker = first_run_marker_path()
+    if os.path.exists(marker) and _prompt_marker_current(
+            marker, FIRST_RUN_MARKER_CONTENT):
+        return True
+    # Existing users who already handled the old permission prompt must not
+    # be treated as brand-new users after upgrading.  This is a best-effort
+    # welcome-prompt migration: old installs that never saw a prompt can still
+    # receive the one-time welcome reminder.
+    legacy = prompt_marker_path()
+    return os.path.exists(legacy) and _prompt_marker_current(legacy)
+
+
+def mark_first_run_prompted():
+    path = first_run_marker_path()
+    try:
+        _write_if_changed(path, FIRST_RUN_MARKER_CONTENT, mode=0o644)
+        return True
+    except OSError:
+        return False
+
+
+def should_show_first_run_prompt():
+    """Show the first-run reminder once on the first graphical AppImage launch.
+
+    Permission status is intentionally not checked here: whether setup is
+    complete is reported continuously in the UI diagnostics/warning badge.
+    """
+    env = os.environ
+    if not is_appimage(env):
+        return False
+    if not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
+        return False
+    return not first_run_prompted()
 
 
 def should_prompt_setup():

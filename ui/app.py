@@ -166,6 +166,55 @@ def _diag_status_texts(summary=None, error=None):
     }
 
 
+def _diagnostics_warning_state(summary=None, error=None):
+    """Return ``(severity, message)`` for the persistent warning badge.
+
+    Severity is ``'error'`` (red) for missing/outdated permission or required
+    components that are not configured, ``'warning'`` (yellow) for an
+    unverified permission state or an unreadable diagnostics result, and
+    ``None`` when everything required is configured.
+    """
+    if error:
+        detail = str(error).splitlines()[0] if str(error) else ''
+        detail = _clip_text(detail, 80)
+        message = '系统配置检测失败: ' + (detail or '未知错误')
+        return ('warning', message + '。点击打开配置页查看。')
+    if not summary:
+        return None
+    permission = summary.get('permission') or {}
+    if not permission.get('ok', True):
+        missing = [str(item) for item in (permission.get('missing') or [])]
+        outdated = [str(item) for item in (permission.get('outdated') or [])]
+        unverified = [str(item) for item in (permission.get('unverified') or [])]
+        if missing or outdated:
+            parts = []
+            if missing:
+                parts.append('未配置: ' + '、'.join(missing))
+            if outdated:
+                parts.append('需要更新: ' + '、'.join(outdated))
+            message = '系统权限' + '；'.join(parts)
+            return ('error', message + '。点击打开配置页进行配置。')
+        if unverified:
+            message = '系统权限状态未确认: ' + '、'.join(unverified)
+            return ('warning', message + '。点击打开配置页查看。')
+        return ('error', '系统权限未配置。点击打开配置页进行配置。')
+    driver = summary.get('driver') or {}
+    if not driver.get('ok', True):
+        missing = [str(item) for item in (driver.get('missing') or [])]
+        suffix = '（缺少 ' + '、'.join(missing) + '）' if missing else ''
+        return (
+            'error',
+            f'驱动配置不完整{suffix}。点击打开配置页查看。')
+    dependencies = summary.get('dependencies') or {}
+    if not dependencies.get('ok', True):
+        missing = [str(item) for item in (dependencies.get('missing') or [])]
+        suffix = '（' + '、'.join(missing) + '）' if missing else ''
+        return (
+            'error',
+            f'运行依赖缺失{suffix}。点击打开配置页查看。')
+    return None
+
+
 def _format_number(value, decimals):
     if decimals <= 0:
         return str(int(round(float(value))))
@@ -587,6 +636,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._diag_refresh_pending = False
         self._diag_dialog = None
         self._confirm_dialog = None
+        self._diag_icons = {}
+        self._privileged_busy = False
         self._switch_registry = {}
         self._flush_callbacks = []
         self._sink_switch_in_progress = False
@@ -605,7 +656,31 @@ class MainWindow(Adw.ApplicationWindow):
         stack = Adw.ViewStack()
         switcher = Adw.ViewSwitcher(stack=stack, policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
+        self._stack = stack
         content.append(stack)
+
+        warning_button = None
+        try:
+            warning_button = Gtk.Button.new_from_icon_name(
+                'dialog-warning-symbolic')
+        except Exception:
+            try:
+                warning_button = Gtk.Button(label='!')
+            except Exception:
+                warning_button = None
+        if warning_button is not None:
+            try:
+                warning_button.set_valign(Gtk.Align.CENTER)
+                warning_button.set_tooltip_text('系统配置需要处理，点击打开配置页')
+                warning_button.add_css_class('flat')
+                warning_button.set_visible(False)
+                warning_button.connect(
+                    'clicked', self._on_config_warning_clicked)
+                header.pack_end(warning_button)
+            except Exception:
+                log.debug('创建配置警告按钮失败', exc_info=True)
+                warning_button = None
+        self._warning_button = warning_button
 
         for page, name, title, icon in (
                 (self._page_overview(), 'overview', '总览', 'audio-speakers-symbolic'),
@@ -927,19 +1002,67 @@ class MainWindow(Adw.ApplicationWindow):
             flush_callbacks=self._flush_callbacks))
         return page
 
+    def _make_diag_icon(self, row, key):
+        try:
+            icon = Gtk.Image.new_from_icon_name('dialog-warning-symbolic')
+        except Exception:
+            return
+        try:
+            icon.set_valign(Gtk.Align.CENTER)
+            icon.set_visible(False)
+            row.add_prefix(icon)
+        except Exception:
+            return
+        self._diag_icons[key] = icon
+
+    def _set_diag_icon(self, key, severity):
+        icon = getattr(self, '_diag_icons', {}).get(key)
+        if icon is None:
+            return
+        for css_class in ('warning', 'error'):
+            remove = getattr(icon, 'remove_css_class', None)
+            if callable(remove):
+                try:
+                    remove(css_class)
+                except Exception:
+                    pass
+        if severity is None:
+            try:
+                icon.set_visible(False)
+            except Exception:
+                pass
+            return
+        try:
+            icon.set_from_icon_name('dialog-warning-symbolic')
+        except Exception:
+            pass
+        add = getattr(icon, 'add_css_class', None)
+        if callable(add):
+            try:
+                add(severity)
+            except Exception:
+                pass
+        try:
+            icon.set_visible(True)
+        except Exception:
+            pass
+
     def _page_config(self):
         page = self._page()
 
         g_status = self._group(
-            page, '状态检查', '检测本机驱动、依赖与系统权限。')
+            page, '状态检查', '查看驱动、依赖与系统权限是否已正确配置。')
         self.row_diag_driver = Adw.ActionRow(
             title='驱动配置', subtitle='检测中…')
+        self._make_diag_icon(self.row_diag_driver, 'driver')
         g_status.add(self.row_diag_driver)
         self.row_diag_deps = Adw.ActionRow(
             title='运行依赖', subtitle='检测中…')
+        self._make_diag_icon(self.row_diag_deps, 'dependencies')
         g_status.add(self.row_diag_deps)
         self.row_diag_perm = Adw.ActionRow(
             title='系统权限', subtitle='检测中…')
+        self._make_diag_icon(self.row_diag_perm, 'permission')
         g_status.add(self.row_diag_perm)
 
         row_detail = Adw.ActionRow(
@@ -963,25 +1086,34 @@ class MainWindow(Adw.ApplicationWindow):
         g_status.add(row_refresh)
 
         g_perm = self._group(
-            page, '系统权限', '重装或移除 udev 规则、helper 与 sudoers。')
+            page, '系统权限', '一键配置 udev 规则、helper 与 sudoers。')
+        self.row_perm_progress = Adw.ActionRow(
+            title='配置进度', subtitle='')
+        try:
+            self.row_perm_progress.set_visible(False)
+        except Exception:
+            pass
+        g_perm.add(self.row_perm_progress)
+
         row_setup = Adw.ActionRow(
-            title='重新配置权限',
-            subtitle=_desc('通过管理员授权重装 udev 规则与 helper。'))
-        btn_setup = Gtk.Button(label='配置')
-        btn_setup.set_valign(Gtk.Align.CENTER)
-        btn_setup.set_tooltip_text('重新执行系统权限配置')
-        btn_setup.connect('clicked', self._on_setup_permissions)
-        row_setup.add_suffix(btn_setup)
+            title='一键配置系统权限',
+            subtitle=_desc('需要输入管理员密码，弹出系统授权窗口。'))
+        self.btn_setup = Gtk.Button(label='立即配置')
+        self.btn_setup.set_valign(Gtk.Align.CENTER)
+        self.btn_setup.set_tooltip_text(
+            '请求管理员权限并安装 udev 规则、helper 与 sudoers')
+        self.btn_setup.connect('clicked', self._on_setup_permissions)
+        row_setup.add_suffix(self.btn_setup)
         g_perm.add(row_setup)
 
         row_uninstall = Adw.ActionRow(
             title='卸载系统权限',
-            subtitle=_desc('移除 udev 规则、helper 与 sudoers。'))
-        btn_uninstall = Gtk.Button(label='卸载')
-        btn_uninstall.set_valign(Gtk.Align.CENTER)
-        btn_uninstall.set_tooltip_text('移除系统级权限配置')
-        btn_uninstall.connect('clicked', self._on_uninstall_permissions)
-        row_uninstall.add_suffix(btn_uninstall)
+            subtitle=_desc('移除后蓝牙桥接和设备访问将不可用。'))
+        self.btn_uninstall = Gtk.Button(label='卸载')
+        self.btn_uninstall.set_valign(Gtk.Align.CENTER)
+        self.btn_uninstall.set_tooltip_text('移除系统级权限配置（需要管理员密码）')
+        self.btn_uninstall.connect('clicked', self._on_uninstall_permissions)
+        row_uninstall.add_suffix(self.btn_uninstall)
         g_perm.add(row_uninstall)
 
         g_app = self._group(
@@ -1067,9 +1199,130 @@ class MainWindow(Adw.ApplicationWindow):
         _set_row_subtitle(self.row_diag_driver, texts['driver'])
         _set_row_subtitle(self.row_diag_deps, texts['dependencies'])
         _set_row_subtitle(self.row_diag_perm, texts['permission'])
+        self._update_diag_icons()
+        self._update_config_warning_indicator()
         self.btn_diag_detail.set_sensitive(
             self._diag_report is not None and not self._diag_loading)
-        self.btn_diag_refresh.set_sensitive(not self._diag_loading)
+        self.btn_diag_refresh.set_sensitive(
+            not self._diag_loading and not getattr(self, '_privileged_busy', False))
+
+    def _update_diag_icons(self):
+        states = {
+            'driver': None,
+            'dependencies': None,
+            'permission': None,
+        }
+        if not self._diag_loading:
+            if self._diag_error:
+                states = {
+                    'driver': 'warning',
+                    'dependencies': 'warning',
+                    'permission': 'warning',
+                }
+            elif self._diag_summary:
+                summary = self._diag_summary
+                driver = summary.get('driver') or {}
+                deps = summary.get('dependencies') or {}
+                perm = summary.get('permission') or {}
+                if not driver.get('ok', True):
+                    states['driver'] = 'error'
+                if not deps.get('ok', True):
+                    states['dependencies'] = 'error'
+                if not perm.get('ok', True):
+                    if perm.get('missing') or perm.get('outdated'):
+                        states['permission'] = 'error'
+                    else:
+                        states['permission'] = 'warning'
+        for key in ('driver', 'dependencies', 'permission'):
+            self._set_diag_icon(key, states[key])
+
+    def _update_config_warning_indicator(self):
+        button = getattr(self, '_warning_button', None)
+        if button is None:
+            return
+        state = _diagnostics_warning_state(
+            self._diag_summary, self._diag_error)
+        if state is None:
+            try:
+                button.set_visible(False)
+            except Exception:
+                pass
+            return
+        severity, message = state
+        for css_class in ('warning', 'error'):
+            remove = getattr(button, 'remove_css_class', None)
+            if callable(remove):
+                try:
+                    remove(css_class)
+                except Exception:
+                    pass
+        add = getattr(button, 'add_css_class', None)
+        if callable(add):
+            try:
+                add(severity)
+            except Exception:
+                pass
+        try:
+            button.set_tooltip_text(message)
+        except Exception:
+            pass
+        try:
+            button.set_visible(True)
+        except Exception:
+            pass
+
+    def _on_config_warning_clicked(self, *_args):
+        self.show_config_page()
+
+    def show_config_page(self):
+        try:
+            self.set_visible(True)
+            self.present()
+        except Exception:
+            pass
+        stack = getattr(self, '_stack', None)
+        if stack is not None:
+            setter = getattr(stack, 'set_visible_child_name', None)
+            if callable(setter):
+                try:
+                    setter('config')
+                except Exception:
+                    log.debug('切换到配置页失败', exc_info=True)
+
+    def set_privileged_busy(self, busy, action='配置'):
+        """Lock setup-sensitive controls while an authorized operation runs."""
+        self._privileged_busy = bool(busy)
+        for attr in ('btn_setup', 'btn_uninstall', 'btn_diag_refresh'):
+            button = getattr(self, attr, None)
+            if button is None:
+                continue
+            sensitive = not busy
+            if attr == 'btn_diag_refresh':
+                sensitive = sensitive and not getattr(
+                    self, '_diag_loading', False)
+            setter = getattr(button, 'set_sensitive', None)
+            if callable(setter):
+                try:
+                    setter(sensitive)
+                except Exception:
+                    pass
+        row = getattr(self, 'row_perm_progress', None)
+        if row is None:
+            return
+        if busy:
+            label = '配置' if action == '配置' else '卸载'
+            _set_row_subtitle(
+                row,
+                f'正在{label}系统权限，请在弹出的授权窗口输入管理员密码…')
+            try:
+                row.set_visible(True)
+            except Exception:
+                pass
+        else:
+            try:
+                row.set_visible(False)
+            except Exception:
+                pass
 
     def _on_refresh_diag_clicked(self, *_args):
         self._refresh_diagnostics()
@@ -1211,27 +1464,76 @@ class App(Adw.Application):
         self._start_engine_async()
         if not self._setup_prompt_checked:
             self._setup_prompt_checked = True
-            GLib.idle_add(self._maybe_prompt_system_setup)
+            GLib.idle_add(self._maybe_show_first_run_prompt)
 
-    # ---------- AppImage first-run permission guidance ----------
+    # ---------- First-run guidance and persistent diagnostics ----------
     def _manual_setup_hint(self):
         return appimage.manual_setup_hint()
 
-    def _maybe_prompt_system_setup(self):
+    def _set_window_privileged_busy(self, busy, action='配置'):
+        win = self.win
+        setter = getattr(win, 'set_privileged_busy', None)
+        if callable(setter):
+            try:
+                setter(bool(busy), action)
+            except Exception:
+                log.debug('更新系统权限操作状态失败', exc_info=True)
+
+    def _show_config_page(self):
+        win = self.win
+        show = getattr(win, 'show_config_page', None)
+        if callable(show):
+            try:
+                show()
+                return
+            except Exception:
+                log.debug('打开配置页失败', exc_info=True)
+        try:
+            if win is not None:
+                win.set_visible(True)
+                win.present()
+        except Exception:
+            pass
+
+    def _maybe_show_first_run_prompt(self):
         if (self._setup_dialog is not None or self._setup_in_progress
                 or self._uninstall_in_progress):
             return False
-        # Headless/SSH sessions and non-AppImage launches must not prompt.
-        if not appimage.should_offer_setup_prompt():
+        if not appimage.should_show_first_run_prompt():
             return False
         if self.win is None:
             return False
+        try:
+            needs_setup = bool(appimage.permission_setup_needed())
+        except Exception:
+            needs_setup = True
+        if needs_setup:
+            heading = '首次启动：需要配置系统权限'
+            body = (
+                '欢迎使用 DualSense Linux。\n\n'
+                '首次使用前需要完成一次管理员权限配置，用于加载内核模块、'
+                '安装 udev 规则并授权访问 DualSense 设备。\n\n'
+                '点击「立即配置」后会弹出系统授权窗口，请输入当前账号的 '
+                'sudo/管理员密码。\n\n'
+                '如果没有正确配置，可随时在顶部「配置」页查看状态并重新配置。')
+            responses = (
+                ('later', '稍后', None),
+                ('configure', '立即配置', 'SUGGESTED'),
+            )
+            default_response = 'configure'
+            close_response = 'later'
+        else:
+            heading = '欢迎使用 DualSense Linux'
+            body = (
+                '首次启动检查完成：未发现需要立即配置的系统权限问题。\n\n'
+                '如果驱动或运行依赖缺失，界面顶部会显示感叹号提示；'
+                '也可在顶部「配置」页查看完整检测状态和修复入口。')
+            responses = (('ok', '开始使用', 'SUGGESTED'),)
+            default_response = 'ok'
+            close_response = 'ok'
         dialog = _present_message_dialog(
-            self.win, '需要配置系统权限',
-            '蓝牙桥接与 DualSense 设备权限需要一次管理员配置。',
-            (('later', '稍后', None),
-             ('configure', '立即配置', 'SUGGESTED')),
-            default_response='configure', close_response='later',
+            self.win, heading, body, responses,
+            default_response=default_response, close_response=close_response,
             on_response=self._on_setup_dialog_response)
         self._setup_dialog = dialog
         return False
@@ -1243,13 +1545,12 @@ class App(Adw.Application):
             dialog.close()
         except Exception:
             pass
+        try:
+            appimage.mark_first_run_prompted()
+        except Exception:
+            log.debug('无法写入首次启动标记', exc_info=True)
         if response == 'configure':
             self._start_setup_root()
-        else:
-            try:
-                appimage.mark_prompted()
-            except Exception:
-                log.debug('无法写入权限提示标记', exc_info=True)
 
     def _privileged_operation_active(self):
         return bool(self._setup_in_progress or self._uninstall_in_progress)
@@ -1371,6 +1672,7 @@ class App(Adw.Application):
         if self._setup_in_progress or self._uninstall_in_progress:
             return
         self._setup_in_progress = True
+        self._set_window_privileged_busy(True, '配置')
 
         def worker():
             try:
@@ -1386,6 +1688,7 @@ class App(Adw.Application):
         def _on_error(exc):
             self._setup_in_progress = False
             self._privileged_thread = None
+            self._set_window_privileged_busy(False, '配置')
             try:
                 self._show_privileged_result(
                     '配置', False, f'无法启动系统权限配置: {exc}',
@@ -1401,12 +1704,7 @@ class App(Adw.Application):
     def _on_setup_finished(self, ok, message):
         self._setup_in_progress = False
         self._privileged_thread = None
-        try:
-            # Either the setup succeeded (permission check is now false) or
-            # it failed/was cancelled: do not nag again on every launch.
-            appimage.mark_prompted()
-        except Exception:
-            log.debug('无法写入权限提示标记', exc_info=True)
+        self._set_window_privileged_busy(False, '配置')
         try:
             self._show_setup_result(bool(ok), str(message))
         except Exception:
@@ -1422,6 +1720,7 @@ class App(Adw.Application):
             return
         self._uninstall_in_progress = True
         self._engine_start_cancelled = True
+        self._set_window_privileged_busy(True, '卸载')
 
         def worker():
             # Do not block the GTK main thread; wait for any background sink
@@ -1457,6 +1756,7 @@ class App(Adw.Application):
             self._uninstall_in_progress = False
             self._engine_start_cancelled = False
             self._privileged_thread = None
+            self._set_window_privileged_busy(False, '卸载')
             try:
                 self._show_privileged_result(
                     '卸载', False, f'无法启动系统权限卸载: {exc}')
@@ -1472,13 +1772,7 @@ class App(Adw.Application):
         self._uninstall_in_progress = False
         self._privileged_thread = None
         self._engine_start_cancelled = False
-        if ok:
-            try:
-                # Do not nag for permission setup again after an explicit
-                # uninstall on the next AppImage launch.
-                appimage.mark_prompted()
-            except Exception:
-                log.debug('无法写入权限提示标记', exc_info=True)
+        self._set_window_privileged_busy(False, '卸载')
         try:
             self._show_privileged_result('卸载', bool(ok), str(message))
         except Exception:
@@ -1498,13 +1792,23 @@ class App(Adw.Application):
     def _show_setup_result(self, ok, message):
         self._show_privileged_result('配置', ok, message, hint_on_failure=True)
 
-    def _present_result_dialog(self, heading, body):
+    def _present_result_dialog(self, heading, body, *, open_config=False):
         if self.win is None:
             return None
+        if open_config:
+            responses = (
+                ('ok', '知道了', None),
+                ('open_config', '打开配置页', 'SUGGESTED'),
+            )
+            default_response = 'open_config'
+            close_response = 'ok'
+        else:
+            responses = (('ok', '好的', None),)
+            default_response = 'ok'
+            close_response = 'ok'
         dialog = _present_message_dialog(
-            self.win, heading, body,
-            (('ok', '好的', None),),
-            default_response='ok', close_response='ok',
+            self.win, heading, body, responses,
+            default_response=default_response, close_response=close_response,
             on_response=self._on_result_dialog_response)
         self._setup_result_dialog = dialog
         return dialog
@@ -1534,14 +1838,16 @@ class App(Adw.Application):
                 body = '系统级权限配置已移除。'
             else:
                 body = message or f'系统权限{action}完成。'
-        else:
-            heading = f'系统权限{action}失败'
-            body = message or f'系统权限{action}失败。'
-            if hint_on_failure:
-                hint = self._manual_setup_hint()
-                if hint and hint not in body:
-                    body = f'{body}\n\n可在终端运行: {hint}'
-        self._present_result_dialog(heading, body)
+            self._present_result_dialog(heading, body)
+            return
+        heading = f'系统权限{action}失败'
+        body = message or f'系统权限{action}失败。'
+        if hint_on_failure:
+            body = body + '\n\n可打开「配置」页查看状态并重新配置。'
+            hint = self._manual_setup_hint()
+            if hint and hint not in body:
+                body = f'{body}\n\n也可在终端运行: {hint}'
+        self._present_result_dialog(heading, body, open_config=True)
 
     def _reset_config_and_restart(self):
         if self._quitting:
@@ -1588,13 +1894,15 @@ class App(Adw.Application):
             log.exception('重启应用失败')
             self.quit()
 
-    def _on_result_dialog_response(self, dialog, _response):
+    def _on_result_dialog_response(self, dialog, response):
         if dialog is self._setup_result_dialog:
             self._setup_result_dialog = None
         try:
             dialog.close()
         except Exception:
             pass
+        if response == 'open_config':
+            self._show_config_page()
 
     def _show_window(self):
         if self.win is None:

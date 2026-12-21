@@ -28,6 +28,7 @@ class FakeActionRow:
         self.suffixes = []
         self.markup_updates = []
         self.active_widget = None
+        self.visible = True
 
     def set_title_lines(self, *_args):
         pass
@@ -46,6 +47,9 @@ class FakeActionRow:
 
     def set_use_markup(self, value):
         self.markup_updates.append(value)
+
+    def set_visible(self, value):
+        self.visible = bool(value)
 
 
 class FakeSwitch:
@@ -78,6 +82,8 @@ class FakeButton:
         self.handlers = {}
         self.sensitive = True
         self.visible = True
+        self.tooltip = None
+        self.css_classes = set()
 
     def set_valign(self, _value):
         pass
@@ -85,8 +91,8 @@ class FakeButton:
     def set_focus_on_click(self, _value):
         pass
 
-    def set_tooltip_text(self, _value):
-        pass
+    def set_tooltip_text(self, value):
+        self.tooltip = value
 
     def connect(self, signal, callback):
         self.handlers.setdefault(signal, []).append(callback)
@@ -100,9 +106,37 @@ class FakeButton:
     def set_visible(self, value):
         self.visible = bool(value)
 
+    def add_css_class(self, name):
+        self.css_classes.add(name)
+
+    def remove_css_class(self, name):
+        self.css_classes.discard(name)
+
     def click(self):
         for callback in list(self.handlers.get('clicked', [])):
             callback(self)
+
+
+class FakeIcon:
+    def __init__(self):
+        self.visible = True
+        self.icon_name = None
+        self.css_classes = set()
+
+    def set_valign(self, _value):
+        pass
+
+    def set_visible(self, value):
+        self.visible = bool(value)
+
+    def set_from_icon_name(self, name):
+        self.icon_name = name
+
+    def add_css_class(self, name):
+        self.css_classes.add(name)
+
+    def remove_css_class(self, name):
+        self.css_classes.discard(name)
 
 
 class FakeScale:
@@ -583,16 +617,232 @@ class AppDialogFallbackTests(FakeGILayer):
         app = self._new_app()
         app.win = mock.Mock()
         with mock.patch.object(
-                self.app_mod.appimage, 'should_offer_setup_prompt',
-                return_value=True):
-            self.assertFalse(app._maybe_prompt_system_setup())
+                self.app_mod.appimage, 'should_show_first_run_prompt',
+                return_value=True), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'permission_setup_needed',
+                    return_value=True):
+            self.assertFalse(app._maybe_show_first_run_prompt())
         dialog = app._setup_dialog
         self.assertIsNotNone(dialog)
-        self.assertEqual(dialog.kwargs['text'], '需要配置系统权限')
+        self.assertEqual(dialog.kwargs['text'], '首次启动：需要配置系统权限')
+        self.assertIn('sudo/管理员密码', dialog.kwargs['secondary_text'])
+        self.assertIn('配置', dialog.kwargs['secondary_text'])
         self.assertEqual(
             [label for label, _rid in dialog.buttons],
             ['稍后', '立即配置'])
         self.assertTrue(dialog.presented)
+
+    def test_first_run_prompt_when_permissions_already_configured(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'should_show_first_run_prompt',
+                return_value=True), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'permission_setup_needed',
+                    return_value=False):
+            self.assertFalse(app._maybe_show_first_run_prompt())
+        dialog = app._setup_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.kwargs['text'], '欢迎使用 DualSense Linux')
+        self.assertIn('配置', dialog.kwargs['secondary_text'])
+        self.assertIn('感叹号', dialog.kwargs['secondary_text'])
+        self.assertNotIn('可以直接连接', dialog.kwargs['secondary_text'])
+        self.assertEqual(
+            [label for label, _rid in dialog.buttons], ['开始使用'])
+        self.assertTrue(dialog.presented)
+
+    def test_first_run_response_marks_once_and_starts_setup_only_when_chosen(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'should_show_first_run_prompt',
+                return_value=True), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'permission_setup_needed',
+                    return_value=True):
+            app._maybe_show_first_run_prompt()
+        dialog = app._setup_dialog
+        with mock.patch.object(
+                self.app_mod.appimage, 'mark_first_run_prompted') as mark, \
+                mock.patch.object(app, '_start_setup_root') as start:
+            app._on_setup_dialog_response(dialog, 'later')
+        mark.assert_called_once_with()
+        start.assert_not_called()
+        self.assertIsNone(app._setup_dialog)
+        self.assertTrue(dialog.closed)
+
+        app._setup_dialog = dialog
+        with mock.patch.object(
+                self.app_mod.appimage, 'mark_first_run_prompted') as mark, \
+                mock.patch.object(app, '_start_setup_root') as start:
+            app._on_setup_dialog_response(dialog, 'configure')
+        mark.assert_called_once_with()
+        start.assert_called_once_with()
+
+    def test_first_run_prompt_skipped_when_not_first_run(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'should_show_first_run_prompt',
+                return_value=False), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'permission_setup_needed',
+                    side_effect=AssertionError('must not check permission')):
+            self.assertFalse(app._maybe_show_first_run_prompt())
+        self.assertIsNone(app._setup_dialog)
+
+    def test_failure_result_dialog_can_open_config_page(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        app._show_privileged_result('配置', False, 'boom', hint_on_failure=True)
+        dialog = app._setup_result_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.kwargs.get('text'), '系统权限配置失败')
+        self.assertEqual(
+            [label for label, _rid in dialog.buttons],
+            ['知道了', '打开配置页'])
+        with mock.patch.object(app, '_show_config_page') as show:
+            dialog.respond(2)
+        show.assert_called_once_with()
+        self.assertIsNone(app._setup_result_dialog)
+
+
+class DiagnosticsBadgeTests(FakeGILayer):
+    def _win(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win._diag_loading = False
+        win._diag_summary = None
+        win._diag_error = None
+        win._diag_report = None
+        win._privileged_busy = False
+        win._diag_icons = {
+            'driver': FakeIcon(),
+            'dependencies': FakeIcon(),
+            'permission': FakeIcon(),
+        }
+        win._warning_button = FakeButton()
+        win.row_diag_driver = FakeActionRow(subtitle='')
+        win.row_diag_deps = FakeActionRow(subtitle='')
+        win.row_diag_perm = FakeActionRow(subtitle='')
+        win.btn_diag_detail = FakeButton()
+        win.btn_diag_refresh = FakeButton()
+        return win
+
+    def _summary(self, *, permission=None, driver=None, dependencies=None):
+        return {
+            'driver': driver or {'ok': True, 'missing': []},
+            'dependencies': dependencies or {'ok': True, 'missing': []},
+            'permission': permission or {
+                'ok': True, 'missing': [], 'outdated': [],
+                'unverified': [],
+            },
+        }
+
+    def test_warning_badge_reflects_error_warning_and_ok(self):
+        win = self._win()
+        win._diag_summary = self._summary(permission={
+            'ok': False, 'missing': ['udev 规则'], 'outdated': [],
+            'unverified': [],
+        })
+        win._update_diag_rows()
+        badge = win._warning_button
+        self.assertTrue(badge.visible)
+        self.assertIn('error', badge.css_classes)
+        self.assertIn('udev 规则', badge.tooltip)
+        self.assertIn('配置页', badge.tooltip)
+        with mock.patch.object(win, 'show_config_page') as show:
+            win._on_config_warning_clicked()
+        show.assert_called_once_with()
+
+        win._diag_summary = self._summary(permission={
+            'ok': False, 'missing': [], 'outdated': [],
+            'unverified': ['sudoers'],
+        })
+        win._update_diag_rows()
+        self.assertTrue(badge.visible)
+        self.assertIn('warning', badge.css_classes)
+        self.assertNotIn('error', badge.css_classes)
+        self.assertIn('未确认', badge.tooltip)
+
+        win._diag_summary = self._summary()
+        win._update_diag_rows()
+        self.assertFalse(badge.visible)
+
+    def test_diag_row_icons_follow_summary(self):
+        win = self._win()
+        win._diag_summary = self._summary(
+            driver={'ok': False, 'missing': ['vhci-hcd']},
+            dependencies={'ok': False, 'missing': ['numpy']},
+            permission={'ok': False, 'missing': ['sudoers'],
+                        'outdated': [], 'unverified': []})
+        win._update_diag_rows()
+        for key in ('driver', 'dependencies', 'permission'):
+            icon = win._diag_icons[key]
+            self.assertTrue(icon.visible)
+            self.assertIn('error', icon.css_classes)
+            self.assertEqual(icon.icon_name, 'dialog-warning-symbolic')
+        self.assertIn('vhci-hcd', win.row_diag_driver.subtitle)
+        self.assertIn('numpy', win.row_diag_deps.subtitle)
+
+        win._diag_summary = self._summary(permission={
+            'ok': False, 'missing': [], 'outdated': [],
+            'unverified': ['sudoers'],
+        })
+        win._update_diag_rows()
+        self.assertFalse(win._diag_icons['driver'].visible)
+        self.assertFalse(win._diag_icons['dependencies'].visible)
+        self.assertTrue(win._diag_icons['permission'].visible)
+        self.assertIn('warning', win._diag_icons['permission'].css_classes)
+
+        win._diag_summary = self._summary()
+        win._update_diag_rows()
+        for icon in win._diag_icons.values():
+            self.assertFalse(icon.visible)
+
+    def test_show_config_page_switches_stack_and_raises_window(self):
+        win = self._win()
+
+        class FakeStack:
+            name = None
+
+            def set_visible_child_name(self, name):
+                self.name = name
+
+        win._stack = FakeStack()
+        win.set_visible = mock.Mock()
+        win.present = mock.Mock()
+        win.show_config_page()
+        self.assertEqual(win._stack.name, 'config')
+        win.set_visible.assert_called_once_with(True)
+        win.present.assert_called_once_with()
+
+    def test_privileged_busy_locks_controls_and_shows_auth_progress(self):
+        win = self._win()
+        win.btn_setup = FakeButton()
+        win.btn_uninstall = FakeButton()
+        win.row_perm_progress = FakeActionRow(subtitle='')
+        win.row_perm_progress.set_visible(False)
+        win.set_privileged_busy(True, '配置')
+        self.assertFalse(win.btn_setup.sensitive)
+        self.assertFalse(win.btn_uninstall.sensitive)
+        self.assertFalse(win.btn_diag_refresh.sensitive)
+        self.assertTrue(win.row_perm_progress.visible)
+        self.assertIn('管理员密码', win.row_perm_progress.subtitle)
+
+        # Even when busy ends, an in-flight diagnostics refresh keeps the
+        # refresh button disabled until that worker completes.
+        win._diag_loading = True
+        win.set_privileged_busy(False, '配置')
+        self.assertTrue(win.btn_setup.sensitive)
+        self.assertTrue(win.btn_uninstall.sensitive)
+        self.assertFalse(win.btn_diag_refresh.sensitive)
+        self.assertFalse(win.row_perm_progress.visible)
+
+        win._diag_loading = False
+        win.set_privileged_busy(False, '配置')
+        self.assertTrue(win.btn_diag_refresh.sensitive)
 
 
 class SwitchSyncTests(FakeGILayer):
@@ -762,9 +1012,7 @@ class AsyncAndShutdownTests(FakeGILayer):
 
         engine.start.reset_mock()
         app._uninstall_in_progress = True
-        with mock.patch.object(
-                self.app_mod.appimage, 'mark_prompted'), \
-                mock.patch.object(app, '_show_privileged_result'), \
+        with mock.patch.object(app, '_show_privileged_result'), \
                 mock.patch.object(
                     self.app_mod.threading, 'Thread', FakeThread):
             app._on_uninstall_finished(True, 'ok')
@@ -795,9 +1043,7 @@ class AsyncAndShutdownTests(FakeGILayer):
         # An uninstall finishing request arrives before the first start
         # completion idle callback is dispatched.
         engine.start.reset_mock()
-        with mock.patch.object(
-                self.app_mod.appimage, 'mark_prompted'), \
-                mock.patch.object(app, '_show_privileged_result'), \
+        with mock.patch.object(app, '_show_privileged_result'), \
                 mock.patch.object(
                     self.app_mod.threading, 'Thread', FakeThread):
             app._on_uninstall_finished(True, 'ok')
@@ -850,8 +1096,6 @@ class AsyncAndShutdownTests(FakeGILayer):
             with mock.patch.object(
                     self.app_mod.appimage, 'run_uninstall_system',
                     return_value=(True, 'ok')), \
-                    mock.patch.object(
-                        self.app_mod.appimage, 'mark_prompted'), \
                     mock.patch.object(app, '_show_privileged_result'):
                 app._start_uninstall_system()
                 uninstall_thread = FakeThread.instances[1]
@@ -875,8 +1119,6 @@ class AsyncAndShutdownTests(FakeGILayer):
         with mock.patch.object(
                 self.app_mod.appimage, 'run_uninstall_system',
                 return_value=(True, 'ok')), \
-                mock.patch.object(
-                    self.app_mod.appimage, 'mark_prompted'), \
                 mock.patch.object(app, '_show_privileged_result'), \
                 mock.patch.object(
                     self.app_mod.threading, 'Thread', FakeThread):
@@ -1207,8 +1449,7 @@ class AsyncAndShutdownTests(FakeGILayer):
                 self.app_mod.threading, 'Thread', FakeThread), \
                 mock.patch.object(
                     self.app_mod.appimage, 'run_setup_root',
-                    return_value=(True, 'ok')), \
-                mock.patch.object(self.app_mod.appimage, 'mark_prompted'):
+                    return_value=(True, 'ok')):
             app._start_setup_root()
             self.assertTrue(app._setup_in_progress)
             thread = FakeThread.instances[-1]
@@ -1239,7 +1480,6 @@ class AsyncAndShutdownTests(FakeGILayer):
                 mock.patch.object(
                     self.app_mod.appimage, 'run_uninstall_system',
                     return_value=(True, 'ok')), \
-                mock.patch.object(self.app_mod.appimage, 'mark_prompted'), \
                 mock.patch.object(app, '_show_privileged_result'):
             app._start_uninstall_system()
             self.assertTrue(app._uninstall_in_progress)
