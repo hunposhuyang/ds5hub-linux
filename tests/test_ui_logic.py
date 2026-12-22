@@ -6,6 +6,8 @@ import io
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -1436,6 +1438,124 @@ class AsyncAndShutdownTests(FakeGILayer):
         self.assertAlmostEqual(joins[0], 2.0)
         self.assertAlmostEqual(waits[0], 0.8)
         self.assertTrue(app.engine.stop.called)
+
+    def test_stop_engine_timed_runs_blocking_stop_in_background(self):
+        engine = mock.Mock()
+        stop_started = threading.Event()
+        release_stop = threading.Event()
+
+        def slow_stop():
+            stop_started.set()
+            release_stop.wait(5.0)
+
+        engine.stop.side_effect = slow_stop
+        app = self._new_app(engine)
+        try:
+            started = time.monotonic()
+            result = app._stop_engine(timeout=0.05)
+            elapsed = time.monotonic() - started
+            self.assertFalse(result)
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(stop_started.wait(1.0))
+            self.assertFalse(app._engine_stopped)
+            self.assertTrue(app._engine_stop_pending)
+            worker = app._engine_stop_thread
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.is_alive())
+        finally:
+            release_stop.set()
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(app._engine_stopped)
+        self.assertFalse(app._engine_stop_pending)
+
+    def test_stop_engine_timed_respects_engine_lock_without_blocking(self):
+        engine = mock.Mock()
+        app = self._new_app(engine)
+        app._engine_lock.acquire()
+        try:
+            started = time.monotonic()
+            result = app._stop_engine(timeout=0.05)
+            elapsed = time.monotonic() - started
+            self.assertFalse(result)
+            self.assertLess(elapsed, 0.5)
+        finally:
+            app._engine_lock.release()
+        worker = app._engine_stop_thread
+        self.assertIsNotNone(worker)
+        worker.join(1.0)
+        self.assertFalse(engine.stop.called)
+        self.assertFalse(app._engine_stopped)
+        self.assertFalse(app._engine_stop_pending)
+
+    def test_shutdown_bounds_hanging_engine_stop_and_marks_pending(self):
+        engine = mock.Mock()
+        stop_started = threading.Event()
+        release_stop = threading.Event()
+
+        def slow_stop():
+            stop_started.set()
+            release_stop.wait(5.0)
+
+        engine.stop.side_effect = slow_stop
+        app = self._new_app(engine)
+        app.win = mock.Mock()
+        app.tray = mock.Mock()
+        try:
+            with mock.patch.object(
+                    self.app_mod, 'SHUTDOWN_WAIT_BUDGET', 0.05):
+                started = time.monotonic()
+                app.do_shutdown()
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(stop_started.wait(1.0))
+            self.assertTrue(app.tray.close.called)
+            self.assertEqual(app.base_shutdown_calls, 1)
+            self.assertTrue(app._quitting)
+            self.assertTrue(app._shutdown_started)
+            self.assertFalse(app._engine_restart_pending)
+            self.assertFalse(app._engine_start_in_progress)
+            self.assertFalse(app._engine_stopped)
+            self.assertTrue(app._engine_stop_pending)
+        finally:
+            release_stop.set()
+        worker = app._engine_stop_thread
+        self.assertIsNotNone(worker)
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(app._engine_stopped)
+        self.assertFalse(app._engine_stop_pending)
+
+    def test_restart_application_bounds_engine_stop_wait(self):
+        engine = mock.Mock()
+        stop_started = threading.Event()
+        release_stop = threading.Event()
+
+        def slow_stop():
+            stop_started.set()
+            release_stop.wait(5.0)
+
+        engine.stop.side_effect = slow_stop
+        app = self._new_app(engine)
+        try:
+            with mock.patch.object(
+                    self.app_mod, 'SHUTDOWN_WAIT_BUDGET', 0.05), \
+                    mock.patch.object(self.app_mod.os, 'execv') as execv:
+                started = time.monotonic()
+                app._restart_application()
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(stop_started.wait(1.0))
+            execv.assert_called_once()
+            self.assertTrue(app._quitting)
+            self.assertFalse(app._engine_stopped)
+        finally:
+            release_stop.set()
+        worker = app._engine_stop_thread
+        self.assertIsNotNone(worker)
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(app._engine_stopped)
 
     def test_engine_start_thread_failure_resets_flags_and_allows_retry(self):
         engine = mock.Mock()

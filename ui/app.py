@@ -1465,6 +1465,12 @@ class App(Adw.Application):
         self._engine_restart_pending = False
         self._engine_start_cancelled = False
         self._engine_start_thread = None
+        self._engine_stop_thread = None
+        self._engine_stop_pending = False
+        self._engine_stopped = False
+        self._engine_stop_error = None
+        self._engine_stop_outcome = None
+        self._engine_stop_abandon = None
         self._privileged_thread = None
 
     def do_activate(self):
@@ -1585,8 +1591,16 @@ class App(Adw.Application):
             except Exception:
                 log.debug('保存待处理设置失败', exc_info=True)
 
+    def _begin_engine_shutdown(self):
+        """Mark shutdown/restart terminal state and cancel pending starts."""
+        self._quitting = True
+        self._engine_restart_pending = False
+        self._engine_start_cancelled = True
+        self._engine_start_in_progress = False
+
     def _start_engine_async(self, on_done=None):
-        if self._quitting:
+        if (self._quitting
+                or getattr(self, '_shutdown_started', False)):
             return False
         if self._engine_start_in_progress:
             self._engine_restart_pending = True
@@ -1603,6 +1617,7 @@ class App(Adw.Application):
             try:
                 with self._engine_lock:
                     if (self._quitting
+                            or getattr(self, '_shutdown_started', False)
                             or getattr(self, '_engine_start_cancelled', False)
                             or self._privileged_operation_active()):
                         skipped = True
@@ -1627,8 +1642,14 @@ class App(Adw.Application):
     def _on_engine_started(self, ok, on_done=None, skipped=False):
         self._engine_start_in_progress = False
         self._engine_start_thread = None
-        if skipped and not self._quitting:
+        if (self._quitting
+                or getattr(self, '_shutdown_started', False)):
+            self._engine_restart_pending = False
+        elif skipped:
             self._engine_restart_pending = True
+        elif ok:
+            self._engine_stopped = False
+            self._engine_stop_error = None
         if on_done is not None:
             try:
                 on_done(ok)
@@ -1636,6 +1657,7 @@ class App(Adw.Application):
                 log.debug('处理引擎启动结果失败', exc_info=True)
         if (getattr(self, '_engine_restart_pending', False)
                 and not self._quitting
+                and not getattr(self, '_shutdown_started', False)
                 and not getattr(self, '_engine_start_cancelled', False)
                 and not self._privileged_operation_active()):
             self._engine_restart_pending = False
@@ -1649,12 +1671,22 @@ class App(Adw.Application):
                 deadline = time.monotonic() + max(0.0, float(timeout))
             except (TypeError, ValueError):
                 deadline = None
+        last_remaining = None
 
         def remaining():
+            nonlocal last_remaining
             if deadline is None:
                 return None
-            return max(0.0, deadline - time.monotonic())
+            try:
+                value = max(0.0, deadline - time.monotonic())
+            except Exception:
+                # A failed/patched clock must not turn a bounded stop into an
+                # unbounded wait; keep the last known budget (or zero).
+                return 0.0 if last_remaining is None else last_remaining
+            last_remaining = value
+            return value
 
+        self._engine_restart_pending = False
         start_thread = getattr(self, '_engine_start_thread', None)
         if (start_thread is not None
                 and start_thread is not threading.current_thread()):
@@ -1668,6 +1700,14 @@ class App(Adw.Application):
                         start_thread.join(timeout=wait)
             except Exception:
                 pass
+            try:
+                still_alive = True if alive is None else bool(alive())
+            except Exception:
+                still_alive = False
+            if not still_alive:
+                if getattr(self, '_engine_start_thread', None) is start_thread:
+                    self._engine_start_thread = None
+                self._engine_start_in_progress = False
         wait_background = getattr(
             getattr(self, 'win', None), 'wait_for_background_ops', None)
         if callable(wait_background):
@@ -1685,8 +1725,142 @@ class App(Adw.Application):
                     pass
             except Exception:
                 pass
-        with self._engine_lock:
-            self.engine.stop()
+
+        if deadline is None:
+            self._engine_stop_pending = True
+            self._engine_stop_error = None
+            try:
+                with self._engine_lock:
+                    try:
+                        self.engine.stop()
+                    except Exception as exc:
+                        self._engine_stopped = False
+                        self._engine_stop_error = exc
+                        raise
+                    else:
+                        self._engine_stopped = True
+                        return True
+            finally:
+                self._engine_stop_pending = False
+
+        stop_wait = remaining()
+        existing = getattr(self, '_engine_stop_thread', None)
+        if (existing is not None
+                and existing is not threading.current_thread()):
+            alive = getattr(existing, 'is_alive', None)
+            try:
+                existing_alive = True if alive is None else bool(alive())
+            except Exception:
+                existing_alive = False
+            if existing_alive:
+                try:
+                    if stop_wait is None:
+                        existing.join()
+                    else:
+                        existing.join(timeout=max(0.0, stop_wait))
+                except Exception:
+                    pass
+                try:
+                    still_alive = True if alive is None else bool(alive())
+                except Exception:
+                    still_alive = False
+                if still_alive:
+                    abandon = getattr(self, '_engine_stop_abandon', None)
+                    if abandon is not None:
+                        abandon.set()
+                    log.warning('停止引擎仍在进行，未在等待预算内完成')
+                    return False
+                outcome = getattr(self, '_engine_stop_outcome', None) or {}
+                error = outcome.get('error')
+                if error is not None:
+                    raise error
+                return bool(outcome.get('ok'))
+
+        outcome = {}
+        abandon = threading.Event()
+        lock = self._engine_lock
+        engine = self.engine
+        self._engine_stop_outcome = outcome
+        self._engine_stop_abandon = abandon
+        self._engine_stop_pending = True
+        self._engine_stopped = False
+        self._engine_stop_error = None
+
+        def worker():
+            acquired = False
+            try:
+                try:
+                    acquired = bool(lock.acquire(
+                        timeout=max(0.0, stop_wait)))
+                except TypeError:
+                    acquired = bool(lock.acquire(False))
+                except Exception as exc:
+                    outcome['error'] = exc
+                    self._engine_stop_error = exc
+                    return
+                if not acquired:
+                    outcome['lock_timeout'] = True
+                    self._engine_stop_error = TimeoutError(
+                        '等待引擎锁超时，停止引擎未执行')
+                    return
+                if abandon.is_set():
+                    outcome['abandoned'] = True
+                    self._engine_stop_error = TimeoutError(
+                        '停止引擎超出等待预算，已取消')
+                    return
+                try:
+                    engine.stop()
+                except Exception as exc:
+                    outcome['error'] = exc
+                    self._engine_stop_error = exc
+                else:
+                    outcome['ok'] = True
+                    self._engine_stop_error = None
+            finally:
+                if acquired:
+                    try:
+                        lock.release()
+                    except Exception:
+                        pass
+                if self._engine_stop_outcome is outcome:
+                    self._engine_stop_pending = False
+                    self._engine_stopped = bool(outcome.get('ok'))
+
+        thread = threading.Thread(
+            target=worker, daemon=True, name='ds5-engine-stop')
+        self._engine_stop_thread = thread
+
+        def _on_error(exc):
+            outcome['error'] = exc
+            self._engine_stop_error = exc
+            if self._engine_stop_outcome is outcome:
+                self._engine_stop_pending = False
+                self._engine_stopped = False
+            abandon.set()
+
+        started = _start_thread_safely(thread, 'ds5-engine-stop', _on_error)
+        if not started:
+            error = outcome.get('error')
+            if error is not None:
+                raise error
+            return False
+        try:
+            thread.join(timeout=max(0.0, stop_wait))
+        except Exception:
+            pass
+        alive = getattr(thread, 'is_alive', None)
+        try:
+            still_alive = True if alive is None else bool(alive())
+        except Exception:
+            still_alive = False
+        if still_alive:
+            abandon.set()
+            log.warning('停止引擎超过等待预算，已转入后台继续处理')
+            return False
+        error = outcome.get('error')
+        if error is not None:
+            raise error
+        return bool(outcome.get('ok'))
 
     def _start_setup_root(self):
         if self._setup_in_progress or self._uninstall_in_progress:
@@ -1889,12 +2063,15 @@ class App(Adw.Application):
     def _restart_application(self):
         if self._quitting:
             return
-        self._quitting = True
+        self._begin_engine_shutdown()
         self._flush_window_values()
         try:
-            self._stop_engine()
+            stopped = self._stop_engine(timeout=SHUTDOWN_WAIT_BUDGET)
         except Exception:
             log.exception('停止引擎失败')
+            stopped = False
+        if not stopped:
+            log.warning('重启前停止引擎未在预算内确认完成，继续重启应用')
         try:
             if self.tray is not None:
                 self.tray.close()
@@ -1937,7 +2114,7 @@ class App(Adw.Application):
             self._show_operation_in_progress_dialog(
                 '请等待系统权限操作完成后再退出。')
             return
-        self._quitting = True
+        self._begin_engine_shutdown()
         if self.win is not None:
             self.win.close()
         else:
@@ -2134,6 +2311,7 @@ class App(Adw.Application):
 
     def do_shutdown(self):
         self._shutdown_started = True
+        self._begin_engine_shutdown()
         started = time.monotonic()
         self._flush_window_values()
         try:
@@ -2143,9 +2321,12 @@ class App(Adw.Application):
         remaining = max(
             0.0, SHUTDOWN_WAIT_BUDGET - (time.monotonic() - started))
         try:
-            self._stop_engine(timeout=remaining)
+            stopped = self._stop_engine(timeout=remaining)
         except Exception:
             log.exception('停止引擎失败')
+        else:
+            if not stopped:
+                log.warning('退出时停止引擎未在预算内确认完成，继续关闭界面')
         finally:
             try:
                 if self.tray is not None:
