@@ -258,7 +258,7 @@ class MicBridgeGateApiTests(unittest.TestCase):
         bridge.stop()
 
     def test_config_default_present(self):
-        self.assertEqual(DEFAULTS.get('mic_gate_threshold_db'), -38.0)
+        self.assertEqual(DEFAULTS.get('mic_gate_threshold_db'), -55.0)
 
 
 if __name__ == '__main__':

@@ -16,13 +16,13 @@ DEFAULTS = {
     # speaker (hardware route/volume; audio follows the system output device)
     'speaker_enabled': True,
     'speaker_volume': 70,              # percent 0..100 (not dB), maps to hardware volume
-    'speaker_preamp': 4,               # hardware step 0..7 (audio_control2 bits 0-2, not %/dB)
+    'speaker_preamp': 6,               # hardware step 0..7 (audio_control2 bits 0-2, not %/dB)
     'speaker_output': '扬声器',        # 扬声器 | 耳机
     # mic
     'mic_denoise': True,
     'mic_rnnoise': True,               # independent RNNoise stage (librnnoise)
-    'mic_denoise_strength': 0.6,       # dimensionless 0..1 (not %/dB)
-    'mic_gate_threshold_db': -38.0,    # dBFS -80..-10; -80 disables the gate
+    'mic_denoise_strength': 0.3,       # dimensionless 0..1 (not %/dB)
+    'mic_gate_threshold_db': -55.0,    # dBFS -80..-10; -80 disables the gate
     # ui: closing the window hides it to the tray and keeps running in background
     'minimize_to_tray': False,
 }

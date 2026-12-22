@@ -48,7 +48,14 @@ class PadLink:
         self.error = None
         self.stop = threading.Event()
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
-        self.reader.start()
+        try:
+            self.reader.start()
+        except Exception:
+            try:
+                self.dev.close()
+            except Exception:
+                pass
+            raise
 
     def _read_loop(self):
         while not self.stop.is_set():
@@ -78,12 +85,17 @@ class PadLink:
                 return False
 
     def send_output(self, **fields):
-        if self.dev.bus == 'bt':
-            self.seq = (self.seq + 1) & 0x0F
-            rep = hidproto.bt_output(self.seq, **fields)
-        else:
-            rep = hidproto.usb_output(**fields)
-        return self.write(rep)
+        with self.lock:
+            if self.dev.bus == 'bt':
+                self.seq = (self.seq + 1) & 0x0F
+                rep = hidproto.bt_output(self.seq, **fields)
+            else:
+                rep = hidproto.usb_output(**fields)
+            try:
+                self.dev.write_report(rep)
+                return True
+            except OSError:
+                return False
 
     def close(self):
         self.stop.set()
@@ -122,9 +134,9 @@ class Engine:
                        'mic_error': None, 'mic_denoise': False, 'mic_gate': False,
                        'mic_rnnoise': False, 'mic_rnnoise_available': False,
                        'mic_gate_threshold_db': _finite_float(
-                           config.get('mic_gate_threshold_db'), -38.0),
+                           config.get('mic_gate_threshold_db'), -55.0),
                        'mic_strength': _finite_float(
-                           config.get('mic_denoise_strength'), 0.6),
+                           config.get('mic_denoise_strength'), 0.3),
                        'sink_volume': 1.0, 'sink_muted': False,
                        'default_sink': '', 'default_sink_is_dualsense': False,
                        'default_sink_warning': None,
@@ -569,8 +581,8 @@ class Engine:
     def _mic_controls(self):
         return (
             bool(self.config.get('mic_denoise')),
-            _finite_float(self.config.get('mic_denoise_strength'), 0.6),
-            _finite_float(self.config.get('mic_gate_threshold_db'), -38.0),
+            _finite_float(self.config.get('mic_denoise_strength'), 0.3),
+            _finite_float(self.config.get('mic_gate_threshold_db'), -55.0),
             bool(self.config.get('mic_rnnoise')),
         )
 
@@ -722,7 +734,7 @@ class Engine:
             self._discard_pending_events()
             try:
                 self.link = PadLink(dev)
-            except OSError as exc:
+            except Exception as exc:
                 self.status['error'] = str(exc)
                 time.sleep(1.0)
                 continue
@@ -1515,11 +1527,17 @@ class Engine:
         bridge = self._bridge
         if (bridge is not None and getattr(bridge, 'running', False)
                 and hasattr(bridge, 'set_mic_controls')):
-            try:
-                bridge.set_mic_controls(denoise_on, strength, threshold,
-                                        rnnoise_on)
-            except Exception as exc:
-                bridge_apply_error = f'参数应用失败: {exc}'
+            controls = (denoise_on, strength, threshold, rnnoise_on)
+            applied = getattr(self, '_applied_bridge_mic', None)
+            if (applied is None or applied[0] is not bridge
+                    or applied[1] != controls):
+                try:
+                    bridge.set_mic_controls(*controls)
+                    self._applied_bridge_mic = (bridge, controls)
+                except Exception as exc:
+                    bridge_apply_error = f'参数应用失败: {exc}'
+        elif getattr(self, '_applied_bridge_mic', None) is not None:
+            self._applied_bridge_mic = None
 
         if link_ready and virtual:
             # Bluetooth bridge mode: the virtual USB microphone itself runs
@@ -1645,6 +1663,14 @@ class Engine:
             self._apply_mic_controls(mic, denoise_on, strength, threshold,
                                      rnnoise_on)
             mic.start()
+            if not self.running.is_set() or self._mic is not mic:
+                try:
+                    mic.stop()
+                except Exception:
+                    pass
+                if self._mic is mic:
+                    self._mic = None
+                return
             try:
                 mic_status = mic.status()
             except Exception as exc:
@@ -1695,7 +1721,7 @@ class Engine:
                 tap = self._tap
                 if tap is not None:
                     try:
-                        block = tap.read(HOP, timeout=0.005)
+                        block = tap.read(HOP, timeout=0.012)
                     except Exception as exc:
                         with self._tap_lock:
                             is_current = self._tap is tap
@@ -1804,7 +1830,7 @@ class Engine:
         else:
             path = 3 << 4
         preamp = max(0, min(7, int(round(_finite_float(
-            self.config.get('speaker_preamp'), 4.0)))))
+            self.config.get('speaker_preamp'), 6.0)))))
         return dict(valid_flag0=0x10 | 0x20 | 0x80, valid_flag1=0x80,
                     headphone_volume=hp, speaker_volume=vol,
                     audio_control=path, audio_control2=preamp)

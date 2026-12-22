@@ -74,10 +74,18 @@ class ConfigSanitizeTests(unittest.TestCase):
         }))
         self.assertEqual(cfg.get('connection'), 'usb')
         self.assertEqual(cfg.get('speaker_volume'), 70)
-        self.assertEqual(cfg.get('speaker_preamp'), 4)
+        self.assertEqual(cfg.get('speaker_preamp'), 6)
         self.assertEqual(cfg.get('speaker_output'), '扬声器')
-        self.assertEqual(cfg.get('mic_denoise_strength'), 0.6)
-        self.assertEqual(cfg.get('mic_gate_threshold_db'), -38.0)
+        self.assertEqual(cfg.get('mic_denoise_strength'), 0.3)
+        self.assertEqual(cfg.get('mic_gate_threshold_db'), -55.0)
+
+    def test_user_requested_audio_mic_defaults(self):
+        self.assertEqual(DEFAULTS['speaker_volume'], 70)
+        self.assertEqual(DEFAULTS['speaker_preamp'], 6)
+        self.assertIs(DEFAULTS['mic_denoise'], True)
+        self.assertIs(DEFAULTS['mic_rnnoise'], True)
+        self.assertEqual(DEFAULTS['mic_denoise_strength'], 0.3)
+        self.assertEqual(DEFAULTS['mic_gate_threshold_db'], -55.0)
 
     def test_load_rejects_nan_infinity_and_deep_nesting(self):
         for text in (
@@ -102,7 +110,7 @@ class ConfigSanitizeTests(unittest.TestCase):
         self.assertEqual(config_mod._sanitize_value(
             'speaker_volume', float('nan')), 70)
         self.assertEqual(config_mod._sanitize_value(
-            'mic_gate_threshold_db', float('inf')), -38.0)
+            'mic_gate_threshold_db', float('inf')), -55.0)
         self.assertEqual(config_mod._sanitize_value(
             'speaker_volume', True), 70)
         self.assertEqual(config_mod._sanitize_value(

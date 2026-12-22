@@ -982,6 +982,37 @@ class MarkupTests(FakeGILayer):
                     win.lbl_sink, win.lbl_bridge, win.lbl_mic):
             self.assertIn(False, row.markup_updates)
 
+    def test_update_status_overview_summary_reflects_connection(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.lbl_summary = FakeActionRow()
+        win.lbl_dev = FakeActionRow()
+        win.lbl_batt = FakeActionRow()
+        win.lbl_audio = FakeActionRow()
+        win.lbl_sink = FakeActionRow()
+        win.lbl_bridge = FakeActionRow()
+        win.lbl_mic = FakeActionRow()
+        win.btn_sink = FakeButton()
+        win.config = FakeConfig(haptics_enabled=True)
+        win.engine = types.SimpleNamespace(
+            link=None,
+            status={'battery': None, 'audio': False, 'monitor': False,
+                    'haptics': False, 'mic': False})
+        self.assertTrue(win._update_status())
+        self.assertIn('未连接手柄', win.lbl_summary.subtitle)
+        self.assertIn('插上 USB 或蓝牙配对即可开始', win.lbl_summary.subtitle)
+
+        dev = types.SimpleNamespace(
+            product=0x0CE6, virtual=True, bus='bt', path='/dev/hidraw9')
+        win.engine = types.SimpleNamespace(
+            link=types.SimpleNamespace(dev=dev),
+            status={'battery': 82, 'audio': True, 'monitor': True,
+                    'haptics': True, 'mic': True})
+        self.assertTrue(win._update_status())
+        self.assertIn('DualSense · 蓝牙(虚拟USB)', win.lbl_summary.subtitle)
+        self.assertIn('电量 82%', win.lbl_summary.subtitle)
+        self.assertIn('音频与触觉已就绪', win.lbl_summary.subtitle)
+        self.assertEqual(win.lbl_summary.markup_updates, [False, False])
+
 
 class AsyncAndShutdownTests(FakeGILayer):
     def test_engine_start_runs_in_background_after_activate_and_uninstall(self):

@@ -764,6 +764,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _page_overview(self):
         page = self._page()
         g = self._group(page, '连接')
+        self.lbl_summary = Adw.ActionRow(title='当前状态', subtitle='扫描中…')
+        g.add(self.lbl_summary)
         self.lbl_dev = Adw.ActionRow(title='手柄', subtitle='扫描中…')
         g.add(self.lbl_dev)
         self.lbl_batt = Adw.ActionRow(title='电量', subtitle='-')
@@ -820,18 +822,36 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _update_status(self):
         st = self.engine.status
-        if self.engine.link is not None:
-            dev = self.engine.link.dev
+        link = getattr(self.engine, 'link', None)
+        if link is not None:
+            dev = link.dev
             model = 'DualSense Edge' if dev.product == 0x0DF2 else 'DualSense'
             kind = '蓝牙(虚拟USB)' if dev.virtual else dev.bus.upper()
+            device_text = f'{model} · {kind}'
             _set_row_subtitle(
                 self.lbl_dev,
                 f'{model} · {kind} · {dev.path} · {dev.product:04x}')
         else:
+            device_text = '未连接手柄'
             _set_row_subtitle(self.lbl_dev, '未连接')
         bat = st.get('battery')
         _set_row_subtitle(
             self.lbl_batt, f'{bat}%' if bat is not None else '-')
+        summary_row = getattr(self, 'lbl_summary', None)
+        if summary_row is not None:
+            bat_text = f'电量 {bat}%' if bat is not None else '电量 -'
+            if st.get('error'):
+                health = '有错误需要处理'
+            elif link is None:
+                health = '插上 USB 或蓝牙配对即可开始'
+            elif st.get('audio') and st.get('haptics'):
+                health = '音频与触觉已就绪'
+            elif st.get('audio'):
+                health = '音频可用，触觉未就绪'
+            else:
+                health = '音频初始化中…'
+            _set_row_subtitle(
+                summary_row, f'{device_text} · {bat_text} · {health}')
         parts = []
         parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
         backend_name = st.get('audio_backend')

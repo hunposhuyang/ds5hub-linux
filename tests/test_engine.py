@@ -2118,7 +2118,7 @@ class EngineHardeningTests(unittest.TestCase):
                 fields = eng._speaker_fields()
                 self.assertEqual(fields['speaker_volume'], 70)
                 self.assertEqual(fields['headphone_volume'], 89)
-                self.assertEqual(fields['audio_control2'], 4)
+                self.assertEqual(fields['audio_control2'], 6)
                 self.assertEqual(fields['audio_control'], 3 << 4)
         eng.config.data['speaker_volume'] = 999
         eng.config.data['speaker_preamp'] = 99
