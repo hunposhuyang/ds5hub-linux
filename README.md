@@ -88,3 +88,15 @@ bash tools/build_release.sh     # 在 Ubuntu 22.04 基线一键构建 AppImage�
 
 - [PS5Haptics](https://github.com/QINYAN123/PS5Haptics)：Copyright (c) 2026 轻言black (GitHub: QINYAN123)，MIT 许可。`ds5/dsp.py` 派生自其 `haptic_dsp.py`，感谢其音频触觉 DSP 工作。
 - [DS5-USBIP](https://github.com/rhoquinn8217/DS5-USBIP)：Copyright (C) 2026 Ciprian Teodor Misaila，fork additions Copyright (C) 2026 rhoquinn8217，GPL-3.0-or-later。本项目仅参考其协议、参数与思路（如 `0x36` 音频流、45 kHz reservoir、Opus 参数、USB/IP 与 DualSense 描述符等），未复制源代码。
+
+## 路线图
+
+![DS5Hub Linux 路线图](assets/roadmap.png)
+
+> **下一站，更懂 DualSense。** 从“能用”到“好用”，再到为每款游戏量身定制——这是 DS5Hub Linux 接下来的方向。
+
+- 🎮 **DS5 调试支持升级**：让每一次连接、每一个按键与传感器都清晰可见。持续扩展 DualSense / DualSense Edge 的状态诊断与调试能力，覆盖更多灯效、传感器与异常场景，排障不再靠猜。
+- 🔊 **音频震动体验革新**：不止是“会震”，而是“震得对”。打磨更低的触觉延迟、更跟手的响应曲线与更宽动态范围，让枪声、脚步与引擎轰鸣都化作掌心真实的触感。
+- 🎯 **单游戏专属震动适配**：同一套震动，不该套用于所有游戏。为单款游戏提供第三方音频震动适配与专属配置，自动补偿输出与混音差异，开箱即得恰到好处的反馈。
+
+具体顺序与范围可能随反馈调整，欢迎在 [Issues](https://github.com/hunposhuyang/ds5hub-linux/issues) 中交流你的想法与需求。
