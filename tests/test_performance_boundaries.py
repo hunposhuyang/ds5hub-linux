@@ -1,4 +1,4 @@
-"""Performance and boundary tests for the DualSense Linux userspace stack.
+"""Performance and boundary tests for the DS5Hub Linux userspace stack.
 
 The suite is intentionally hardware-free: it uses unit-level fakes, loopback
 servers and deterministic numpy inputs.  It covers audio DSP hot-path bounds,

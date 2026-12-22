@@ -100,7 +100,7 @@ class PermissionStatusTests(unittest.TestCase):
         self.assertEqual(result['outdated'], [])
 
     def test_outdated_rule_and_sudoers_are_reported(self):
-        _write(self.rule, '# dualsense-linux-perms-rule-version=3\n')
+        _write(self.rule, '# ds5hub-linux-perms-rule-version=3\n')
         _write(self.sudoers, 'user ALL=(root) /bin/true\n')
         with mock.patch.object(diagnostics.os, 'access', return_value=True):
             result = self.status()
@@ -561,7 +561,7 @@ class CollectAndFormatTests(unittest.TestCase):
                            'outdated': ['udev 规则']},
         }
         text = diagnostics.format_details(report, summary)
-        self.assertIn('DualSense Linux 环境检查', text)
+        self.assertIn('DS5Hub Linux 环境检查', text)
         self.assertIn('驱动配置: 缺少 hid-playstation', text)
         self.assertIn('运行依赖: OK', text)
         self.assertIn('系统权限: 缺少 sudoers；过旧 udev 规则', text)

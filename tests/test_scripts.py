@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -353,6 +354,151 @@ class RelativeDs5PythonTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn('-m ds5.envcheck --mode source',
                           capture.read_text())
+
+
+class InstallerMigrationTests(unittest.TestCase):
+    def test_tar_installer_install_and_uninstall_clean_legacy_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dist = root / 'dist'
+            dist.mkdir()
+            apprun = dist / 'AppRun'
+            apprun.write_text('#!/bin/sh\n')
+            apprun.chmod(0o755)
+            shutil.copy2(ROOT / 'tools' / 'install.sh', dist / 'install.sh')
+            (dist / 'install.sh').chmod(0o755)
+            template = (ROOT / 'data' / 'applications' /
+                        'dev.hpsy.DS5Hub.desktop').read_text(encoding='utf-8')
+            (dist / 'dev.hpsy.DS5Hub.desktop').write_text(
+                template, encoding='utf-8')
+
+            home = root / 'home'
+            home.mkdir()
+            data = root / 'data'
+            legacy_entries = [
+                home / '.local' / 'bin' / 'dualsense-linux',
+                data / 'applications' / 'dev.hpsy.DualSense.desktop',
+                data / 'icons' / 'hicolor' / '256x256' / 'apps' /
+                'dev.hpsy.DualSense.png',
+                data / 'dualsense-linux' / 'app' / 'AppRun',
+            ]
+            for entry in legacy_entries:
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_text('legacy\n')
+
+            env = {
+                'HOME': str(home),
+                'XDG_DATA_HOME': str(data),
+                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                'LC_ALL': 'C',
+            }
+            proc = subprocess.run(
+                ['/bin/sh', str(dist / 'install.sh'), '--no-root'],
+                env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            new_launcher = home / '.local' / 'bin' / 'ds5hub-linux'
+            new_desktop = (
+                data / 'applications' / 'dev.hpsy.DS5Hub.desktop')
+            new_app = data / 'ds5hub-linux' / 'app' / 'AppRun'
+            self.assertTrue(new_launcher.is_file())
+            self.assertTrue(new_desktop.is_file())
+            self.assertTrue(new_app.is_file())
+            for entry in legacy_entries:
+                self.assertFalse(entry.exists(), entry)
+            self.assertFalse((data / 'dualsense-linux').exists())
+
+            proc = subprocess.run(
+                ['/bin/sh', str(dist / 'install.sh'),
+                 '--uninstall', '--no-root'],
+                env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(new_launcher.exists())
+            self.assertFalse(new_desktop.exists())
+            self.assertFalse((data / 'ds5hub-linux').exists())
+
+    def test_source_installer_uninstall_removes_new_and_legacy_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / 'home'
+            home.mkdir()
+            data = root / 'data'
+            bin_dir = root / 'bin'
+            entries = [
+                bin_dir / 'ds5hub-linux',
+                bin_dir / 'dualsense-linux',
+                data / 'applications' / 'dev.hpsy.DS5Hub.desktop',
+                data / 'applications' / 'dev.hpsy.DualSense.desktop',
+                data / 'icons' / 'hicolor' / '256x256' / 'apps' /
+                'dev.hpsy.DS5Hub.png',
+                data / 'icons' / 'hicolor' / '256x256' / 'apps' /
+                'dev.hpsy.DualSense.png',
+                data / 'dualsense-linux' / 'app' / 'AppRun',
+            ]
+            for entry in entries:
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_text('x\n')
+            env = {
+                'HOME': str(home),
+                'XDG_DATA_HOME': str(data),
+                'XDG_BIN_HOME': str(bin_dir),
+                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                'LC_ALL': 'C',
+            }
+            proc = subprocess.run(
+                ['/bin/sh', str(ROOT / 'tools' / 'install-source.sh'),
+                 '--uninstall', '--no-root'],
+                env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for entry in entries:
+                self.assertFalse(entry.exists(), entry)
+
+    def test_setup_root_remove_legacy_setup_cleans_old_paths(self):
+        script = ROOT / 'tools' / 'setup_root.sh'
+        text = script.read_text(encoding='utf-8')
+        self.assertGreaterEqual(text.count('remove_legacy_setup'), 3)
+        func = _shell_function(script, 'remove_legacy_setup')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            files = {
+                'LEGACY_MODULES_CONF': base / 'modules.conf',
+                'LEGACY_UDEV_RULE': base / 'rule.rules',
+                'LEGACY_PERMS_SCRIPT': base / 'perms.sh',
+                'LEGACY_HID_DRIVER_HELPER': base / 'hid-driver',
+                'LEGACY_SUDOERS_FILE': base / 'sudoers',
+                'LEGACY_SERVICE': base / 'old.service',
+            }
+            for path in files.values():
+                path.write_text('legacy\n')
+            state_dir = base / 'state'
+            state_dir.mkdir()
+            state_file = state_dir / 'permissions-state'
+            state_file.write_text('legacy\n')
+            fakebin = base / 'fakebin'
+            fakebin.mkdir()
+            systemctl = fakebin / 'systemctl'
+            systemctl.write_text('#!/bin/sh\nexit 0\n')
+            systemctl.chmod(0o755)
+            lines = ['#!/bin/sh', 'set -e']
+            for key, path in files.items():
+                lines.append(f'{key}={shlex.quote(str(path))}')
+            lines.extend([
+                f'LEGACY_STATE_DIR={shlex.quote(str(state_dir))}',
+                f'LEGACY_STATE_FILE={shlex.quote(str(state_file))}',
+                func,
+                'remove_legacy_setup',
+            ])
+            harness = base / 'harness.sh'
+            harness.write_text('\n'.join(lines) + '\n')
+            env = dict(os.environ)
+            env['PATH'] = f'{fakebin}:/usr/bin:/bin'
+            proc = subprocess.run(
+                ['/bin/sh', str(harness)], env=env,
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for path in files.values():
+                self.assertFalse(path.exists(), path)
+            self.assertFalse(state_file.exists())
+            self.assertFalse(state_dir.exists())
 
 
 class WorkflowRegressionTests(unittest.TestCase):

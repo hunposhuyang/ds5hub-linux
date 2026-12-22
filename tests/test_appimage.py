@@ -26,10 +26,10 @@ from ds5 import appimage  # noqa: E402
 DESKTOP_TEMPLATE = (
     '[Desktop Entry]\n'
     'Type=Application\n'
-    'Name=DualSense Linux\n'
+    'Name=DS5Hub Linux\n'
     'Comment=Test comment\n'
     'Exec=ds5ui\n'
-    'Icon=dev.hpsy.DualSense\n'
+    'Icon=dev.hpsy.DS5Hub\n'
     'Terminal=false\n'
     'Categories=Settings;HardwareSettings;\n'
 )
@@ -61,7 +61,7 @@ class AppImageTestCase(unittest.TestCase):
             'XDG_DATA_HOME': str(self.data_home),
             'XDG_CONFIG_HOME': str(self.config_home),
             'APPDIR': str(self.appdir),
-            'APPIMAGE': str(self.root / 'DualSense Linux.AppImage'),
+            'APPIMAGE': str(self.root / 'DS5Hub Linux.AppImage'),
             'DS5_APPIMAGE_RUNTIME': '1',
             'PATH': str(self.root / 'empty-bin'),
         }
@@ -80,12 +80,12 @@ class AppImageTestCase(unittest.TestCase):
     def _make_appdir(self, *, desktop=True, icons=True):
         self.appdir.mkdir(parents=True, exist_ok=True)
         if desktop:
-            self._write('AppDir/dev.hpsy.DualSense.desktop', DESKTOP_TEMPLATE)
+            self._write('AppDir/dev.hpsy.DS5Hub.desktop', DESKTOP_TEMPLATE)
         if icons:
             self._write('AppDir/usr/share/icons/hicolor/256x256/apps/'
-                        'dev.hpsy.DualSense.png', b'PNG-256')
+                        'dev.hpsy.DS5Hub.png', b'PNG-256')
             self._write('AppDir/usr/share/icons/hicolor/scalable/apps/'
-                        'dev.hpsy.DualSense.svg', '<svg/>')
+                        'dev.hpsy.DS5Hub.svg', '<svg/>')
 
     def _patch_env(self):
         patcher = mock.patch.dict(os.environ, self.env, clear=True)
@@ -135,7 +135,7 @@ class AppImageDetectionTests(AppImageTestCase):
         )
         self.assertFalse(appimage.is_appimage(env))
         self.assertFalse(appimage.integrate_desktop(env=env))
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
         self.assertFalse(desktop.exists())
         hint = appimage.manual_setup_hint(env)
         self.assertEqual(
@@ -153,7 +153,7 @@ class AppImageDetectionTests(AppImageTestCase):
         )
         self.assertFalse(appimage.is_appimage(env))
         self.assertFalse(appimage.integrate_desktop(env=env))
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
         self.assertFalse(desktop.exists())
         hint = appimage.manual_setup_hint(env)
         self.assertEqual(
@@ -176,14 +176,14 @@ class AppImageDetectionTests(AppImageTestCase):
         self.assertFalse(appimage.integrate_desktop(env=env))
         self.assertFalse(
             (self.data_home / 'applications' /
-             'dev.hpsy.DualSense.desktop').exists())
+             'dev.hpsy.DS5Hub.desktop').exists())
 
     def test_appdir_only_does_not_integrate_desktop(self):
         self._make_appdir()
         env = dict(self.env)
         env.pop('APPIMAGE')
         self.assertFalse(appimage.integrate_desktop(env=env))
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
         self.assertFalse(desktop.exists())
         self.assertFalse((self.data_home / 'icons').exists())
         with mock.patch.dict(os.environ, env, clear=True):
@@ -219,7 +219,7 @@ class AppImageDetectionTests(AppImageTestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             hint = appimage.manual_setup_hint()
         self.assertNotIn('./install.sh', hint)
-        self.assertNotIn('DualSense-Linux-<arch>', hint)
+        self.assertNotIn('DS5Hub-Linux-<arch>', hint)
         self.assertIn('setup_root.sh', hint)
         setup_script = shlex.split(hint)[-1]
         self.assertTrue(os.path.isfile(setup_script))
@@ -260,7 +260,7 @@ class AppImageDetectionTests(AppImageTestCase):
 
 
 class SudoRuntimeProbeTests(unittest.TestCase):
-    HELPER = '/usr/local/libexec/dualsense-linux-hid-driver'
+    HELPER = '/usr/local/libexec/ds5hub-linux-hid-driver'
 
     def test_sudo_list_allows_helper_parses_nopasswd_rules(self):
         output = (
@@ -369,7 +369,7 @@ class SetupRootPermissionTests(AppImageTestCase):
         source = self._hid_helper_source()
         source = source.replace('/sys/', str(sysroot) + '/')
         source = source.replace('[ "$(id -u)" -eq 0 ]', '[ 0 -eq 0 ]')
-        path = self.root / 'dualsense-linux-hid-driver-test'
+        path = self.root / 'ds5hub-linux-hid-driver-test'
         path.write_text(source, encoding='utf-8')
         path.chmod(0o755)
         return path
@@ -490,16 +490,16 @@ getent() { return 2; }
     def test_installs_strict_helper_sudoers_and_uninstall_removes_them(self):
         text = self._script()
         self.assertIn(
-            'HID_DRIVER_HELPER=/usr/local/libexec/dualsense-linux-hid-driver',
+            'HID_DRIVER_HELPER=/usr/local/libexec/ds5hub-linux-hid-driver',
             text)
         self.assertIn(
-            'SUDOERS_FILE=/etc/sudoers.d/dualsense-linux-hid-driver', text)
+            'SUDOERS_FILE=/etc/sudoers.d/ds5hub-linux-hid-driver', text)
         self.assertIn('helper_hid_tmp', text)
         self.assertIn('chown root:root "$helper_hid_tmp"', text)
         self.assertIn('chmod 755 "$helper_hid_tmp"', text)
         self.assertIn(
             '$TARGET_USER ALL=(root) NOPASSWD: '
-            '/usr/local/libexec/dualsense-linux-hid-driver *',
+            '/usr/local/libexec/ds5hub-linux-hid-driver *',
             text)
         # hid_generic is loaded and persisted for the bridge driver switch.
         self.assertIn('modprobe hid_generic', text)
@@ -517,8 +517,8 @@ getent() { return 2; }
         self.assertIn('"$SUDOERS_FILE"', text)
         # Root-owned read-only state marker for unreadable sudoers fallback.
         self.assertIn(
-            'STATE_FILE=/var/lib/dualsense-linux/permissions-state', text)
-        self.assertIn('STATE_DIR=/var/lib/dualsense-linux', text)
+            'STATE_FILE=/var/lib/ds5hub-linux/permissions-state', text)
+        self.assertIn('STATE_DIR=/var/lib/ds5hub-linux', text)
         self.assertIn('PERMISSIONS_STATE_VERSION=1', text)
         self.assertIn('FORMAT=$PERMISSIONS_STATE_VERSION', text)
         self.assertIn('UDEV_RULE_VERSION=4', text)
@@ -830,7 +830,7 @@ class DesktopIntegrationTests(AppImageTestCase):
             for call in run.call_args_list:
                 env = call.kwargs['env']
                 self.assertNotIn('LD_LIBRARY_PATH', env)
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
         self.assertTrue(desktop.is_file())
         mode = stat.S_IMODE(desktop.stat().st_mode)
         self.assertEqual(mode, 0o644)
@@ -841,8 +841,8 @@ class DesktopIntegrationTests(AppImageTestCase):
         expected_exec = 'Exec=' + appimage.desktop_exec_quote(
             os.path.abspath(appimage_path))
         self.assertEqual(exec_lines[0], expected_exec)
-        self.assertIn('Name=DualSense Linux\n', text)
-        self.assertIn('Icon=dev.hpsy.DualSense\n', text)
+        self.assertIn('Name=DS5Hub Linux\n', text)
+        self.assertIn('Icon=dev.hpsy.DS5Hub\n', text)
         self.assertIn('Categories=Settings;HardwareSettings;\n', text)
         self.assertNotIn('Exec=ds5ui', text)
         # Other template fields/lines preserved exactly.
@@ -850,10 +850,10 @@ class DesktopIntegrationTests(AppImageTestCase):
         # Icons copied.
         icons_root = self.data_home / 'icons' / 'hicolor'
         self.assertEqual(
-            (icons_root / '256x256/apps/dev.hpsy.DualSense.png').read_bytes(),
+            (icons_root / '256x256/apps/dev.hpsy.DS5Hub.png').read_bytes(),
             b'PNG-256')
         self.assertEqual(
-            (icons_root / 'scalable/apps/dev.hpsy.DualSense.svg').read_text(),
+            (icons_root / 'scalable/apps/dev.hpsy.DS5Hub.svg').read_text(),
             '<svg/>')
 
     def test_integrate_desktop_relative_appimage_becomes_absolute(self):
@@ -864,7 +864,7 @@ class DesktopIntegrationTests(AppImageTestCase):
         self.addCleanup(os.chdir, cwd)
         with mock.patch.dict(os.environ, self.env, clear=True):
             appimage.integrate_desktop()
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
         line = [l for l in desktop.read_text().splitlines()
                 if l.startswith('Exec=')][0]
         self.assertEqual(
@@ -876,8 +876,8 @@ class DesktopIntegrationTests(AppImageTestCase):
         self._make_appdir()
         with mock.patch.dict(os.environ, self.env, clear=True):
             self.assertTrue(appimage.integrate_desktop())
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
-        icon = self.data_home / 'icons/hicolor/256x256/apps/dev.hpsy.DualSense.png'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
+        icon = self.data_home / 'icons/hicolor/256x256/apps/dev.hpsy.DS5Hub.png'
         desktop_mtime = desktop.stat().st_mtime_ns
         icon_mtime = icon.stat().st_mtime_ns
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -886,23 +886,44 @@ class DesktopIntegrationTests(AppImageTestCase):
         self.assertEqual(icon.stat().st_mtime_ns, icon_mtime)
         # Change one icon: only that file is rewritten.
         self._write('AppDir/usr/share/icons/hicolor/256x256/apps/'
-                    'dev.hpsy.DualSense.png', b'PNG-NEW')
+                    'dev.hpsy.DS5Hub.png', b'PNG-NEW')
         with mock.patch.dict(os.environ, self.env, clear=True):
             self.assertTrue(appimage.integrate_desktop())
         self.assertEqual(icon.read_bytes(), b'PNG-NEW')
         self.assertNotEqual(icon.stat().st_mtime_ns, icon_mtime)
         self.assertEqual(desktop.stat().st_mtime_ns, desktop_mtime)
         other_icon = (self.data_home / 'icons/hicolor/scalable/apps/'
-                      'dev.hpsy.DualSense.svg')
+                      'dev.hpsy.DS5Hub.svg')
         self.assertEqual(other_icon.read_text(), '<svg/>')
+
+    def test_integrate_desktop_removes_legacy_dualsense_entries(self):
+        self._make_appdir()
+        legacy_desktop = self._write(
+            'data/applications/dev.hpsy.DualSense.desktop', DESKTOP_TEMPLATE)
+        legacy_png = self._write(
+            'data/icons/hicolor/256x256/apps/dev.hpsy.DualSense.png', b'OLD')
+        legacy_svg = self._write(
+            'data/icons/hicolor/scalable/apps/dev.hpsy.DualSense.svg',
+            '<svg/>')
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertTrue(appimage.integrate_desktop())
+        self.assertFalse(legacy_desktop.exists())
+        self.assertFalse(legacy_png.exists())
+        self.assertFalse(legacy_svg.exists())
+        self.assertTrue(
+            (self.data_home / 'applications' /
+             'dev.hpsy.DS5Hub.desktop').is_file())
+        self.assertTrue(
+            (self.data_home / 'icons/hicolor/256x256/apps' /
+             'dev.hpsy.DS5Hub.png').is_file())
 
     def test_integrate_accepts_usr_share_applications_template(self):
         self.appdir.mkdir(parents=True, exist_ok=True)
-        self._write('AppDir/usr/share/applications/dev.hpsy.DualSense.desktop',
+        self._write('AppDir/usr/share/applications/dev.hpsy.DS5Hub.desktop',
                     DESKTOP_TEMPLATE)
         with mock.patch.dict(os.environ, self.env, clear=True):
             self.assertTrue(appimage.integrate_desktop())
-        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DS5Hub.desktop'
         self.assertIn('Exec="', desktop.read_text())
 
     def test_missing_template_raises_file_not_found(self):
@@ -946,7 +967,7 @@ class DesktopIntegrationTests(AppImageTestCase):
 
     def test_shell_desktop_escape_matches_python(self):
         samples = [
-            '/home/u/plain/dualsense-linux',
+            '/home/u/plain/ds5hub-linux',
             '/tmp/a b/$x`y"z%w\\v.AppImage',
             '/home/o\'brien/"q"\\$`%`/bin',
         ]
@@ -1026,10 +1047,10 @@ class PermissionSetupTests(AppImageTestCase):
         prop = self.root / 'prop.rules'
         old.write_text('# old vhci rules only\n')
         new.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
-        v2.write_text('# dualsense-linux-perms-rule-version=2\n'
+        v2.write_text('# ds5hub-linux-perms-rule-version=2\n'
                       'LIBINPUT_IGNORE_DEVICE\n')
-        v3.write_text('# dualsense-linux-perms-rule-version=3\n')
-        prefix.write_text('# dualsense-linux-perms-rule-version=30\n')
+        v3.write_text('# ds5hub-linux-perms-rule-version=3\n')
+        prefix.write_text('# ds5hub-linux-perms-rule-version=30\n')
         prop.write_text('SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n')
         self.assertFalse(appimage.udev_rule_is_current(old))
         self.assertTrue(appimage.udev_rule_is_current(new))
@@ -1262,12 +1283,12 @@ class PermissionSetupTests(AppImageTestCase):
             marker = appimage.prompt_marker_path()
             self.assertEqual(
                 marker,
-                str(self.config_home / 'dualsense-linux' /
+                str(self.config_home / 'ds5hub-linux' /
                     '.appimage-system-setup-prompted'))
             self.assertEqual(
                 appimage.prompt_marker_path(
                     env={'HOME': str(self.home)}),
-                str(self.home / '.config' / 'dualsense-linux' /
+                str(self.home / '.config' / 'ds5hub-linux' /
                     '.appimage-system-setup-prompted'))
             with mock.patch.object(appimage, 'permission_setup_needed',
                                    return_value=True):
@@ -1297,7 +1318,7 @@ class PermissionSetupTests(AppImageTestCase):
             marker = appimage.first_run_marker_path()
             self.assertEqual(
                 marker,
-                str(self.config_home / 'dualsense-linux' /
+                str(self.config_home / 'ds5hub-linux' /
                     '.first-run-prompted'))
             self.assertFalse(appimage.first_run_prompted())
             with mock.patch.object(
@@ -1338,6 +1359,24 @@ class PermissionSetupTests(AppImageTestCase):
             self.assertTrue(appimage.first_run_prompted())
             self.assertFalse(appimage.should_show_first_run_prompt())
 
+    def test_old_dualsense_linux_config_markers_prevent_duplicate_first_run(self):
+        env = dict(self.env)
+        env.update({'APPIMAGE': str(self.root / 'DS5Hub Linux.AppImage'),
+                    'DISPLAY': ':0'})
+        legacy_dir = self.config_home / 'dualsense-linux'
+        legacy_dir.mkdir(parents=True)
+        prompt = legacy_dir / appimage.PROMPT_MARKER_NAME
+        prompt.write_bytes(appimage.PROMPT_MARKER_CONTENT)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(appimage.first_run_prompted())
+            self.assertFalse(appimage.should_show_first_run_prompt())
+        prompt.unlink()
+        (legacy_dir / appimage.FIRST_RUN_MARKER_NAME).write_bytes(
+            appimage.FIRST_RUN_MARKER_CONTENT)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(appimage.first_run_prompted())
+            self.assertFalse(appimage.should_show_first_run_prompt())
+
     def test_data_and_config_home_reject_unsafe_paths(self):
         bad_paths = [
             'relative/path',
@@ -1375,7 +1414,7 @@ class PermissionSetupTests(AppImageTestCase):
                 '/safe/default/home/.config')
             self.assertEqual(
                 appimage.prompt_marker_path(env),
-                '/safe/default/home/.config/dualsense-linux/'
+                '/safe/default/home/.config/ds5hub-linux/'
                 '.appimage-system-setup-prompted')
         self.assertTrue(os.path.isabs(appimage._default_home()))
 
@@ -1396,7 +1435,7 @@ class PermissionSetupTests(AppImageTestCase):
                 self.assertTrue(appimage.integrate_desktop())
         self.assertTrue(
             (fallback / '.local' / 'share' / 'applications' /
-             'dev.hpsy.DualSense.desktop').is_file())
+             'dev.hpsy.DS5Hub.desktop').is_file())
         self.assertTrue(
             (fallback / '.local' / 'share' / 'icons').is_dir())
 
@@ -1680,7 +1719,7 @@ class _TimeoutFakePopen(_FakePopen):
 
 class SetupRootTests(AppImageTestCase):
     def _make_script(self, content=b'#!/bin/sh\necho ok\n', mode=0o644):
-        script = (self.appdir / 'usr/share/dualsense-linux/tools/'
+        script = (self.appdir / 'usr/share/ds5hub-linux/tools/'
                   'setup_root.sh')
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_bytes(content)
@@ -2272,7 +2311,7 @@ class SetupRootTests(AppImageTestCase):
         reload_index = uninstall.index('systemctl daemon-reload')
         self.assertLess(disable_index, rm_index)
         self.assertLess(rm_index, reload_index)
-        self.assertIn('systemctl reset-failed dualsense-linux-perms.service',
+        self.assertIn('systemctl reset-failed ds5hub-linux-perms.service',
                       uninstall)
         self.assertLess(reload_index,
                         uninstall.index('systemctl reset-failed'))

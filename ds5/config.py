@@ -27,16 +27,29 @@ DEFAULTS = {
     'minimize_to_tray': False,
 }
 
-def _config_dir():
+APP_DIR_NAME = 'ds5hub-linux'
+LEGACY_DIR_NAME = 'dualsense-linux'
+
+
+def _config_base():
     raw = os.environ.get('XDG_CONFIG_HOME')
     if raw and isinstance(raw, str) and os.path.isabs(raw) and '..' not in raw:
         if not any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in raw):
-            return os.path.join(raw, 'dualsense-linux')
-    return os.path.join(os.path.expanduser('~/.config'), 'dualsense-linux')
+            return raw
+    return os.path.expanduser('~/.config')
+
+
+def _config_dir():
+    return os.path.join(_config_base(), APP_DIR_NAME)
+
+
+def _legacy_config_dir():
+    return os.path.join(_config_base(), LEGACY_DIR_NAME)
 
 
 CONFIG_DIR = _config_dir()
 CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.json')
+LEGACY_CONFIG_PATH = os.path.join(_legacy_config_dir(), 'config.json')
 
 
 def _reject_json_constant(value):
@@ -94,17 +107,37 @@ class Config:
         self.data = copy.deepcopy(DEFAULTS)
         self.load()
 
-    def load(self):
+    def _uses_default_path(self):
         try:
-            with open(self.path, encoding='utf-8') as f:
-                stored = json.load(f, parse_constant=_reject_json_constant)
+            return (os.path.abspath(self.path)
+                    == os.path.abspath(CONFIG_PATH))
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def load(self):
+        candidates = [self.path]
+        if not os.path.exists(self.path) and self._uses_default_path():
+            # Seamless upgrade from the old dualsense-linux config directory.
+            candidates.append(LEGACY_CONFIG_PATH)
+        for index, path in enumerate(candidates):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    stored = json.load(f, parse_constant=_reject_json_constant)
+            except (OSError, ValueError, RecursionError):
+                continue
             if isinstance(stored, dict):
                 with self.lock:
                     for k, v in stored.items():
                         if k in DEFAULTS:
                             self.data[k] = _sanitize_value(k, v)
-        except (OSError, ValueError, RecursionError):
-            pass
+                if index > 0:
+                    # Copy the legacy settings into the new location; keep the
+                    # old file as a read-only rollback backup.
+                    try:
+                        self.save()
+                    except OSError:
+                        pass
+            return
 
     def save(self):
         target = os.path.abspath(self.path)
@@ -112,7 +145,7 @@ class Config:
         os.makedirs(directory, exist_ok=True)
         with self.lock:
             fd, tmp = tempfile.mkstemp(
-                prefix='.dualsense-config-', suffix='.tmp', dir=directory)
+                prefix='.ds5hub-config-', suffix='.tmp', dir=directory)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
                     json.dump(self.data, f, ensure_ascii=False, indent=2,

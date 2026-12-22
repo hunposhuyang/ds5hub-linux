@@ -1,5 +1,5 @@
 #!/bin/sh
-# Root setup for DualSense Linux:
+# Root setup for DS5Hub Linux:
 #  * load vhci-hcd + hid-playstation (and persist via modules-load.d)
 #  * give the desktop user access to DualSense / DualSense Edge hidraw and
 #    evdev nodes (VID 054c, PIDs 0ce6 / 0df2) via udev uaccess ACLs
@@ -19,15 +19,25 @@ export LC_ALL
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-MODULES_CONF=/etc/modules-load.d/dualsense-linux.conf
-UDEV_RULE=/etc/udev/rules.d/60-dualsense-linux-perms.rules
-PERMS_SCRIPT=/usr/local/libexec/dualsense-linux-perms.sh
-HID_DRIVER_HELPER=/usr/local/libexec/dualsense-linux-hid-driver
-SUDOERS_FILE=/etc/sudoers.d/dualsense-linux-hid-driver
-SERVICE=/etc/systemd/system/dualsense-linux-perms.service
-STATE_DIR=/var/lib/dualsense-linux
-STATE_FILE=/var/lib/dualsense-linux/permissions-state
+MODULES_CONF=/etc/modules-load.d/ds5hub-linux.conf
+UDEV_RULE=/etc/udev/rules.d/60-ds5hub-linux-perms.rules
+PERMS_SCRIPT=/usr/local/libexec/ds5hub-linux-perms.sh
+HID_DRIVER_HELPER=/usr/local/libexec/ds5hub-linux-hid-driver
+SUDOERS_FILE=/etc/sudoers.d/ds5hub-linux-hid-driver
+SERVICE=/etc/systemd/system/ds5hub-linux-perms.service
+STATE_DIR=/var/lib/ds5hub-linux
+STATE_FILE=/var/lib/ds5hub-linux/permissions-state
 PERMISSIONS_STATE_VERSION=1
+# Paths installed by releases before the ds5hub-linux rename; cleaned up on
+# both install (upgrade) and uninstall so only one set of rules remains.
+LEGACY_MODULES_CONF=/etc/modules-load.d/dualsense-linux.conf
+LEGACY_UDEV_RULE=/etc/udev/rules.d/60-dualsense-linux-perms.rules
+LEGACY_PERMS_SCRIPT=/usr/local/libexec/dualsense-linux-perms.sh
+LEGACY_HID_DRIVER_HELPER=/usr/local/libexec/dualsense-linux-hid-driver
+LEGACY_SUDOERS_FILE=/etc/sudoers.d/dualsense-linux-hid-driver
+LEGACY_SERVICE=/etc/systemd/system/dualsense-linux-perms.service
+LEGACY_STATE_DIR=/var/lib/dualsense-linux
+LEGACY_STATE_FILE=/var/lib/dualsense-linux/permissions-state
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "setup_root.sh: must be run as root (e.g. sudo $0)" >&2
@@ -58,16 +68,30 @@ restore_legacy_hid_perms() {
     fi
 }
 
-uninstall() {
+remove_legacy_setup() {
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now dualsense-linux-perms.service >/dev/null 2>&1 || true
+    fi
+    rm -f "$LEGACY_SERVICE" "$LEGACY_UDEV_RULE" "$LEGACY_PERMS_SCRIPT" \
+        "$LEGACY_HID_DRIVER_HELPER" "$LEGACY_SUDOERS_FILE" \
+        "$LEGACY_MODULES_CONF" "$LEGACY_STATE_FILE"
+    rmdir "$LEGACY_STATE_DIR" 2>/dev/null || true
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed dualsense-linux-perms.service >/dev/null 2>&1 || true
+    fi
+}
+
+uninstall() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now ds5hub-linux-perms.service >/dev/null 2>&1 || true
     fi
     rm -f "$SERVICE" "$UDEV_RULE" "$PERMS_SCRIPT" "$HID_DRIVER_HELPER" \
         "$SUDOERS_FILE" "$MODULES_CONF" "$STATE_FILE"
     rmdir "$STATE_DIR" 2>/dev/null || true
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl reset-failed dualsense-linux-perms.service >/dev/null 2>&1 || true
+        systemctl reset-failed ds5hub-linux-perms.service >/dev/null 2>&1 || true
     fi
     # Return vhci sysfs attributes to their kernel default (root-only).
     for f in /sys/devices/platform/vhci_hcd.*/attach \
@@ -77,11 +101,12 @@ uninstall() {
         chmod 200 "$f" 2>/dev/null || true
     done
     restore_legacy_hid_perms
+    remove_legacy_setup
     run_udevadm udevadm control --reload-rules
     run_udevadm udevadm trigger --action=change --subsystem-match=hidraw
     run_udevadm udevadm trigger --action=change --subsystem-match=input
     run_udevadm udevadm settle
-    echo "DualSense Linux root setup removed."
+    echo "DS5Hub Linux root setup removed."
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
@@ -199,6 +224,7 @@ if ! modprobe hid_generic 2>/dev/null; then
          "蓝牙桥接需要 hid-generic 驱动切换物理手柄" >&2
 fi
 restore_legacy_hid_perms
+remove_legacy_setup
 
 if [ -L /usr/local/libexec ] \
         || { [ -e /usr/local/libexec ] && [ ! -d /usr/local/libexec ]; }; then
@@ -218,7 +244,7 @@ rm -f "$MODULES_CONF"
 printf 'vhci-hcd\nhid_playstation\nhid_generic\n' > "$MODULES_CONF"
 chmod 644 "$MODULES_CONF"
 
-helper_tmp="$(mktemp /usr/local/libexec/.dualsense-linux-perms.XXXXXX)"
+helper_tmp="$(mktemp /usr/local/libexec/.ds5hub-linux-perms.XXXXXX)"
 cat > "$helper_tmp" <<'EOS'
 #!/bin/sh
 # Make vhci-hcd attach/detach attributes writable by the configured desktop
@@ -267,12 +293,12 @@ sed -i "s/@TARGET_USER@/$TARGET_USER/" "$helper_tmp"
 chmod 755 "$helper_tmp"
 mv -f "$helper_tmp" "$PERMS_SCRIPT"
 
-helper_hid_tmp="$(mktemp /usr/local/libexec/.dualsense-linux-hid-driver.XXXXXX)"
+helper_hid_tmp="$(mktemp /usr/local/libexec/.ds5hub-linux-hid-driver.XXXXXX)"
 cat > "$helper_hid_tmp" <<'EOS'
 #!/bin/sh
 # Strict root helper: switch a Bluetooth DualSense between hid-generic and
 # hid-playstation. Global HID sysfs attributes are never exposed to users.
-# Usage: dualsense-linux-hid-driver switch <hid_id> generic|playstation
+# Usage: ds5hub-linux-hid-driver switch <hid_id> generic|playstation
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -284,7 +310,7 @@ DRIVERS_DIR=/sys/bus/hid/drivers
 IGNORE_PARAM=/sys/module/hid/parameters/ignore_special_drivers
 
 fail() {
-    printf '%s\n' "dualsense-linux-hid-driver: $*" >&2
+    printf '%s\n' "ds5hub-linux-hid-driver: $*" >&2
     exit 1
 }
 
@@ -366,7 +392,7 @@ unbound_generic=0
 restore_param() {
     if [ "$param_dirty" -eq 1 ]; then
         if ! printf '%s\n' "$original_param" > "$IGNORE_PARAM" 2>/dev/null; then
-            printf '%s\n' "dualsense-linux-hid-driver: failed to restore $IGNORE_PARAM" >&2
+            printf '%s\n' "ds5hub-linux-hid-driver: failed to restore $IGNORE_PARAM" >&2
             return 1
         fi
         param_dirty=0
@@ -379,7 +405,7 @@ rollback_playstation() {
         unbound_playstation=0
         if [ -e "$DRIVERS_DIR/playstation/bind" ]; then
             if ! printf '%s\n' "$hid_id" > "$DRIVERS_DIR/playstation/bind" 2>/dev/null; then
-                printf '%s\n' "dualsense-linux-hid-driver: failed to restore playstation driver" >&2
+                printf '%s\n' "ds5hub-linux-hid-driver: failed to restore playstation driver" >&2
                 return 1
             fi
         fi
@@ -392,7 +418,7 @@ rollback_generic() {
         unbound_generic=0
         if [ -e "$DRIVERS_DIR/hid-generic/bind" ]; then
             if ! printf '%s\n' "$hid_id" > "$DRIVERS_DIR/hid-generic/bind" 2>/dev/null; then
-                printf '%s\n' "dualsense-linux-hid-driver: failed to restore hid-generic driver" >&2
+                printf '%s\n' "ds5hub-linux-hid-driver: failed to restore hid-generic driver" >&2
                 return 1
             fi
         fi
@@ -458,14 +484,14 @@ mv -f "$helper_hid_tmp" "$HID_DRIVER_HELPER"
 mkdir -p /etc/udev/rules.d
 rm -f "$UDEV_RULE"
 cat > "$UDEV_RULE" <<'EOS'
-# dualsense-linux-perms-rule-version=4
+# ds5hub-linux-perms-rule-version=4
 # Reapply vhci/HID sysfs permissions when modules load or HID devices appear.
-ACTION=="add", SUBSYSTEM=="module", KERNEL=="vhci_hcd", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
-ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
-ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_playstation", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
-ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_generic", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
-ACTION=="add", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
-ACTION=="bind", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/dualsense-linux-perms.sh"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="vhci_hcd", RUN+="/usr/local/libexec/ds5hub-linux-perms.sh"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid", RUN+="/usr/local/libexec/ds5hub-linux-perms.sh"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_playstation", RUN+="/usr/local/libexec/ds5hub-linux-perms.sh"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_generic", RUN+="/usr/local/libexec/ds5hub-linux-perms.sh"
+ACTION=="add", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/ds5hub-linux-perms.sh"
+ACTION=="bind", SUBSYSTEM=="hid", RUN+="/usr/local/libexec/ds5hub-linux-perms.sh"
 # DualSense (054c:0ce6) and DualSense Edge (054c:0df2), USB and Bluetooth.
 # KERNELS matches the HID device name (0003/0005:054C:0CE6.* or ...0DF2.*)
 # in the parent chain of both /dev/hidraw* and /dev/input/event* nodes.
@@ -495,10 +521,10 @@ run_udevadm udevadm trigger --action=change --subsystem-match=input
 run_udevadm udevadm settle
 
 mkdir -p /etc/sudoers.d
-sudoers_tmp="$(mktemp /etc/sudoers.d/.dualsense-linux-hid-driver.XXXXXX)"
+sudoers_tmp="$(mktemp /etc/sudoers.d/.ds5hub-linux-hid-driver.XXXXXX)"
 cat > "$sudoers_tmp" <<EOS
 # Strict helper for switching the Bluetooth DualSense HID driver.
-$TARGET_USER ALL=(root) NOPASSWD: /usr/local/libexec/dualsense-linux-hid-driver *
+$TARGET_USER ALL=(root) NOPASSWD: /usr/local/libexec/ds5hub-linux-hid-driver *
 EOS
 chown root:root "$sudoers_tmp"
 chmod 440 "$sudoers_tmp"
@@ -529,8 +555,8 @@ WantedBy=multi-user.target
 EOS
     chmod 644 "$SERVICE"
     systemctl daemon-reload
-    systemctl enable dualsense-linux-perms.service
-    systemctl restart dualsense-linux-perms.service
+    systemctl enable ds5hub-linux-perms.service
+    systemctl restart ds5hub-linux-perms.service
 else
     echo "warning: systemd not detected; vhci permissions are applied now" \
          "and by udev on device/module events, but no boot service was installed." >&2

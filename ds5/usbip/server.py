@@ -373,7 +373,7 @@ class UsbipServer:
         self.device = device if device is not None else self._make_device(busid)
         if device is None:
             self.device.busid = busid
-            self.device.path = f"/sys/devices/platform/dualsense-linux/usb1/{busid}"
+            self.device.path = f"/sys/devices/platform/ds5hub-linux/usb1/{busid}"
 
         self._lifecycle_lock = threading.RLock()
         self._lifecycle_state = "init"  # init | running | stopped
@@ -418,7 +418,7 @@ class UsbipServer:
             for iface in parsed.interfaces
         )
         return UsbipDevice(
-            path=f"/sys/devices/platform/dualsense-linux/usb1/{busid}",
+            path=f"/sys/devices/platform/ds5hub-linux/usb1/{busid}",
             busid=busid,
             busnum=1,
             devnum=2,

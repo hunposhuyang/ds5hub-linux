@@ -177,14 +177,63 @@ class ConfigXDGTests(unittest.TestCase):
                             clear=False):
                         self.assertEqual(
                             config_mod._config_dir(),
-                            '/home/tester/.config/dualsense-linux')
+                            '/home/tester/.config/ds5hub-linux')
         with mock.patch.object(config_mod.os.path, 'expanduser') as expandume:
             with mock.patch.dict(
                     os.environ, {'XDG_CONFIG_HOME': '/custom/xdg'},
                     clear=False):
                 self.assertEqual(config_mod._config_dir(),
+                                 '/custom/xdg/ds5hub-linux')
+                self.assertEqual(config_mod._legacy_config_dir(),
                                  '/custom/xdg/dualsense-linux')
             expandume.assert_not_called()
+
+
+class ConfigMigrationTests(unittest.TestCase):
+    NEW_PATH = '/safe/config/ds5hub-linux/config.json'
+    OLD_PATH = '/safe/config/dualsense-linux/config.json'
+
+    def _load(self, *, new_exists, payload):
+        opened = []
+
+        def fake_open(path, *args, **kwargs):
+            opened.append((path, args, kwargs))
+            if not new_exists and path == self.NEW_PATH:
+                raise FileNotFoundError(path)
+            return mock.mock_open(read_data=payload)()
+
+        with mock.patch.object(config_mod, 'CONFIG_PATH', self.NEW_PATH), \
+                mock.patch.object(
+                    config_mod, 'LEGACY_CONFIG_PATH', self.OLD_PATH), \
+                mock.patch.object(
+                    config_mod.os.path, 'exists',
+                    side_effect=lambda p: new_exists if p == self.NEW_PATH
+                    else p == self.OLD_PATH), \
+                mock.patch('builtins.open', side_effect=fake_open), \
+                mock.patch.object(
+                    config_mod.Config, 'save') as save_mock:
+            cfg = Config(path=self.NEW_PATH)
+        return cfg, opened, save_mock
+
+    def test_legacy_config_is_migrated_when_new_config_is_missing(self):
+        payload = json.dumps({'speaker_volume': 42, 'mic_denoise': False,
+                              'unknown': 1})
+        cfg, opened, save_mock = self._load(
+            new_exists=False, payload=payload)
+        self.assertEqual(cfg.get('speaker_volume'), 42)
+        self.assertIs(cfg.get('mic_denoise'), False)
+        self.assertIn(self.OLD_PATH, [entry[0] for entry in opened])
+        self.assertEqual(opened[-1][0], self.OLD_PATH)
+        self.assertEqual(opened[-1][2], {'encoding': 'utf-8'})
+        save_mock.assert_called_once_with()
+
+    def test_existing_new_config_takes_precedence_over_legacy(self):
+        payload = json.dumps({'speaker_volume': 77})
+        cfg, opened, save_mock = self._load(
+            new_exists=True, payload=payload)
+        self.assertEqual(cfg.get('speaker_volume'), 77)
+        self.assertEqual([entry[0] for entry in opened], [self.NEW_PATH])
+        save_mock.assert_not_called()
 
 
 if __name__ == '__main__':

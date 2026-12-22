@@ -20,6 +20,10 @@ import numpy as np
 
 DS_VENDOR = 0x054C
 DS_PRODUCTS = (0x0CE6, 0x0DF2)
+APP_NAME = 'ds5hub-linux'
+# PipeWire/Pulse nodes created by releases before the rename; recognise them
+# when cleaning up stale virtual sinks after an upgrade.
+LEGACY_APP_NAME = 'dualsense-linux'
 
 PROC_ASOUND_CARDS = '/proc/asound/cards'
 SYS_SOUND = '/sys/class/sound'
@@ -1913,7 +1917,8 @@ def _pw_node_is_managed_null_sink(name, node_id, description=None,
     # as a raw PipeWire node.
     if props.get('pulse.module.id') or props.get('module.id'):
         return False
-    if str(props.get('application.name', '')).lower() == 'dualsense-linux':
+    if str(props.get('application.name', '')).lower() in (
+            APP_NAME, LEGACY_APP_NAME):
         return True
     safe_desc = _sanitize_virtual_sink_description(description)
     node_desc = str(props.get('node.description', ''))
@@ -2257,7 +2262,7 @@ def create_null_sink(name, description=None, channels=2, timeout=3.0,
     props = (
         '{ factory.name=support.null-audio-sink '
         f'node.name={name} '
-        'application.name=dualsense-linux '
+        f'application.name={APP_NAME} '
         'media.class=Audio/Sink '
         f'audio.position=[{position}]'
         f'{desc_part} '
@@ -2415,7 +2420,7 @@ class PwOut:
         return f'pw:{self.sink}'
 
     def _properties(self):
-        return f'application.name=dualsense-linux node.name={self.node_name}'
+        return f'application.name={APP_NAME} node.name={self.node_name}'
 
     def _pwcat_cmd(self):
         cmd = [
@@ -2443,7 +2448,7 @@ class PwOut:
         cmd += [
             f'--latency-msec={self.latency_ms}',
             f'--process-time-msec={max(1, self.latency_ms // 2)}',
-            '--client-name=dualsense-linux',
+            f'--client-name={APP_NAME}',
             f'--stream-name={self.node_name}',
         ]
         return cmd
@@ -2528,7 +2533,7 @@ class PwOut:
             if (props.get('node.name') == self.node_name
                     or props.get('media.name') == self.node_name):
                 exact.append(item)
-            elif props.get('application.name') == 'dualsense-linux':
+            elif props.get('application.name') == APP_NAME:
                 legacy.append(item)
         if exact:
             return exact[0]

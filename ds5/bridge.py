@@ -38,11 +38,11 @@ HID_DEVICES_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'devices'
 HIDRAW_CLASS_ROOT = SYSFS_ROOT / 'class' / 'hidraw'
 INPUT_CLASS_ROOT = SYSFS_ROOT / 'class' / 'input'
 DEV_ROOT = pathlib.Path('/dev')
-HID_DRIVER_HELPER = '/usr/local/libexec/dualsense-linux-hid-driver'
+HID_DRIVER_HELPER = '/usr/local/libexec/ds5hub-linux-hid-driver'
 HID_DRIVER_TIMEOUT = 10.0
-UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
+UDEV_RULE_PATH = '/etc/udev/rules.d/60-ds5hub-linux-perms.rules'
 UDEV_RULE_VERSION = 4
-UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
+UDEV_RULE_VERSION_MARKER = f'# ds5hub-linux-perms-rule-version={UDEV_RULE_VERSION}'
 INPUT_READY_TIMEOUT = 2.0
 INPUT_READY_POLL_INTERVAL = 0.05
 DRIVER_PLAYSTATION = 'playstation'

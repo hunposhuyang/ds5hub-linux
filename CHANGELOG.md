@@ -4,10 +4,15 @@
 
 ## [Unreleased]
 
+### 变更
+
+- 项目更名为 **DS5Hub Linux**：仓库、目录、Launcher、发布产物（`DS5Hub-Linux-<version>-<arch>`）、配置目录（`~/.config/ds5hub-linux`）、桌面入口（`dev.hpsy.DS5Hub`）与系统权限路径统一改用 `ds5hub-linux`。
+- 兼容迁移：首次启动自动从旧 `~/.config/dualsense-linux/config.json` 复制配置；安装、卸载与 `setup_root.sh` 会清理旧 `dualsense-linux` 的启动器、桌面入口、图标与 udev/sudoers/service 等系统文件。
+
 ### 构建与测试
 
 - 将 ISO pacing 韵律测试改为确定性的服务端调度时间断言，避免高负载 CI 下的墙钟竞态。
-- 将 `CHANGELOG.md` 纳入 AppImage / tar.gz 的 `usr/share/doc/dualsense-linux/` 文档目录，修复发布包内 README 的相对链接。
+- 将 `CHANGELOG.md` 纳入 AppImage / tar.gz 的 `usr/share/doc/ds5hub-linux/` 文档目录，修复发布包内 README 的相对链接。
 
 ## [0.2.0] - 2026-12-22
 

@@ -1016,7 +1016,7 @@ class HidDriverHelperInvocationTests(unittest.TestCase):
         args, kwargs = run.call_args
         self.assertEqual(
             args[0],
-            ['sudo', '-n', '/usr/local/libexec/dualsense-linux-hid-driver',
+            ['sudo', '-n', '/usr/local/libexec/ds5hub-linux-hid-driver',
              'switch', self.HID_ID, 'generic'])
         self.assertTrue(kwargs['text'])
         self.assertEqual(kwargs['timeout'], bridge_module.HID_DRIVER_TIMEOUT)
@@ -1024,7 +1024,7 @@ class HidDriverHelperInvocationTests(unittest.TestCase):
     def test_nonzero_exit_reports_stderr_and_setup_root_hint(self):
         proc = SimpleNamespace(
             returncode=1, stdout='',
-            stderr='dualsense-linux-hid-driver: must be run as root\n')
+            stderr='ds5hub-linux-hid-driver: must be run as root\n')
         with mock.patch('ds5.bridge.subprocess.run', return_value=proc):
             with self.assertRaises(RuntimeError) as ctx:
                 bridge_module._run_hid_driver_helper(self.HID_ID, 'generic')
@@ -1035,7 +1035,7 @@ class HidDriverHelperInvocationTests(unittest.TestCase):
     def test_missing_hid_generic_driver_reports_module_and_setup_hint(self):
         proc = SimpleNamespace(
             returncode=1, stdout='',
-            stderr=('dualsense-linux-hid-driver: hid-generic driver directory '
+            stderr=('ds5hub-linux-hid-driver: hid-generic driver directory '
                     'not found: /sys/bus/hid/drivers/hid-generic (module '
                     'hid_generic not loaded; load it with: modprobe '
                     'hid_generic, then rerun setup_root.sh)\n'))

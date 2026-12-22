@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DualSense Linux benchmark / real-world scenario test harness.
+"""DS5Hub Linux benchmark / real-world scenario test harness.
 
 本脚本用于在不修改系统配置、权限和音频状态的前提下，测量 ds5 包的关键延迟、
 吞吐、内存稳定性和协议边界，并在检测到真实 DualSense 时执行安全的只读/无损
@@ -4114,7 +4114,7 @@ def print_report(report: Dict[str, Any], args: argparse.Namespace) -> None:
     env = report.get("environment", {})
     imp = report.get("import_metrics", {})
     print("=" * 88)
-    print(f"DualSense Linux Benchmark v{TOOL_VERSION}")
+    print(f"DS5Hub Linux Benchmark v{TOOL_VERSION}")
     print(
         f"mode={args.mode} duration={args.duration}s blocks={args.blocks} "
         f"strict={bool(args.strict)} hardware_actuate={bool(args.hardware_actuate)}"
@@ -4222,7 +4222,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ds5_benchmark.py",
         description=(
-            "DualSense Linux benchmark / scenario test harness. "
+            "DS5Hub Linux benchmark / scenario test harness. "
             "模拟测试可在无硬件环境运行；真实硬件仅做安全交互，默认不震动/不播音。"
         ),
     )

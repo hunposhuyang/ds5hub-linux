@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a self-contained AppDir (and optionally an AppImage) for DualSense Linux.
+# Build a self-contained AppDir (and optionally an AppImage) for DS5Hub Linux.
 # After generating the AppDir the script runs runtime/library/tool self-checks
 # and a glibc symbol-version baseline scan before reporting success.
 #
@@ -13,8 +13,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && p
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 BUILD_DIR="$REPO_ROOT/build"
 APP_DIR="$BUILD_DIR/AppDir"
-APP_DATA_ROOT="$APP_DIR/usr/share/dualsense-linux"
-AUDIO_TOOLS_EXEC_DIR="$APP_DIR/usr/libexec/dualsense-linux/audio-tools"
+APP_DATA_ROOT="$APP_DIR/usr/share/ds5hub-linux"
+AUDIO_TOOLS_EXEC_DIR="$APP_DIR/usr/libexec/ds5hub-linux/audio-tools"
 VERSION_FILE="$REPO_ROOT/VERSION"
 BASELINE_GLIBC="2.35"
 
@@ -38,7 +38,7 @@ usage() {
   DS5_ALLOW_NON_BASELINE_PYTHON
                         设为 1 时允许在发布/基线模式下显式覆盖 Python 3.10 检查（仍强制 glibc 基线）
 
-默认输出: build/DualSense-Linux-<version>-<arch>.AppImage
+默认输出: build/DS5Hub-Linux-<version>-<arch>.AppImage
           （<arch> 由 uname -m 映射为 x86_64 或 aarch64）
 
 注意: 本脚本不会自动下载或安装任何外部依赖/工具；缺少工具或包时会给出提示并退出。
@@ -146,7 +146,7 @@ case "$RAW_ARCH" in
 esac
 BUILD_VERSION="$(resolve_version)"
 if [ -z "$OUTPUT" ]; then
-    OUTPUT="$BUILD_DIR/DualSense-Linux-${BUILD_VERSION}-${APP_ARCH}.AppImage"
+    OUTPUT="$BUILD_DIR/DS5Hub-Linux-${BUILD_VERSION}-${APP_ARCH}.AppImage"
 fi
 
 # ---------------------------------------------------------------------------
@@ -618,10 +618,10 @@ for d in "${LOADERS_CANDIDATES[@]}"; do
 done
 
 # Desktop file and icon
-DESKTOP_SRC="$REPO_ROOT/data/applications/dev.hpsy.DualSense.desktop"
-ICON_SRC="$REPO_ROOT/data/icons/hicolor/256x256/apps/dev.hpsy.DualSense.png"
+DESKTOP_SRC="$REPO_ROOT/data/applications/dev.hpsy.DS5Hub.desktop"
+ICON_SRC="$REPO_ROOT/data/icons/hicolor/256x256/apps/dev.hpsy.DS5Hub.png"
 if [ ! -f "$ICON_SRC" ]; then
-    ICON_SRC="$(find "$REPO_ROOT/data/icons/hicolor" -type f -name 'dev.hpsy.DualSense.png' 2>/dev/null | sort | tail -n 1 || true)"
+    ICON_SRC="$(find "$REPO_ROOT/data/icons/hicolor" -type f -name 'dev.hpsy.DS5Hub.png' 2>/dev/null | sort | tail -n 1 || true)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -633,8 +633,8 @@ add_fatal() { FATAL_ERRORS+=("$1"); }
 for d in "$REPO_ROOT/ds5" "$REPO_ROOT/ui" "$REPO_ROOT/data"; do
     [ -d "$d" ] || add_fatal "仓库缺少目录: ${d#$REPO_ROOT/}"
 done
-[ -f "$DESKTOP_SRC" ] || add_fatal "仓库缺少桌面文件: data/applications/dev.hpsy.DualSense.desktop（请确认在完整仓库中运行）"
-[ -n "$ICON_SRC" ] && [ -f "$ICON_SRC" ] || add_fatal "仓库缺少图标: data/icons/hicolor/.../dev.hpsy.DualSense.png"
+[ -f "$DESKTOP_SRC" ] || add_fatal "仓库缺少桌面文件: data/applications/dev.hpsy.DS5Hub.desktop（请确认在完整仓库中运行）"
+[ -n "$ICON_SRC" ] && [ -f "$ICON_SRC" ] || add_fatal "仓库缺少图标: data/icons/hicolor/.../dev.hpsy.DS5Hub.png"
 
 if [ -z "$GI_SRC" ]; then
     add_fatal "未找到 Python 模块 gi（PyGObject）。安装示例: Arch: sudo pacman -S python-gobject; Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1; Fedora: sudo dnf install python3-gobject gtk4 libadwaita"
@@ -751,7 +751,7 @@ info "scipy:  $SCIPY_SRC"
 rm -rf -- "$APP_DIR"
 mkdir -p -- "$APP_DIR/usr/bin" "$PYTHON_LIB_DST/site-packages" \
     "$APP_DIR/usr/lib/girepository-1.0" "$APP_DIR/usr/share/applications" \
-    "$APP_DIR/usr/share/icons" "$APP_DIR/usr/share/doc/dualsense-linux" \
+    "$APP_DIR/usr/share/icons" "$APP_DIR/usr/share/doc/ds5hub-linux" \
     "$APP_DATA_ROOT" "$AUDIO_TOOLS_EXEC_DIR"
 
 # Bundle PipeWire client modules, SPA plugins and configuration.
@@ -774,7 +774,7 @@ fi
     tar --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
         --exclude='.mimosa' --exclude='.git' --exclude='.venv' --exclude='build' \
         -cf - ds5 ui data
-) | tar -C "$APP_DIR/usr/share/dualsense-linux" -xf -
+) | tar -C "$APP_DIR/usr/share/ds5hub-linux" -xf -
 find "$APP_DATA_ROOT" \( -name '__pycache__' -o -name '.mimosa' -o -name '.git' -o -name '.venv' \) \
     -prune -exec rm -rf -- {} +
 find "$APP_DATA_ROOT" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
@@ -786,7 +786,7 @@ if [ -f "$REPO_ROOT/tools/setup_root.sh" ]; then
 fi
 
 # Version, build metadata and documentation (tolerant of missing optional docs)
-DOCS_DIR="$APP_DIR/usr/share/doc/dualsense-linux"
+DOCS_DIR="$APP_DIR/usr/share/doc/ds5hub-linux"
 printf '%s\n' "$BUILD_VERSION" > "$APP_DIR/VERSION"
 printf '%s\n' "$BUILD_VERSION" > "$APP_DATA_ROOT/VERSION"
 printf '%s\n' "$BUILD_VERSION" > "$DOCS_DIR/VERSION"
@@ -825,9 +825,9 @@ for desktop_dest in "$APP_DIR/usr/share/applications/$DESKTOP_NAME" "$APP_DIR/$D
 done
 
 cp -a -- "$REPO_ROOT/data/icons/hicolor" "$APP_DIR/usr/share/icons/hicolor"
-cp -- "$ICON_SRC" "$APP_DIR/dev.hpsy.DualSense.png"
-chmod 644 -- "$APP_DIR/dev.hpsy.DualSense.png"
-ln -s -- dev.hpsy.DualSense.png "$APP_DIR/.DirIcon"
+cp -- "$ICON_SRC" "$APP_DIR/dev.hpsy.DS5Hub.png"
+chmod 644 -- "$APP_DIR/dev.hpsy.DS5Hub.png"
+ln -s -- dev.hpsy.DS5Hub.png "$APP_DIR/.DirIcon"
 
 if [ -d /usr/share/icons/Adwaita ]; then
     cp -a -- /usr/share/icons/Adwaita "$APP_DIR/usr/share/icons/Adwaita"
@@ -856,7 +856,7 @@ for tool in "${AUDIO_TOOLS_PACKAGED[@]}"; do
     chmod 755 -- "$target"
     {
         printf '%s\n' '#!/bin/sh'
-        printf '%s\n' '# Bundled audio CLI launcher for DualSense Linux.'
+        printf '%s\n' '# Bundled audio CLI launcher for DS5Hub Linux.'
         printf '%s\n' '# Locates the AppDir from this script and restores bundled library lookup'
         printf '%s\n' '# even when the parent cleared LD_LIBRARY_PATH (ds5.audio.host_env).'
         printf '%s\n' 'set -eu'
@@ -877,7 +877,7 @@ for tool in "${AUDIO_TOOLS_PACKAGED[@]}"; do
         printf '%s\n' '    export PIPEWIRE_CONFIG_DIR="$APPDIR/usr/share/pipewire"'
         printf '%s\n' 'fi'
         printf '%s\n' 'export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
-        printf 'exec "$APPDIR/usr/libexec/dualsense-linux/audio-tools/%s" "$@"\n' "$tool"
+        printf 'exec "$APPDIR/usr/libexec/ds5hub-linux/audio-tools/%s" "$@"\n' "$tool"
     } > "$wrapper"
     chmod 755 -- "$wrapper"
 done
@@ -1194,7 +1194,7 @@ if [ -d "$HERE/usr/share/pipewire" ]; then
     export PIPEWIRE_CONFIG_DIR="$HERE/usr/share/pipewire"
 fi
 export PYTHONHOME="$HERE/usr"
-export PYTHONPATH="$HERE/usr/share/dualsense-linux:$HERE/usr/__PLATLIBDIR__/python__PY_VER__/site-packages"
+export PYTHONPATH="$HERE/usr/share/ds5hub-linux:$HERE/usr/__PLATLIBDIR__/python__PY_VER__/site-packages"
 export PYTHONDONTWRITEBYTECODE=1
 # Python >= 3.11 honours PYTHONSAFEPATH; older versions ignore it.
 export PYTHONSAFEPATH=1
@@ -1210,7 +1210,7 @@ unset GTK_PATH GTK_MODULES GTK_DATA_PREFIX GTK_EXE_PREFIX \
 if [ "$#" -gt 0 ]; then
     case "$1" in
         --version)
-            printf 'DualSense Linux %s\n' '__BUILD_VERSION__'
+            printf 'DS5Hub Linux %s\n' '__BUILD_VERSION__'
             exit 0
             ;;
         --check)
@@ -1265,10 +1265,10 @@ if [ -f "$CACHE_SRC" ]; then
     }
     if command -v mktemp >/dev/null 2>&1; then
         if runtime_dir_ok "${XDG_RUNTIME_DIR:-}"; then
-            CACHE_TMP="$(umask 077; mktemp "$XDG_RUNTIME_DIR/dualsense-linux-pixbuf.XXXXXX" 2>/dev/null || true)"
+            CACHE_TMP="$(umask 077; mktemp "$XDG_RUNTIME_DIR/ds5hub-linux-pixbuf.XXXXXX" 2>/dev/null || true)"
             if [ -n "$CACHE_TMP" ] && render_cache "$CACHE_TMP"; then
-                if mv -f "$CACHE_TMP" "$XDG_RUNTIME_DIR/dualsense-linux-pixbuf.cache" 2>/dev/null; then
-                    export GDK_PIXBUF_MODULE_FILE="$XDG_RUNTIME_DIR/dualsense-linux-pixbuf.cache"
+                if mv -f "$CACHE_TMP" "$XDG_RUNTIME_DIR/ds5hub-linux-pixbuf.cache" 2>/dev/null; then
+                    export GDK_PIXBUF_MODULE_FILE="$XDG_RUNTIME_DIR/ds5hub-linux-pixbuf.cache"
                     CACHE_READY=1
                 else
                     rm -f "$CACHE_TMP" 2>/dev/null || true
@@ -1279,12 +1279,12 @@ if [ -f "$CACHE_SRC" ]; then
         fi
         if [ "$CACHE_READY" -eq 0 ]; then
             CACHE_BASE="${TMPDIR:-/tmp}"
-            CACHE_DIR="$CACHE_BASE/dualsense-linux-pixbuf-$(id -u)"
+            CACHE_DIR="$CACHE_BASE/ds5hub-linux-pixbuf-$(id -u)"
             if [ ! -e "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
                 (umask 077; mkdir -- "$CACHE_DIR" 2>/dev/null) || true
             fi
             if runtime_dir_ok "$CACHE_DIR"; then
-                CACHE_TMP="$(umask 077; mktemp "$CACHE_DIR/.dualsense-linux-pixbuf.XXXXXX" 2>/dev/null || true)"
+                CACHE_TMP="$(umask 077; mktemp "$CACHE_DIR/.ds5hub-linux-pixbuf.XXXXXX" 2>/dev/null || true)"
                 if [ -n "$CACHE_TMP" ] && render_cache "$CACHE_TMP"; then
                     if mv -f "$CACHE_TMP" "$CACHE_DIR/loaders.cache" 2>/dev/null; then
                         export GDK_PIXBUF_MODULE_FILE="$CACHE_DIR/loaders.cache"
@@ -1318,9 +1318,9 @@ chmod 755 -- "$APP_DIR/AppRun"
 [ -x "$APP_DIR/usr/bin/python$PY_VER" ] || die "Python 可执行文件缺失"
 [ -f "$PYTHON_LIB_DST/os.py" ] || die "Python 标准库未复制完整"
 [ -f "$APP_DATA_ROOT/ui/app.py" ] || die "应用代码未复制完整"
-[ -f "$APP_DIR/dev.hpsy.DualSense.png" ] || die "根目录图标缺失"
-[ -f "$APP_DATA_ROOT/VERSION" ] || die "缺少 usr/share/dualsense-linux/VERSION"
-[ -f "$APP_DATA_ROOT/build-info" ] || die "缺少 usr/share/dualsense-linux/build-info"
+[ -f "$APP_DIR/dev.hpsy.DS5Hub.png" ] || die "根目录图标缺失"
+[ -f "$APP_DATA_ROOT/VERSION" ] || die "缺少 usr/share/ds5hub-linux/VERSION"
+[ -f "$APP_DATA_ROOT/build-info" ] || die "缺少 usr/share/ds5hub-linux/build-info"
 [ "$(<"$APP_DATA_ROOT/VERSION")" = "$BUILD_VERSION" ] || die "AppDir VERSION 内容不匹配: $BUILD_VERSION"
 [ "$(<"$APP_DIR/VERSION")" = "$BUILD_VERSION" ] || die "根目录 VERSION 内容不匹配: $BUILD_VERSION"
 grep -Fqx "VERSION=$BUILD_VERSION" "$APP_DATA_ROOT/build-info" || die "build-info 缺少 VERSION=$BUILD_VERSION"
@@ -1381,7 +1381,7 @@ if ! (
     export XDG_DATA_DIRS="$APP_DIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     export DS5_LIB_DIR="$APP_DIR/usr/lib"
     export PYTHONHOME="$APP_DIR/usr"
-    export PYTHONPATH="$APP_DIR/usr/share/dualsense-linux:$PYTHON_LIB_DST/site-packages"
+    export PYTHONPATH="$APP_DIR/usr/share/ds5hub-linux:$PYTHON_LIB_DST/site-packages"
     export PYTHONDONTWRITEBYTECODE=1
     export PYTHONSAFEPATH=1
 
@@ -1497,7 +1497,7 @@ if 'png' not in format_names:
     raise SystemExit('运行时自检失败: GdkPixbuf 未报告 png 格式，已加载格式: '
                      + ', '.join(sorted(format_names)))
 
-png_path = os.path.join(app_dir, 'dev.hpsy.DualSense.png')
+png_path = os.path.join(app_dir, 'dev.hpsy.DS5Hub.png')
 if not os.path.isfile(png_path):
     raise SystemExit('运行时自检失败: 缺少 PNG 图标: ' + png_path)
 try:
@@ -1589,8 +1589,8 @@ done
 info "PipeWire 客户端包装器版本自检通过（pw-dump / pw-cli）"
 
 VERSION_OUT="$("$APP_DIR/AppRun" --version)" || die "AppRun --version 执行失败"
-if [ "$VERSION_OUT" != "DualSense Linux $BUILD_VERSION" ]; then
-    die "AppRun --version 输出不匹配: 期望 'DualSense Linux $BUILD_VERSION'，实际 '$VERSION_OUT'"
+if [ "$VERSION_OUT" != "DS5Hub Linux $BUILD_VERSION" ]; then
+    die "AppRun --version 输出不匹配: 期望 'DS5Hub Linux $BUILD_VERSION'，实际 '$VERSION_OUT'"
 fi
 info "AppRun --version 自检通过: $VERSION_OUT"
 

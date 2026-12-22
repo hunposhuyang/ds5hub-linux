@@ -16,7 +16,7 @@ Per side (left/right game audio):
 # https://github.com/QINYAN123/PS5Haptics
 # Copyright (c) 2026 轻言black (GitHub: QINYAN123)
 # Licensed under the MIT License; see LICENSES/PS5Haptics-MIT.txt.
-# Modifications for DualSense Linux copyright (c) 2026 hunposhuyang (MIT).
+# Modifications for DS5Hub Linux copyright (c) 2026 hunposhuyang (MIT).
 import collections
 import math
 import numpy as np

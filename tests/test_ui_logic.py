@@ -647,7 +647,7 @@ class AppDialogFallbackTests(FakeGILayer):
             self.assertFalse(app._maybe_show_first_run_prompt())
         dialog = app._setup_dialog
         self.assertIsNotNone(dialog)
-        self.assertEqual(dialog.kwargs['text'], '欢迎使用 DualSense Linux')
+        self.assertEqual(dialog.kwargs['text'], '欢迎使用 DS5Hub Linux')
         self.assertIn('配置', dialog.kwargs['secondary_text'])
         self.assertIn('感叹号', dialog.kwargs['secondary_text'])
         self.assertNotIn('可以直接连接', dialog.kwargs['secondary_text'])

@@ -156,9 +156,9 @@ class BuildAppImageSelectionAndBaselineTests(unittest.TestCase):
     def test_apprun_fallback_pixbuf_cache_is_private_reusable_and_valid_sh(self):
         text = SCRIPT.read_text(encoding='utf-8')
         self.assertNotIn(
-            'mktemp "${TMPDIR:-/tmp}/dualsense-linux-pixbuf.XXXXXX"', text)
+            'mktemp "${TMPDIR:-/tmp}/ds5hub-linux-pixbuf.XXXXXX"', text)
         self.assertIn(
-            'CACHE_DIR="$CACHE_BASE/dualsense-linux-pixbuf-$(id -u)"', text)
+            'CACHE_DIR="$CACHE_BASE/ds5hub-linux-pixbuf-$(id -u)"', text)
         self.assertIn('"$CACHE_DIR/loaders.cache"', text)
         marker = 'cat > "$APP_DIR/AppRun" <<\'APPRUN_EOF\'\n'
         start = text.index(marker) + len(marker)

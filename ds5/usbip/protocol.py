@@ -71,7 +71,7 @@ DEFAULT_INTERFACES: tuple[UsbipInterface, ...] = (
 class UsbipDevice:
     """One exported device entry (usbip_usb_device)."""
 
-    path: str = "/sys/devices/platform/dualsense-linux/usb1/1-1"
+    path: str = "/sys/devices/platform/ds5hub-linux/usb1/1-1"
     busid: str = "1-1"
     busnum: int = 1
     devnum: int = 2

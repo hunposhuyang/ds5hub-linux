@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-shot release build for DualSense Linux on the Ubuntu 22.04 baseline
+# One-shot release build for DS5Hub Linux on the Ubuntu 22.04 baseline
 # (glibc 2.35, Python 3.10).  Forces the glibc baseline check, builds the
 # self-contained AppImage and tar.gz (or only AppDir + tar.gz with
 # --appdir-only), verifies artifacts and writes build/SHA256SUMS.
@@ -50,8 +50,8 @@ usage() {
 用法: tools/build_release.sh [--tag <tag>] [--allow-untagged] [--appdir-only]
 
 在 Ubuntu 22.04 基线环境（glibc 2.35，Python 3.10）中一键构建发布产物:
-  build/DualSense-Linux-<version>-<arch>.AppImage
-  build/DualSense-Linux-<version>-<arch>.tar.gz
+  build/DS5Hub-Linux-<version>-<arch>.AppImage
+  build/DS5Hub-Linux-<version>-<arch>.tar.gz
   build/SHA256SUMS
 并强制启用 glibc 基线检查（DS5_ENFORCE_BASELINE=1）。
 
@@ -164,7 +164,7 @@ fi
 [ -f "$SCRIPT_DIR/build_appimage.sh" ] || die "缺少构建脚本: $SCRIPT_DIR/build_appimage.sh"
 [ -f "$SCRIPT_DIR/build_tarball.sh" ] || die "缺少构建脚本: $SCRIPT_DIR/build_tarball.sh"
 
-ARTIFACT_BASE="DualSense-Linux-${BUILD_VERSION}-${APP_ARCH}"
+ARTIFACT_BASE="DS5Hub-Linux-${BUILD_VERSION}-${APP_ARCH}"
 APPIMAGE_PATH="$BUILD_DIR/${ARTIFACT_BASE}.AppImage"
 TARBALL_PATH="$BUILD_DIR/${ARTIFACT_BASE}.tar.gz"
 SUMS_PATH="$BUILD_DIR/SHA256SUMS"

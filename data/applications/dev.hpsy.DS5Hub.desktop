@@ -1,15 +1,15 @@
 [Desktop Entry]
 Type=Application
-Name=DualSense Linux
-Name[zh_CN]=DualSense 控制面板
+Name=DS5Hub Linux
+Name[zh_CN]=DS5Hub 控制面板
 GenericName=Controller Control Panel
 GenericName[zh_CN]=手柄控制面板
 Comment=DualSense controller control panel with audio, haptics and Bluetooth bridge
 Comment[zh_CN]=DualSense 手柄控制面板，支持音频、触觉与蓝牙桥接
 Exec=ds5ui
-Icon=dev.hpsy.DualSense
+Icon=dev.hpsy.DS5Hub
 Terminal=false
 Categories=Settings;HardwareSettings;
 Keywords=DualSense;PlayStation;Controller;Gamepad;Audio;Haptics;
 StartupNotify=true
-StartupWMClass=dev.hpsy.DualSense
+StartupWMClass=dev.hpsy.DS5Hub

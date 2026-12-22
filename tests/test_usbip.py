@@ -799,7 +799,7 @@ class ServerTests(UsbipTestBase):
         self.assertEqual(status, 0)
         self.assertEqual(len(devices), 1)
         device = devices[0]
-        self.assertEqual(device.path, f"/sys/devices/platform/dualsense-linux/usb1/1-1")
+        self.assertEqual(device.path, f"/sys/devices/platform/ds5hub-linux/usb1/1-1")
         self.assertEqual(device.busid, "1-1")
         self.assertEqual(device.busnum, 1)
         self.assertEqual(device.devnum, 2)

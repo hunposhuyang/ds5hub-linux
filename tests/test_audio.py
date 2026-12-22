@@ -1327,10 +1327,16 @@ class NullSinkHelperTests(unittest.TestCase):
             'media.class': 'Audio/Sink',
             'factory.name': 'support.null-audio-sink',
             'node.description': 'desc',
-            'application.name': 'dualsense-linux',
+            'application.name': 'ds5hub-linux',
         }
         with mock.patch.object(audio, '_pw_node_props_by_id',
                                return_value=managed_props):
+            self.assertTrue(audio._pw_node_is_managed_null_sink(
+                'ds5-test', 55, description='desc'))
+        legacy_props = dict(managed_props,
+                            **{'application.name': 'dualsense-linux'})
+        with mock.patch.object(audio, '_pw_node_props_by_id',
+                               return_value=legacy_props):
             self.assertTrue(audio._pw_node_is_managed_null_sink(
                 'ds5-test', 55, description='desc'))
         with mock.patch.object(audio, '_pw_node_props_by_id',
@@ -1365,7 +1371,7 @@ class NullSinkHelperTests(unittest.TestCase):
             'node.name': 'ds5-test',
             'media.class': 'Audio/Sink',
             'factory.name': 'support.null-audio-sink',
-            'application.name': 'dualsense-linux',
+            'application.name': 'ds5hub-linux',
         }
         with mock.patch.object(audio, '_pw_dump_objects',
                                return_value=None), \
@@ -1388,7 +1394,7 @@ class NullSinkHelperTests(unittest.TestCase):
             'node.name': 'ds5-test',
             'media.class': 'Audio/Sink',
             'factory.name': 'support.null-audio-sink',
-            'application.name': 'dualsense-linux',
+            'application.name': 'ds5hub-linux',
         }
         with mock.patch.object(audio, '_pw_dump_objects',
                                return_value=None), \
@@ -1967,9 +1973,9 @@ class PwOutStreamInputTests(unittest.TestCase):
         out.node_name = 'ds5-haptics-123'
         legacy = [
             {'index': 1, 'sink': 10,
-             'properties': {'application.name': 'dualsense-linux'}},
+             'properties': {'application.name': 'ds5hub-linux'}},
             {'index': 2, 'sink': 10,
-             'properties': {'application.name': 'dualsense-linux'}},
+             'properties': {'application.name': 'ds5hub-linux'}},
         ]
         with mock.patch.object(audio, '_pactl_json_items',
                                return_value=legacy) as helper:
@@ -1980,7 +1986,7 @@ class PwOutStreamInputTests(unittest.TestCase):
         mixed = [
             legacy[0],
             {'index': 3, 'sink': 10,
-             'properties': {'application.name': 'dualsense-linux',
+             'properties': {'application.name': 'ds5hub-linux',
                             'media.name': 'ds5-haptics-123'}},
         ]
         with mock.patch.object(audio, '_pactl_json_items',
@@ -2013,7 +2019,7 @@ class PwOutStreamInputTests(unittest.TestCase):
                     '\tClient: 3\n'
                     '\tSink: 54\n'
                     '\tProperties:\n'
-                    '\t\tapplication.name = "dualsense-linux"\n'
+                    '\t\tapplication.name = "ds5hub-linux"\n'
                     '\t\tmedia.name = "ds5-haptics-123"\n'), ''
             return 1, '', 'unexpected'
 

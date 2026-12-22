@@ -1,4 +1,4 @@
-"""Environment checks for DualSense Linux (source and AppImage modes).
+"""Environment checks for DS5Hub Linux (source and AppImage modes).
 
 This module intentionally uses only the Python standard library so it can be
 run both from a source checkout and by the AppImage AppRun with ``python -s``:
@@ -46,15 +46,15 @@ GROUP_LABELS = {
 OS_RELEASE_PATH = '/etc/os-release'
 SYS_MODULE_DIR = '/sys/module'
 MODULES_DIR = '/lib/modules'
-UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
-PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
+UDEV_RULE_PATH = '/etc/udev/rules.d/60-ds5hub-linux-perms.rules'
+PERMS_HELPER_PATH = '/usr/local/libexec/ds5hub-linux-perms.sh'
 # Keep these paths in sync with ds5.appimage (imported lazily by
 # _permission_setup_status to avoid a module-level import cycle).
-HID_DRIVER_HELPER_PATH = '/usr/local/libexec/dualsense-linux-hid-driver'
-SUDOERS_PATH = '/etc/sudoers.d/dualsense-linux-hid-driver'
-PERMISSIONS_STATE_PATH = '/var/lib/dualsense-linux/permissions-state'
+HID_DRIVER_HELPER_PATH = '/usr/local/libexec/ds5hub-linux-hid-driver'
+SUDOERS_PATH = '/etc/sudoers.d/ds5hub-linux-hid-driver'
+PERMISSIONS_STATE_PATH = '/var/lib/ds5hub-linux/permissions-state'
 UDEV_RULE_VERSION = 4
-UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
+UDEV_RULE_VERSION_MARKER = f'# ds5hub-linux-perms-rule-version={UDEV_RULE_VERSION}'
 
 # Package names for the current (or an older) dependency.  Ubuntu 22.04 is
 # the compatibility baseline; package names for other families follow the
@@ -330,8 +330,8 @@ def _appdir_from_layout(pkg_dir):
     # AppDir root containing AppRun next to the package tree.
     if (parent / 'AppRun').is_file():
         return parent
-    # <appdir>/usr/share/dualsense-linux/ds5
-    if (parent.name == 'dualsense-linux'
+    # <appdir>/usr/share/ds5hub-linux/ds5
+    if (parent.name == 'ds5hub-linux'
             and parent.parent.name == 'share'
             and parent.parent.parent.name == 'usr'):
         appdir = parent.parent.parent.parent
@@ -365,7 +365,7 @@ def _env_appdir_matches_package(env, package_path=None):
         if pkg_real == os.path.join(app_real, 'ds5'):
             return True
         expected = os.path.join(
-            app_real, 'usr', 'share', 'dualsense-linux', 'ds5')
+            app_real, 'usr', 'share', 'ds5hub-linux', 'ds5')
         return pkg_real == expected
     except (OSError, ValueError):
         return False
@@ -724,7 +724,7 @@ def _appimage_python_env(appdir, base_env):
     pythonhome = appdir / 'usr'
     if pythonhome.is_dir():
         env['PYTHONHOME'] = str(pythonhome)
-    paths = [str(appdir / 'usr/share/dualsense-linux')]
+    paths = [str(appdir / 'usr/share/ds5hub-linux')]
     paths.extend(str(p) for p in _bundle_site_dirs(appdir))
     env['PYTHONPATH'] = ':'.join(paths)
     env['PYTHONSAFEPATH'] = '1'
@@ -1417,7 +1417,7 @@ def _setup_root_hint(mode, env, *, package_path=None, verify_env=False):
             apprun = os.path.join(appdir, 'AppRun')
             return f'{shlex.quote(apprun)} --setup-root'
         if mode == 'appimage':
-            return './DualSense-Linux-<arch>.AppImage --setup-root'
+            return './DS5Hub-Linux-<arch>.AppImage --setup-root'
         return './AppRun --setup-root'
     repo_root = Path(__file__).resolve().parent.parent
     script = repo_root / 'tools' / 'setup_root.sh'
@@ -1527,7 +1527,7 @@ def run_checks(mode='auto', env=None, *, package_path=None, appdir=None,
 
 def format_report(report):
     lines = []
-    lines.append(f"DualSense Linux 环境检查（{report['mode_label']}）")
+    lines.append(f"DS5Hub Linux 环境检查（{report['mode_label']}）")
     distro = report.get('distro') or {}
     family = distro.get('family', 'unknown')
     lines.append(
@@ -1572,7 +1572,7 @@ def format_report(report):
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog='python3 -m ds5.envcheck',
-        description='检查 DualSense Linux 的运行环境（不会自动安装或修改系统）。')
+        description='检查 DS5Hub Linux 的运行环境（不会自动安装或修改系统）。')
     parser.add_argument(
         '--mode', choices=('auto', 'source', 'appimage', 'appdir'),
         default='auto',

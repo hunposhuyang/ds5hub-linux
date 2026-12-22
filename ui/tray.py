@@ -17,8 +17,8 @@ import gi
 gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import GdkPixbuf, Gio, GLib  # noqa: E402
 
-APP_ID = 'dev.hpsy.DualSense'
-ICON_NAME = 'dev.hpsy.DualSense'
+APP_ID = 'dev.hpsy.DS5Hub'
+ICON_NAME = 'dev.hpsy.DS5Hub'
 ITEM_PATH = '/StatusNotifierItem'
 MENU_PATH = '/StatusNotifierMenu'
 WATCHER_PATH = '/StatusNotifierWatcher'
@@ -307,7 +307,7 @@ def _layout_entry(item_id, depth):
 class TrayIcon:
     """StatusNotifierItem registered on the session bus."""
 
-    def __init__(self, on_show, on_quit, icon_dir=None, title='DualSense Linux'):
+    def __init__(self, on_show, on_quit, icon_dir=None, title='DS5Hub Linux'):
         self._on_show = on_show
         self._on_quit = on_quit
         self.title = title

@@ -320,13 +320,13 @@ class Engine:
             candidates = []
             state_home = os.environ.get('XDG_STATE_HOME') or ''
             if state_home and os.path.isabs(state_home):
-                candidates.append(os.path.join(state_home, 'dualsense-linux'))
+                candidates.append(os.path.join(state_home, 'ds5hub-linux'))
             candidates.append(
-                os.path.join(home, '.local', 'state', 'dualsense-linux'))
+                os.path.join(home, '.local', 'state', 'ds5hub-linux'))
             cache_home = os.environ.get('XDG_CACHE_HOME') or ''
             if cache_home and os.path.isabs(cache_home):
-                candidates.append(os.path.join(cache_home, 'dualsense-linux'))
-            candidates.append(os.path.join(home, '.cache', 'dualsense-linux'))
+                candidates.append(os.path.join(cache_home, 'ds5hub-linux'))
+            candidates.append(os.path.join(home, '.cache', 'ds5hub-linux'))
             seen = set()
             for path in candidates:
                 if path in seen:
@@ -374,7 +374,7 @@ class Engine:
                 self.status['error'] = f'无法获取引擎锁: {lock_dir_error}'
                 return False
             self._lock_path = os.path.join(
-                lock_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
+                lock_dir, f'ds5hub-linux-engine-{os.getuid()}.lock')
             flags = os.O_CREAT | os.O_RDWR
             flags |= getattr(os, 'O_NOFOLLOW', 0)
             flags |= getattr(os, 'O_CLOEXEC', 0)

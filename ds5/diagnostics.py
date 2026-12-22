@@ -11,7 +11,7 @@ import os
 
 from . import appimage, envcheck
 
-MODULES_LOAD_PATH = '/etc/modules-load.d/dualsense-linux.conf'
+MODULES_LOAD_PATH = '/etc/modules-load.d/ds5hub-linux.conf'
 HID_DRIVER_HELPER_PATH = appimage.HID_DRIVER_HELPER_PATH
 SUDOERS_PATH = appimage.SUDOERS_PATH
 UDEV_RULE_PATH = envcheck.UDEV_RULE_PATH

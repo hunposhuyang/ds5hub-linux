@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Build a self-contained tar.gz release for DualSense Linux with install.sh at
+# Build a self-contained tar.gz release for DS5Hub Linux with install.sh at
 # the archive root (no FUSE/AppImage runtime required).
 #
 # The archive layout matches build/AppDir plus tools/install.sh:
-#   DualSense-Linux-<version>-<arch>/
+#   DS5Hub-Linux-<version>-<arch>/
 #     AppRun
 #     install.sh
 #     usr/...
 #     VERSION
-#     dev.hpsy.DualSense.desktop
+#     dev.hpsy.DS5Hub.desktop
 #     .DirIcon
 set -euo pipefail
 umask 022
@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && p
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 BUILD_DIR="$REPO_ROOT/build"
 APP_DIR="$BUILD_DIR/AppDir"
-APP_DATA_ROOT="$APP_DIR/usr/share/dualsense-linux"
+APP_DATA_ROOT="$APP_DIR/usr/share/ds5hub-linux"
 BUILD_INFO="$APP_DATA_ROOT/build-info"
 VERSION_FILE="$REPO_ROOT/VERSION"
 
@@ -55,8 +55,8 @@ usage() {
 用法: tools/build_tarball.sh [--skip-build] [--appdir-only]
 
 构建不依赖 FUSE 的 tar.gz 发行包:
-  build/DualSense-Linux-<version>-<arch>.tar.gz
-暂存目录: build/DualSense-Linux-<version>-<arch>/
+  build/DS5Hub-Linux-<version>-<arch>.tar.gz
+暂存目录: build/DS5Hub-Linux-<version>-<arch>/
 （解压后目录内包含 AppRun、install.sh 与 usr/，运行 ./install.sh 安装。）
 
 选项:
@@ -170,7 +170,7 @@ if [ "$INFO_ARCH" != "$APP_ARCH" ]; then
 fi
 info "AppDir 校验通过: VERSION=$INFO_VERSION ARCH=$INFO_ARCH"
 
-STAGING_NAME="DualSense-Linux-${BUILD_VERSION}-${APP_ARCH}"
+STAGING_NAME="DS5Hub-Linux-${BUILD_VERSION}-${APP_ARCH}"
 STAGING_DIR="$BUILD_DIR/$STAGING_NAME"
 TARBALL="$BUILD_DIR/${STAGING_NAME}.tar.gz"
 TMP_TARBALL=""

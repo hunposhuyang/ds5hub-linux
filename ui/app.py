@@ -812,7 +812,7 @@ class MainWindow(Adw.ApplicationWindow):
         g_about = self._group(page, '版本与致谢')
         g_about.add(Adw.ActionRow(
             title='关于',
-            subtitle=f'DualSense Linux {__version__}'))
+            subtitle=f'DS5Hub Linux {__version__}'))
         g_about.add(Adw.ActionRow(
             title='致谢',
             subtitle='借鉴并感谢 PS5Haptics、DS5-USBIP 项目'))
@@ -1440,7 +1440,7 @@ class MainWindow(Adw.ApplicationWindow):
 
 class App(Adw.Application):
     def __init__(self):
-        super().__init__(application_id='dev.hpsy.DualSense')
+        super().__init__(application_id='dev.hpsy.DS5Hub')
         self.config = Config()
         self.engine = Engine(self.config)
         self.win = None
@@ -1536,7 +1536,7 @@ class App(Adw.Application):
         if needs_setup:
             heading = '首次启动：需要配置系统权限'
             body = (
-                '欢迎使用 DualSense Linux。\n\n'
+                '欢迎使用 DS5Hub Linux。\n\n'
                 '首次使用前需要完成一次管理员权限配置，用于加载内核模块、'
                 '安装 udev 规则并授权访问 DualSense 设备。\n\n'
                 '点击「立即配置」后会弹出系统授权窗口，请输入当前账号的 '
@@ -1549,7 +1549,7 @@ class App(Adw.Application):
             default_response = 'configure'
             close_response = 'later'
         else:
-            heading = '欢迎使用 DualSense Linux'
+            heading = '欢迎使用 DS5Hub Linux'
             body = (
                 '首次启动检查完成：未发现需要立即配置的系统权限问题。\n\n'
                 '如果驱动或运行依赖缺失，界面顶部会显示感叹号提示；'
@@ -2340,7 +2340,7 @@ class App(Adw.Application):
 
 
 def main():
-    GLib.set_prgname('dev.hpsy.DualSense')
+    GLib.set_prgname('dev.hpsy.DS5Hub')
     app = App()
     return app.run(None)
 

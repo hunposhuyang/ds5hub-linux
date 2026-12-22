@@ -1,4 +1,4 @@
-"""DualSense Linux package metadata and USB identifiers."""
+"""DS5Hub Linux package metadata and USB identifiers."""
 import os
 
 VID = 0x054C
@@ -11,8 +11,8 @@ _DEFAULT_VERSION = '0.2.0'
 
 def _read_version():
     # Source checkout: <repo>/ds5/__init__.py -> <repo>/VERSION
-    # AppImage/AppDir: usr/share/dualsense-linux/ds5/__init__.py ->
-    #                  usr/share/dualsense-linux/VERSION
+    # AppImage/AppDir: usr/share/ds5hub-linux/ds5/__init__.py ->
+    #                  usr/share/ds5hub-linux/VERSION
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
         with open(os.path.join(root, 'VERSION'), encoding='utf-8') as f:

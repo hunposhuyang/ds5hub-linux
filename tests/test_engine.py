@@ -1436,7 +1436,7 @@ class PwOutPinTests(unittest.TestCase):
                 return 0, json.dumps([{
                     'index': 7,
                     'sink': 54,
-                    'properties': {'application.name': 'dualsense-linux'},
+                    'properties': {'application.name': 'ds5hub-linux'},
                 }]), ''
             if cmd[:3] == ['pactl', 'list', 'short']:
                 return 0, '1\thdmi-stereo\n2\tdualsense-sink\n', ''
@@ -1596,7 +1596,7 @@ class EngineHardeningTests(unittest.TestCase):
             eng = self._engine()
             fake_server = mock.Mock()
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
 
             def fake_start_server():
                 eng._event_server = fake_server
@@ -1677,7 +1677,7 @@ class EngineHardeningTests(unittest.TestCase):
             self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
             fd, target = tempfile.mkstemp(dir=tmp, prefix='target-')
             os.write(fd, b'x')
             os.close(fd)
@@ -1708,7 +1708,7 @@ class EngineHardeningTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             eng = self._engine()
             fake_stat = types.SimpleNamespace(
@@ -1734,7 +1734,7 @@ class EngineHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eng = self._engine()
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             eng._lock_fd = fd
@@ -1776,7 +1776,7 @@ class EngineHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eng = self._engine({'mic_denoise': False})
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             eng._lock_fd = fd
@@ -1853,7 +1853,7 @@ class EngineHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eng = self._engine({'mic_denoise': False})
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             eng._lock_fd = fd
@@ -2022,7 +2022,7 @@ class EngineHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eng = self._engine()
             lock_path = os.path.join(
-                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             eng._lock_fd = fd
@@ -2454,9 +2454,9 @@ class EngineHardeningTests(unittest.TestCase):
                                       FailingThread):
                 self.assertFalse(eng.start())
             lock_dir = os.path.join(
-                home, '.local', 'state', 'dualsense-linux')
+                home, '.local', 'state', 'ds5hub-linux')
             lock_path = os.path.join(
-                lock_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
+                lock_dir, f'ds5hub-linux-engine-{os.getuid()}.lock')
             self.assertEqual(eng._lock_path, lock_path)
             self.assertEqual(stat.S_IMODE(os.stat(lock_dir).st_mode), 0o700)
             self.assertEqual(os.stat(lock_dir).st_uid, os.getuid())
@@ -2483,7 +2483,7 @@ class EngineHardeningTests(unittest.TestCase):
                 tempfile.TemporaryDirectory() as other:
             state_parent = os.path.join(home, '.local', 'state')
             os.makedirs(state_parent)
-            os.symlink(other, os.path.join(state_parent, 'dualsense-linux'))
+            os.symlink(other, os.path.join(state_parent, 'ds5hub-linux'))
             eng = self._engine()
             env = {
                 'HOME': home,
@@ -2497,12 +2497,12 @@ class EngineHardeningTests(unittest.TestCase):
                     mock.patch.object(engine_mod.threading, 'Thread',
                                       FailingThread):
                 self.assertFalse(eng.start())
-            cache_dir = os.path.join(home, '.cache', 'dualsense-linux')
+            cache_dir = os.path.join(home, '.cache', 'ds5hub-linux')
             self.assertEqual(
                 eng._lock_path,
                 os.path.join(
                     cache_dir,
-                    f'dualsense-linux-engine-{os.getuid()}.lock'))
+                    f'ds5hub-linux-engine-{os.getuid()}.lock'))
             self.assertEqual(
                 stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700)
 
@@ -2535,12 +2535,12 @@ class EngineHardeningTests(unittest.TestCase):
                     mock.patch.object(engine_mod.threading, 'Thread',
                                       FailingThread):
                 self.assertFalse(eng.start())
-            lock_dir = os.path.join(state_home, 'dualsense-linux')
+            lock_dir = os.path.join(state_home, 'ds5hub-linux')
             self.assertEqual(
                 eng._lock_path,
                 os.path.join(
                     lock_dir,
-                    f'dualsense-linux-engine-{os.getuid()}.lock'))
+                    f'ds5hub-linux-engine-{os.getuid()}.lock'))
             self.assertEqual(stat.S_IMODE(os.stat(lock_dir).st_mode), 0o700)
 
     def test_lock_uses_tmp_fallback_only_when_home_unavailable(self):
@@ -2561,7 +2561,7 @@ class EngineHardeningTests(unittest.TestCase):
         open_mock.assert_called_once()
         self.assertEqual(
             eng._lock_path,
-            f'/tmp/dualsense-linux-engine-{os.getuid()}.lock')
+            f'/tmp/ds5hub-linux-engine-{os.getuid()}.lock')
 
     def test_private_lock_dir_rejects_insecure_mode_and_falls_back_to_cache(
             self):
@@ -2580,7 +2580,7 @@ class EngineHardeningTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as home:
             state_dir = os.path.join(
-                home, '.local', 'state', 'dualsense-linux')
+                home, '.local', 'state', 'ds5hub-linux')
             os.makedirs(state_dir)
             os.chmod(state_dir, 0o755)
             eng = self._engine()
@@ -2596,12 +2596,12 @@ class EngineHardeningTests(unittest.TestCase):
                     mock.patch.object(engine_mod.threading, 'Thread',
                                       FailingThread):
                 self.assertFalse(eng.start())
-            cache_dir = os.path.join(home, '.cache', 'dualsense-linux')
+            cache_dir = os.path.join(home, '.cache', 'ds5hub-linux')
             self.assertEqual(
                 eng._lock_path,
                 os.path.join(
                     cache_dir,
-                    f'dualsense-linux-engine-{os.getuid()}.lock'))
+                    f'ds5hub-linux-engine-{os.getuid()}.lock'))
             self.assertEqual(stat.S_IMODE(os.stat(state_dir).st_mode), 0o755)
             self.assertEqual(
                 stat.S_IMODE(os.stat(cache_dir).st_mode), 0o700)

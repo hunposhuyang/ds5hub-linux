@@ -1,4 +1,4 @@
-# DualSense Linux
+# DS5Hub Linux
 
 Linux 下的 DualSense / DualSense Edge 控制面板与工具集：将蓝牙手柄桥接为带音频和麦克风的虚拟 USB 手柄，并提供握把触觉、扬声器/耳机、麦克风降噪控制与环境诊断。包含 GTK4 / libadwaita 图形界面（`ds5ui`）和命令行工具（`ds5ctl`）。
 
@@ -28,27 +28,27 @@ Linux 下的 DualSense / DualSense Edge 控制面板与工具集：将蓝牙手�
 从 Releases 下载后添加可执行权限并运行：
 
 ```sh
-chmod +x DualSense-Linux-*-x86_64.AppImage
-./DualSense-Linux-*-x86_64.AppImage
+chmod +x DS5Hub-Linux-*-x86_64.AppImage
+./DS5Hub-Linux-*-x86_64.AppImage
 ```
 
 首次运行会写入桌面入口与图标；若尚未配置系统权限会弹出一次授权引导。其他命令：
 
 ```sh
-./DualSense-Linux-*-x86_64.AppImage --check             # 环境检测
-./DualSense-Linux-*-x86_64.AppImage --setup-root        # 配置系统权限
-./DualSense-Linux-*-x86_64.AppImage --uninstall-system  # 移除系统权限配置
+./DS5Hub-Linux-*-x86_64.AppImage --check             # 环境检测
+./DS5Hub-Linux-*-x86_64.AppImage --setup-root        # 配置系统权限
+./DS5Hub-Linux-*-x86_64.AppImage --uninstall-system  # 移除系统权限配置
 ```
 
 ### tar.gz
 
 ```sh
-tar -xzf DualSense-Linux-*-x86_64.tar.gz
-cd DualSense-Linux-*-x86_64
+tar -xzf DS5Hub-Linux-*-x86_64.tar.gz
+cd DS5Hub-Linux-*-x86_64
 ./install.sh            # 安装到当前用户并配置系统权限
 ```
 
-`./install.sh` 安装启动器 `~/.local/bin/dualsense-linux`、桌面文件与图标；`--no-root` 跳过系统权限配置，`--uninstall` 卸载。安装后从桌面菜单或运行 `dualsense-linux` 启动。
+`./install.sh` 安装启动器 `~/.local/bin/ds5hub-linux`、桌面文件与图标；`--no-root` 跳过系统权限配置，`--uninstall` 卸载。安装后从桌面菜单或运行 `ds5hub-linux` 启动。
 
 ### 源码
 
@@ -65,7 +65,7 @@ tools/install-source.sh   # 检测依赖、安装启动器/桌面入口（指向
 
 - 蓝牙配对由系统蓝牙设置完成，本应用不负责配对。
 - 手柄扬声器/耳机跟随系统输出：在系统设置中选择 DualSense 输出后发声，选其他输出时静音；界面「总览 → 切换输出」用于从 DualSense/虚拟麦克风默认输出切回其他输出。握把触觉由当前默认输出正在播放的音频生成。
-- 设置保存在 `~/.config/dualsense-linux/config.json`（遵循 `XDG_CONFIG_HOME`）。
+- 设置保存在 `~/.config/ds5hub-linux/config.json`（遵循 `XDG_CONFIG_HOME`）；从旧版 `dualsense-linux` 升级时会自动复制旧配置，旧启动器、桌面入口、图标与系统权限文件会在安装或重新配置系统权限时清理。
 
 ## 开发
 
@@ -80,7 +80,7 @@ bash tools/build_release.sh     # 在 Ubuntu 22.04 基线一键构建 AppImage�
 
 ## 许可
 
-本项目源码采用 MIT 许可证，见 [LICENSE](LICENSE)。AppImage 等发布产物可能捆绑的第三方组件及其许可证义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；其中 PS5Haptics 的 MIT 许可证全文见 [LICENSES/PS5Haptics-MIT.txt](LICENSES/PS5Haptics-MIT.txt)。发布包（AppImage 与 tar.gz）也会将 `LICENSE`、`README.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/` 随附在 `usr/share/doc/dualsense-linux/`。
+本项目源码采用 MIT 许可证，见 [LICENSE](LICENSE)。AppImage 等发布产物可能捆绑的第三方组件及其许可证义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；其中 PS5Haptics 的 MIT 许可证全文见 [LICENSES/PS5Haptics-MIT.txt](LICENSES/PS5Haptics-MIT.txt)。发布包（AppImage 与 tar.gz）也会将 `LICENSE`、`README.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/` 随附在 `usr/share/doc/ds5hub-linux/`。
 
 本项目与 Sony Interactive Entertainment 无关联，未获其认可或授权；“DualSense”等名称仅用于说明兼容设备。
 

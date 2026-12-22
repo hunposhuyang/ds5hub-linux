@@ -23,21 +23,24 @@ import threading
 import time
 from pathlib import Path
 
-DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
+DESKTOP_FILENAME = 'dev.hpsy.DS5Hub.desktop'
+LEGACY_DESKTOP_FILENAME = 'dev.hpsy.DualSense.desktop'
+LEGACY_ICON_PREFIX = 'dev.hpsy.DualSense.'
+LEGACY_CONFIG_DIR_NAME = 'dualsense-linux'
 PROMPT_MARKER_NAME = '.appimage-system-setup-prompted'
 PROMPT_MARKER_VERSION = 4
 PROMPT_MARKER_CONTENT = f'prompted v{PROMPT_MARKER_VERSION}\n'.encode()
 FIRST_RUN_MARKER_NAME = '.first-run-prompted'
 FIRST_RUN_MARKER_VERSION = 1
 FIRST_RUN_MARKER_CONTENT = f'first-run v{FIRST_RUN_MARKER_VERSION}\n'.encode()
-UDEV_RULE_PATH = '/etc/udev/rules.d/60-dualsense-linux-perms.rules'
-PERMS_HELPER_PATH = '/usr/local/libexec/dualsense-linux-perms.sh'
-HID_DRIVER_HELPER_PATH = '/usr/local/libexec/dualsense-linux-hid-driver'
-SUDOERS_PATH = '/etc/sudoers.d/dualsense-linux-hid-driver'
-PERMISSIONS_STATE_PATH = '/var/lib/dualsense-linux/permissions-state'
+UDEV_RULE_PATH = '/etc/udev/rules.d/60-ds5hub-linux-perms.rules'
+PERMS_HELPER_PATH = '/usr/local/libexec/ds5hub-linux-perms.sh'
+HID_DRIVER_HELPER_PATH = '/usr/local/libexec/ds5hub-linux-hid-driver'
+SUDOERS_PATH = '/etc/sudoers.d/ds5hub-linux-hid-driver'
+PERMISSIONS_STATE_PATH = '/var/lib/ds5hub-linux/permissions-state'
 PERMISSIONS_STATE_VERSION = 1
 UDEV_RULE_VERSION = 4
-UDEV_RULE_VERSION_MARKER = f'# dualsense-linux-perms-rule-version={UDEV_RULE_VERSION}'
+UDEV_RULE_VERSION_MARKER = f'# ds5hub-linux-perms-rule-version={UDEV_RULE_VERSION}'
 SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 SETUP_ROOT_TIMEOUT = 300
 SETUP_ROOT_KILL_GRACE = 5.0
@@ -78,7 +81,7 @@ def _appdir_belongs_to_app(appdir):
         if root_real == app_real:
             return True
         expected_root = os.path.join(
-            app_real, 'usr', 'share', 'dualsense-linux')
+            app_real, 'usr', 'share', 'ds5hub-linux')
         return root_real == expected_root
     except (OSError, ValueError):
         return False
@@ -90,7 +93,7 @@ def _resource_root_is_appdir():
         root = os.path.realpath(_resource_root())
     except OSError:
         return False
-    if os.path.basename(root) != 'dualsense-linux':
+    if os.path.basename(root) != 'ds5hub-linux':
         return False
     share = os.path.dirname(root)
     usr = os.path.dirname(share)
@@ -289,7 +292,7 @@ def _write_if_changed(path, data, mode=0o644):
     except OSError:
         pass
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix='.dualsense-', dir=str(target.parent))
+    fd, tmp = tempfile.mkstemp(prefix='.ds5hub-', dir=str(target.parent))
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
@@ -382,6 +385,34 @@ def _safe_child(base, *parts):
     return candidate
 
 
+def _remove_legacy_desktop_integration(data_home):
+    """Remove desktop entry/icons installed by the old dualsense-linux name."""
+    removed = False
+    legacy_desktop = _safe_child(
+        data_home, 'applications', LEGACY_DESKTOP_FILENAME)
+    try:
+        os.unlink(legacy_desktop)
+        removed = True
+    except OSError:
+        pass
+    icons_dir = _safe_child(data_home, 'icons', 'hicolor')
+    if os.path.isdir(icons_dir) and not os.path.islink(icons_dir):
+        for dirpath, dirnames, filenames in os.walk(
+                icons_dir, followlinks=False):
+            dirnames[:] = [
+                d for d in dirnames
+                if not os.path.islink(os.path.join(dirpath, d))]
+            for filename in filenames:
+                if not filename.startswith(LEGACY_ICON_PREFIX):
+                    continue
+                try:
+                    os.unlink(os.path.join(dirpath, filename))
+                    removed = True
+                except OSError:
+                    pass
+    return removed
+
+
 def integrate_desktop(env=None):
     """Install the AppImage desktop entry and icons into the user's XDG dirs.
 
@@ -419,8 +450,9 @@ def integrate_desktop(env=None):
     icons_dir = _safe_child(data_home, 'icons', 'hicolor')
     icon_source = _icon_source_dir()
     icons_written = _copy_icon_tree(icon_source, icons_dir)
+    legacy_removed = _remove_legacy_desktop_integration(data_home)
 
-    if desktop_written or icons_written:
+    if desktop_written or icons_written or legacy_removed:
         _refresh_desktop_caches(applications_dir, icons_dir, env)
     return True
 
@@ -1176,7 +1208,13 @@ def permission_setup_needed(udev_rule=None, helper=None, vhci_attrs=None, *,
 def prompt_marker_path(env=None):
     env = _env(env)
     return _safe_child(
-        _config_home(env), 'dualsense-linux', PROMPT_MARKER_NAME)
+        _config_home(env), 'ds5hub-linux', PROMPT_MARKER_NAME)
+
+
+def legacy_prompt_marker_path(env=None):
+    env = _env(env)
+    return _safe_child(
+        _config_home(env), LEGACY_CONFIG_DIR_NAME, PROMPT_MARKER_NAME)
 
 
 def _prompt_marker_current(path, expected=PROMPT_MARKER_CONTENT):
@@ -1199,7 +1237,13 @@ def mark_prompted(env=None):
 
 def first_run_marker_path():
     return _safe_child(
-        _config_home(os.environ), 'dualsense-linux', FIRST_RUN_MARKER_NAME)
+        _config_home(os.environ), 'ds5hub-linux', FIRST_RUN_MARKER_NAME)
+
+
+def legacy_first_run_marker_path():
+    return _safe_child(
+        _config_home(os.environ), LEGACY_CONFIG_DIR_NAME,
+        FIRST_RUN_MARKER_NAME)
 
 
 def first_run_prompted():
@@ -1209,11 +1253,18 @@ def first_run_prompted():
             marker, FIRST_RUN_MARKER_CONTENT):
         return True
     # Existing users who already handled the old permission prompt must not
-    # be treated as brand-new users after upgrading.  This is a best-effort
-    # welcome-prompt migration: old installs that never saw a prompt can still
-    # receive the one-time welcome reminder.
-    legacy = prompt_marker_path()
-    return os.path.exists(legacy) and _prompt_marker_current(legacy)
+    # be treated as brand-new users after upgrading.  Check both the old
+    # dualsense-linux config directory and the current prompt marker.
+    legacy = legacy_prompt_marker_path()
+    if os.path.exists(legacy) and _prompt_marker_current(legacy):
+        return True
+    legacy_first = legacy_first_run_marker_path()
+    if os.path.exists(legacy_first) and _prompt_marker_current(
+            legacy_first, FIRST_RUN_MARKER_CONTENT):
+        return True
+    current_prompt = prompt_marker_path()
+    return os.path.exists(current_prompt) and _prompt_marker_current(
+        current_prompt)
 
 
 def mark_first_run_prompted():
@@ -1268,7 +1319,7 @@ def _setup_script_path(env=None, script_path=None):
     appdir = _own_appdir(env)
     if appdir:
         candidate = os.path.join(
-            appdir, 'usr', 'share', 'dualsense-linux', 'tools',
+            appdir, 'usr', 'share', 'ds5hub-linux', 'tools',
             'setup_root.sh')
         if os.path.lexists(candidate):
             return candidate
@@ -1692,7 +1743,7 @@ def run_uninstall_system():
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog='python3 -m ds5.appimage',
-        description='DualSense Linux AppImage 桌面集成与系统权限配置。')
+        description='DS5Hub Linux AppImage 桌面集成与系统权限配置。')
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         '--setup-root', action='store_true',

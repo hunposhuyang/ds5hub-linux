@@ -217,12 +217,12 @@ jobs:
             bash -n tools/build_release.sh
           fi
           # Scripts produce versioned outputs from VERSION:
-          #   build/DualSense-Linux-${VERSION}-x86_64.AppImage
-          #   build/DualSense-Linux-${VERSION}-x86_64.tar.gz
+          #   build/DS5Hub-Linux-${VERSION}-x86_64.AppImage
+          #   build/DS5Hub-Linux-${VERSION}-x86_64.tar.gz
           bash tools/build_appimage.sh
           bash tools/build_tarball.sh --skip-build
-          test -s "build/DualSense-Linux-${version}-x86_64.AppImage"
-          test -s "build/DualSense-Linux-${version}-x86_64.tar.gz"
+          test -s "build/DS5Hub-Linux-${version}-x86_64.AppImage"
+          test -s "build/DS5Hub-Linux-${version}-x86_64.tar.gz"
 
       - name: Validate artifacts and generate SHA256SUMS
         shell: bash
@@ -234,8 +234,8 @@ jobs:
             echo "::error::Tag '$tag' does not match VERSION '$version'"
             exit 1
           }
-          appimage="build/DualSense-Linux-${version}-x86_64.AppImage"
-          tarball="build/DualSense-Linux-${version}-x86_64.tar.gz"
+          appimage="build/DS5Hub-Linux-${version}-x86_64.AppImage"
+          tarball="build/DS5Hub-Linux-${version}-x86_64.tar.gz"
           for f in "$appimage" "$tarball"; do
             if [ ! -s "$f" ]; then
               echo "::error::Expected release artifact is missing or empty: $f"
@@ -267,8 +267,8 @@ jobs:
           (
             cd build
             sha256sum \
-              "DualSense-Linux-${version}-x86_64.AppImage" \
-              "DualSense-Linux-${version}-x86_64.tar.gz" > SHA256SUMS
+              "DS5Hub-Linux-${version}-x86_64.AppImage" \
+              "DS5Hub-Linux-${version}-x86_64.tar.gz" > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
           echo "--- build/SHA256SUMS ---"
@@ -279,8 +279,8 @@ jobs:
         with:
           name: release-artifacts
           path: |
-            build/DualSense-Linux-${{ steps.version.outputs.version }}-x86_64.AppImage
-            build/DualSense-Linux-${{ steps.version.outputs.version }}-x86_64.tar.gz
+            build/DS5Hub-Linux-${{ steps.version.outputs.version }}-x86_64.AppImage
+            build/DS5Hub-Linux-${{ steps.version.outputs.version }}-x86_64.tar.gz
             build/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
@@ -318,8 +318,8 @@ jobs:
             echo "::error::Release tag '$tag' does not match triggered ref '${GITHUB_REF_NAME:-}'"
             exit 1
           }
-          appimage="build/DualSense-Linux-${version}-x86_64.AppImage"
-          tarball="build/DualSense-Linux-${version}-x86_64.tar.gz"
+          appimage="build/DS5Hub-Linux-${version}-x86_64.AppImage"
+          tarball="build/DS5Hub-Linux-${version}-x86_64.tar.gz"
           checksums="build/SHA256SUMS"
           for f in "$appimage" "$tarball" "$checksums"; do
             if [ ! -s "$f" ]; then
@@ -334,7 +334,7 @@ jobs:
             gh release upload "$tag" "$appimage" "$tarball" "$checksums" --clobber
           else
             gh release create "$tag" "$appimage" "$tarball" "$checksums" \
-              --title "DualSense Linux ${version}" \
+              --title "DS5Hub Linux ${version}" \
               --generate-notes \
               --verify-tag
           fi

@@ -46,10 +46,10 @@ class EnvcheckTestBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.tmp_path = Path(self.tmp.name)
-        self.rule = self.tmp_path / '60-dualsense-linux-perms.rules'
-        self.helper = self.tmp_path / 'dualsense-linux-perms.sh'
-        self.hid_helper = self.tmp_path / 'dualsense-linux-hid-driver'
-        self.sudoers = self.tmp_path / 'dualsense-linux-hid-driver.sudoers'
+        self.rule = self.tmp_path / '60-ds5hub-linux-perms.rules'
+        self.helper = self.tmp_path / 'ds5hub-linux-perms.sh'
+        self.hid_helper = self.tmp_path / 'ds5hub-linux-hid-driver'
+        self.sudoers = self.tmp_path / 'ds5hub-linux-hid-driver.sudoers'
         self.state_file = self.tmp_path / 'permissions-state'
         self.rule.write_text(envcheck.UDEV_RULE_VERSION_MARKER + '\n# rule\n')
         self.helper.write_text('#!/bin/sh\n')
@@ -350,10 +350,10 @@ class MissingDetectionTests(EnvcheckTestBase):
 
     def test_v2_or_substring_rule_marker_is_outdated(self):
         for content in (
-                '# dualsense-linux-perms-rule-version=2\n'
+                '# ds5hub-linux-perms-rule-version=2\n'
                 'SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"\n',
-                '# dualsense-linux-perms-rule-version=3\n',
-                '# dualsense-linux-perms-rule-version=30\n'):
+                '# ds5hub-linux-perms-rule-version=3\n',
+                '# ds5hub-linux-perms-rule-version=30\n'):
             self.rule.write_text(content)
             report = self._run_source()
             by_id = {item['id']: item for item in report['items']}
@@ -464,7 +464,7 @@ class MissingDetectionTests(EnvcheckTestBase):
         self.assertEqual(shlex.split(hint), [apprun, '--setup-root'])
         self.assertEqual(
             envcheck._setup_root_hint('appimage', {}),
-            './DualSense-Linux-<arch>.AppImage --setup-root')
+            './DS5Hub-Linux-<arch>.AppImage --setup-root')
         expected_source = 'sudo sh ' + shlex.quote(
             str(ROOT / 'tools' / 'setup_root.sh'))
         self.assertEqual(
@@ -671,7 +671,7 @@ class ProbeAndHelperTests(unittest.TestCase):
     def test_mode_auto_detection_env_and_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             appdir = Path(tmp) / 'AppDir'
-            pkg = appdir / 'usr/share/dualsense-linux/ds5'
+            pkg = appdir / 'usr/share/ds5hub-linux/ds5'
             pkg.mkdir(parents=True)
             (appdir / 'AppRun').write_text('#!/bin/sh\n')
             bundle_env = {'APPIMAGE': '/tmp/a.AppImage',
@@ -827,7 +827,7 @@ class ProbeAndHelperTests(unittest.TestCase):
             self.assertEqual(probe_env['PYTHONHOME'], str(appdir / 'usr'))
             self.assertEqual(probe_env['LD_LIBRARY_PATH'],
                              str(appdir / 'usr/lib'))
-            self.assertIn(str(appdir / 'usr/share/dualsense-linux'),
+            self.assertIn(str(appdir / 'usr/share/ds5hub-linux'),
                           probe_env['PYTHONPATH'])
             self.assertIn(str(site), probe_env['PYTHONPATH'])
             self.assertEqual(probe_env.get('PYTHONNOUSERSITE'), '1')

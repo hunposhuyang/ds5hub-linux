@@ -1,5 +1,5 @@
 #!/bin/sh
-# DualSense Linux tar.gz installer.
+# DS5Hub Linux tar.gz installer.
 #
 # Usage: ./install.sh [--no-root | --setup-root | --uninstall] [--help]
 # This script lives at the root of the extracted tar.gz next to AppRun and usr/.
@@ -15,7 +15,7 @@ usage() {
     cat <<'EOF'
 用法: ./install.sh [选项]
 
-把 DualSense Linux 安装到当前用户，并尝试执行 root 级系统初始化
+把 DS5Hub Linux 安装到当前用户，并尝试执行 root 级系统初始化
 （加载内核模块、安装 udev 规则与 vhci-hcd 权限配置）。
 
 选项:
@@ -29,9 +29,9 @@ usage() {
   XDG_DATA_HOME   用户数据目录（默认: $HOME/.local/share）
 
 安装位置:
-  应用目录: ${XDG_DATA_HOME:-$HOME/.local/share}/dualsense-linux/app
-  启动器:   $HOME/.local/bin/dualsense-linux
-  桌面文件: ${XDG_DATA_HOME:-$HOME/.local/share}/applications/dev.hpsy.DualSense.desktop
+  应用目录: ${XDG_DATA_HOME:-$HOME/.local/share}/ds5hub-linux/app
+  启动器:   $HOME/.local/bin/ds5hub-linux
+  桌面文件: ${XDG_DATA_HOME:-$HOME/.local/share}/applications/dev.hpsy.DS5Hub.desktop
   图标:     ${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/
 EOF
 }
@@ -179,12 +179,17 @@ if [ -n "${XDG_DATA_HOME:-}" ]; then
 fi
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-APP_DIR="$DATA_HOME/dualsense-linux/app"
-LAUNCHER="$HOME/.local/bin/dualsense-linux"
+APP_DIR="$DATA_HOME/ds5hub-linux/app"
+LAUNCHER="$HOME/.local/bin/ds5hub-linux"
 APPLICATIONS_DIR="$DATA_HOME/applications"
-DESKTOP_DEST="$APPLICATIONS_DIR/dev.hpsy.DualSense.desktop"
+DESKTOP_DEST="$APPLICATIONS_DIR/dev.hpsy.DS5Hub.desktop"
 ICON_ROOT="$DATA_HOME/icons/hicolor"
 INSTALL_SCRIPT_PATH="$SCRIPT_DIR/install.sh"
+# Legacy dualsense-linux installation cleaned up during install/uninstall.
+LEGACY_APP_ROOT="$DATA_HOME/dualsense-linux"
+LEGACY_APP_DIR="$LEGACY_APP_ROOT/app"
+LEGACY_LAUNCHER="$HOME/.local/bin/dualsense-linux"
+LEGACY_DESKTOP_DEST="$APPLICATIONS_DIR/dev.hpsy.DualSense.desktop"
 
 TMP_LAUNCHER=""
 TMP_DESKTOP=""
@@ -200,9 +205,17 @@ trap cleanup 0
 # ---------------------------------------------------------------------------
 remove_user_icons() {
     if [ -d "$ICON_ROOT" ]; then
-        find "$ICON_ROOT" -type f -name 'dev.hpsy.DualSense.*' \
+        find "$ICON_ROOT" -type f \
+            \( -name 'dev.hpsy.DS5Hub.*' -o -name 'dev.hpsy.DualSense.*' \) \
             -exec rm -f -- {} + 2>/dev/null || true
     fi
+}
+
+remove_legacy_user_install() {
+    rm -f -- "$LEGACY_LAUNCHER"
+    rm -f -- "$LEGACY_DESKTOP_DEST"
+    rm -rf -- "$LEGACY_APP_DIR"
+    rmdir -- "$LEGACY_APP_ROOT" 2>/dev/null || true
 }
 
 refresh_caches() {
@@ -223,7 +236,7 @@ normalize_arch() {
 }
 
 check_package_arch() {
-    build_info="$SCRIPT_DIR/usr/share/dualsense-linux/build-info"
+    build_info="$SCRIPT_DIR/usr/share/ds5hub-linux/build-info"
     [ -f "$build_info" ] || return 0
     [ -r "$build_info" ] || die "无法读取安装包信息: $build_info"
 
@@ -250,15 +263,15 @@ check_package_arch() {
     esac
     pkg_arch_norm="$(normalize_arch "$pkg_arch")"
     if [ "$pkg_arch_norm" != "$host_arch" ]; then
-        die "安装包架构 ($pkg_arch) 与当前系统架构 ($host_raw, 对应 $host_arch) 不匹配；请下载适配 $host_arch 的安装包（DualSense-Linux-<版本>-$host_arch.tar.gz）后重试"
+        die "安装包架构 ($pkg_arch) 与当前系统架构 ($host_raw, 对应 $host_arch) 不匹配；请下载适配 $host_arch 的安装包（DS5Hub-Linux-<版本>-$host_arch.tar.gz）后重试"
     fi
     return 0
 }
 
 read_package_version() {
     v="${PKG_VERSION:-}"
-    if [ -z "$v" ] && [ -f "$SCRIPT_DIR/usr/share/doc/dualsense-linux/VERSION" ]; then
-        IFS= read -r v < "$SCRIPT_DIR/usr/share/doc/dualsense-linux/VERSION" || true
+    if [ -z "$v" ] && [ -f "$SCRIPT_DIR/usr/share/doc/ds5hub-linux/VERSION" ]; then
+        IFS= read -r v < "$SCRIPT_DIR/usr/share/doc/ds5hub-linux/VERSION" || true
     fi
     if [ -z "$v" ] && [ -f "$SCRIPT_DIR/VERSION" ]; then
         IFS= read -r v < "$SCRIPT_DIR/VERSION" || true
@@ -269,7 +282,7 @@ read_package_version() {
 
 install_app_files() {
     if [ ! -f "$SCRIPT_DIR/AppRun" ]; then
-        die "未找到 $SCRIPT_DIR/AppRun；请在解压后的 DualSense-Linux 发行目录中运行 install.sh"
+        die "未找到 $SCRIPT_DIR/AppRun；请在解压后的 DS5Hub-Linux 发行目录中运行 install.sh"
     fi
 
     # Refuse to delete the directory this script runs from.
@@ -295,7 +308,7 @@ install_launcher() {
     mkdir -p -- "$HOME/.local/bin"
     exec_path="$APP_DIR/AppRun"
     escaped_path="$(dquote_escape "$exec_path")"
-    TMP_LAUNCHER="$(mktemp "$HOME/.local/bin/.dualsense-linux.XXXXXX")"
+    TMP_LAUNCHER="$(mktemp "$HOME/.local/bin/.ds5hub-linux.XXXXXX")"
     {
         printf '%s\n' '#!/bin/sh'
         printf 'exec "%s" "$@"\n' "$escaped_path"
@@ -311,10 +324,10 @@ install_desktop_entry() {
 
     template=""
     for candidate in \
-        "$APP_DIR/usr/share/applications/dev.hpsy.DualSense.desktop" \
-        "$APP_DIR/dev.hpsy.DualSense.desktop" \
-        "$SCRIPT_DIR/usr/share/applications/dev.hpsy.DualSense.desktop" \
-        "$SCRIPT_DIR/dev.hpsy.DualSense.desktop"
+        "$APP_DIR/usr/share/applications/dev.hpsy.DS5Hub.desktop" \
+        "$APP_DIR/dev.hpsy.DS5Hub.desktop" \
+        "$SCRIPT_DIR/usr/share/applications/dev.hpsy.DS5Hub.desktop" \
+        "$SCRIPT_DIR/dev.hpsy.DS5Hub.desktop"
     do
         if [ -f "$candidate" ]; then
             template="$candidate"
@@ -323,7 +336,7 @@ install_desktop_entry() {
     done
 
     escaped_exec="$(desktop_escape "$LAUNCHER")"
-    TMP_DESKTOP="$(mktemp "$APPLICATIONS_DIR/.dev.hpsy.DualSense.desktop.XXXXXX")"
+    TMP_DESKTOP="$(mktemp "$APPLICATIONS_DIR/.dev.hpsy.DS5Hub.desktop.XXXXXX")"
     if [ -n "$template" ]; then
         DS5_DESKTOP_EXEC="$escaped_exec" awk '
             BEGIN { exec_line = "Exec=\"" ENVIRON["DS5_DESKTOP_EXEC"] "\"" }
@@ -338,15 +351,15 @@ install_desktop_entry() {
         {
             printf '%s\n' '[Desktop Entry]'
             printf '%s\n' 'Type=Application'
-            printf '%s\n' 'Name=DualSense Linux'
+            printf '%s\n' 'Name=DS5Hub Linux'
             printf '%s\n' 'GenericName=Controller Control Panel'
             printf '%s\n' 'Comment=DualSense controller control panel with audio, haptics and Bluetooth bridge'
             printf 'Exec="%s"\n' "$escaped_exec"
-            printf '%s\n' 'Icon=dev.hpsy.DualSense'
+            printf '%s\n' 'Icon=dev.hpsy.DS5Hub'
             printf '%s\n' 'Terminal=false'
             printf '%s\n' 'Categories=Settings;HardwareSettings;'
             printf '%s\n' 'StartupNotify=true'
-            printf '%s\n' 'StartupWMClass=dev.hpsy.DualSense'
+            printf '%s\n' 'StartupWMClass=dev.hpsy.DS5Hub'
         } > "$TMP_DESKTOP"
     fi
     chmod 644 -- "$TMP_DESKTOP"
@@ -363,7 +376,7 @@ install_icons() {
         for size_dir in "$APP_DIR/usr/share/icons/hicolor"/*; do
             [ -d "$size_dir/apps" ] || continue
             size_name="${size_dir##*/}"
-            for icon in "$size_dir/apps"/dev.hpsy.DualSense.*; do
+            for icon in "$size_dir/apps"/dev.hpsy.DS5Hub.*; do
                 [ -f "$icon" ] || continue
                 dest_dir="$ICON_ROOT/$size_name/apps"
                 mkdir -p -- "$dest_dir"
@@ -375,14 +388,14 @@ install_icons() {
 
     if [ "$icon_count" -eq 0 ]; then
         fallback_icon=""
-        if [ -f "$APP_DIR/dev.hpsy.DualSense.png" ]; then
-            fallback_icon="$APP_DIR/dev.hpsy.DualSense.png"
+        if [ -f "$APP_DIR/dev.hpsy.DS5Hub.png" ]; then
+            fallback_icon="$APP_DIR/dev.hpsy.DS5Hub.png"
         elif [ -e "$APP_DIR/.DirIcon" ]; then
             fallback_icon="$APP_DIR/.DirIcon"
         fi
         if [ -n "$fallback_icon" ]; then
             mkdir -p -- "$ICON_ROOT/256x256/apps"
-            cp -p -- "$fallback_icon" "$ICON_ROOT/256x256/apps/dev.hpsy.DualSense.png"
+            cp -p -- "$fallback_icon" "$ICON_ROOT/256x256/apps/dev.hpsy.DS5Hub.png"
             icon_count=1
         fi
     fi
@@ -390,7 +403,7 @@ install_icons() {
     if [ "$icon_count" -gt 0 ]; then
         info "已安装 $icon_count 个图标到: $ICON_ROOT"
     else
-        warn "未找到可安装的应用图标（dev.hpsy.DualSense.*）"
+        warn "未找到可安装的应用图标（dev.hpsy.DS5Hub.*）"
     fi
 }
 
@@ -399,6 +412,7 @@ install_for_user() {
     install_launcher
     install_desktop_entry
     install_icons
+    remove_legacy_user_install
     refresh_caches
 
     installed_version="$(read_package_version)"
@@ -649,28 +663,28 @@ resolve_root_script() {
     ROOT_SCRIPT=""
     # Prefer the helper shipped with the distribution directory we are running
     # from so an upgrade never executes an older installed helper.
-    if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
-        ROOT_SCRIPT="$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+    if [ -f "$SCRIPT_DIR/usr/share/ds5hub-linux/tools/setup_root.sh" ]; then
+        ROOT_SCRIPT="$SCRIPT_DIR/usr/share/ds5hub-linux/tools/setup_root.sh"
         return 0
     fi
-    if [ -f "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
-        ROOT_SCRIPT="$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+    if [ -f "$APP_DIR/usr/share/ds5hub-linux/tools/setup_root.sh" ]; then
+        ROOT_SCRIPT="$APP_DIR/usr/share/ds5hub-linux/tools/setup_root.sh"
         return 0
     fi
     return 1
 }
 
 current_root_script() {
-    if [ -f "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
-        printf '%s' "$SCRIPT_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
-    elif [ -f "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh" ]; then
-        printf '%s' "$APP_DIR/usr/share/dualsense-linux/tools/setup_root.sh"
+    if [ -f "$SCRIPT_DIR/usr/share/ds5hub-linux/tools/setup_root.sh" ]; then
+        printf '%s' "$SCRIPT_DIR/usr/share/ds5hub-linux/tools/setup_root.sh"
+    elif [ -f "$APP_DIR/usr/share/ds5hub-linux/tools/setup_root.sh" ]; then
+        printf '%s' "$APP_DIR/usr/share/ds5hub-linux/tools/setup_root.sh"
     fi
 }
 
 run_root_setup() {
     if ! resolve_root_script; then
-        printf '错误: 未找到 root 初始化脚本 usr/share/dualsense-linux/tools/setup_root.sh\n' >&2
+        printf '错误: 未找到 root 初始化脚本 usr/share/ds5hub-linux/tools/setup_root.sh\n' >&2
         return 1
     fi
     root_script_esc="$(dquote_escape "$ROOT_SCRIPT")"
@@ -731,9 +745,10 @@ uninstall_for_user() {
 
     info "移除用户级安装..."
     rm -rf -- "$APP_DIR"
-    rmdir -- "$DATA_HOME/dualsense-linux" 2>/dev/null || true
+    rmdir -- "$DATA_HOME/ds5hub-linux" 2>/dev/null || true
     rm -f -- "$LAUNCHER"
     rm -f -- "$DESKTOP_DEST"
+    remove_legacy_user_install
     remove_user_icons
     refresh_caches
 
