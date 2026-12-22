@@ -1772,6 +1772,252 @@ class EngineHardeningTests(unittest.TestCase):
             finally:
                 os.close(probe)
 
+    def test_stop_defers_pipeline_teardown_while_run_thread_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine({'mic_denoise': False})
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            eng._lock_fd = fd
+            eng.running.set()
+            link = FakeLink()
+            mic = FakeMic()
+            out = _FakeOut()
+            eng.link = link
+            eng._mic = mic
+            eng._out = out
+            teardown_calls = []
+            orig_teardown = eng._teardown_pipeline
+
+            def recording_teardown():
+                teardown_calls.append('teardown')
+                orig_teardown()
+
+            eng._teardown_pipeline = recording_teardown
+            release = threading.Event()
+
+            def slow_run():
+                release.wait(2.0)
+
+            run_thread = threading.Thread(target=slow_run, daemon=True)
+            run_thread.start()
+            eng._run_thread = run_thread
+            try:
+                with mock.patch.object(
+                        eng, '_join_thread', lambda _thread, _timeout: None):
+                    eng.stop()
+                self.assertEqual(teardown_calls, [])
+                self.assertFalse(link.closed)
+                self.assertFalse(mic.stopped)
+                self.assertIs(eng.link, link)
+                self.assertIs(eng._mic, mic)
+                self.assertIs(eng._out, out)
+                self.assertIs(eng._run_thread, run_thread)
+                self.assertIs(eng._lock_fd, fd)
+                self.assertIn('保留', eng.status['error'] or '')
+                release.set()
+                run_thread.join(1.0)
+                eng.stop()
+                self.assertEqual(teardown_calls, ['teardown'])
+                self.assertTrue(link.closed)
+                self.assertTrue(mic.stopped)
+                self.assertIsNone(eng.link)
+                self.assertIsNone(eng._mic)
+                self.assertIsNone(eng._out)
+                self.assertIsNone(eng._run_thread)
+                self.assertIsNone(eng._lock_fd)
+            finally:
+                release.set()
+                run_thread.join(1.0)
+                if eng._lock_fd is not None:
+                    try:
+                        os.close(eng._lock_fd)
+                    except OSError:
+                        pass
+
+    def test_start_reclaims_deferred_cleanup_and_stale_lock(self):
+        class FakeThread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+
+            def start(self):
+                self.ident = 123
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = self._engine({'mic_denoise': False})
+            lock_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            eng._lock_fd = fd
+            link = FakeLink()
+            mic = FakeMic()
+            out = _FakeOut()
+            eng.link = link
+            eng._mic = mic
+            eng._out = out
+            eng._deferred_cleanup = True
+            dead = threading.Thread(target=lambda: None, daemon=True)
+            dead.start()
+            dead.join(1.0)
+            eng._run_thread = dead
+            try:
+                with mock.patch.dict(
+                        os.environ, {'XDG_RUNTIME_DIR': tmp}, clear=False), \
+                        mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                        mock.patch.object(eng, '_start_event_server'), \
+                        mock.patch.object(engine_mod.threading, 'Thread',
+                                          FakeThread):
+                    self.assertTrue(eng.start())
+                self.assertFalse(eng._deferred_cleanup)
+                self.assertTrue(link.closed)
+                self.assertTrue(mic.stopped)
+                self.assertIsNone(eng.link)
+                self.assertIsNone(eng._mic)
+                self.assertIsNone(eng._out)
+                self.assertTrue(eng.running.is_set())
+                self.assertIsNot(eng._run_thread, dead)
+                self.assertIsNotNone(eng._lock_fd)
+                eng.stop()
+                self.assertIsNone(eng._lock_fd)
+            finally:
+                if eng._lock_fd is not None:
+                    try:
+                        os.close(eng._lock_fd)
+                    except OSError:
+                        pass
+
+    def test_bridge_blocking_start_does_not_hold_locks(self):
+        eng = self._engine({'connection': 'auto', 'bridge_auto': True},
+                           manage_bridge=True)
+        eng.running.set()
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingBridge:
+            def __init__(self):
+                self.running = False
+                self.error = None
+                self.stop_calls = 0
+
+            def start(self):
+                started.set()
+                release.wait(2.0)
+                self.running = True
+                return True
+
+            def stop(self):
+                self.stop_calls += 1
+                self.running = False
+
+        bridge_ = BlockingBridge()
+        with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device', return_value=raw), \
+                mock.patch('ds5.bridge.Bridge', return_value=bridge_):
+            step_thread = threading.Thread(
+                target=eng._bridge_step, daemon=True)
+            step_thread.start()
+            self.assertTrue(started.wait(1.0))
+            # State lock must be free while Bridge.start() blocks.
+            probe_ready = threading.Event()
+
+            def probe_lock():
+                with eng._bridge_lock:
+                    probe_ready.set()
+
+            probe = threading.Thread(target=probe_lock, daemon=True)
+            probe.start()
+            self.assertTrue(probe_ready.wait(0.5))
+            probe.join(1.0)
+            stop_thread = threading.Thread(target=eng.stop, daemon=True)
+            stop_thread.start()
+            deadline = time.monotonic() + 1.0
+            while ((not eng._stopping or eng.running.is_set())
+                   and time.monotonic() < deadline):
+                time.sleep(0.005)
+            self.assertTrue(eng._stopping)
+            self.assertFalse(eng.running.is_set())
+            time.sleep(0.02)
+            self.assertTrue(stop_thread.is_alive())
+            # stop() must wait for the in-flight start without holding
+            # _lifecycle_lock.
+            lifecycle_ready = threading.Event()
+
+            def probe_lifecycle():
+                with eng._lifecycle_lock:
+                    lifecycle_ready.set()
+
+            probe2 = threading.Thread(target=probe_lifecycle, daemon=True)
+            probe2.start()
+            self.assertTrue(lifecycle_ready.wait(0.5))
+            probe2.join(1.0)
+            release.set()
+            step_thread.join(2.0)
+            stop_thread.join(2.0)
+        self.assertFalse(step_thread.is_alive())
+        self.assertFalse(stop_thread.is_alive())
+        self.assertGreaterEqual(bridge_.stop_calls, 1)
+        self.assertFalse(bridge_.running)
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'off')
+
+    def test_bridge_blocking_stop_does_not_hold_state_lock(self):
+        eng = self._engine({'connection': 'auto', 'bridge_auto': False},
+                           manage_bridge=True)
+        eng.running.set()
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingStopBridge:
+            def __init__(self):
+                self.running = True
+                self.error = None
+                self.stop_calls = 0
+                self.driver_state = None
+                self.driver_error = None
+                self.detach_error = None
+                self.cleanup_errors = []
+                self._attached = False
+                self.attached_port = None
+
+            def stop(self):
+                self.stop_calls += 1
+                started.set()
+                release.wait(2.0)
+                self.running = False
+
+        bridge_ = BlockingStopBridge()
+        eng._bridge = bridge_
+        with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]):
+            step_thread = threading.Thread(
+                target=eng._bridge_step, daemon=True)
+            step_thread.start()
+            self.assertTrue(started.wait(1.0))
+            probe_ready = threading.Event()
+
+            def probe_lock():
+                with eng._bridge_lock:
+                    probe_ready.set()
+
+            probe = threading.Thread(target=probe_lock, daemon=True)
+            probe.start()
+            self.assertTrue(probe_ready.wait(0.5))
+            probe.join(1.0)
+            release.set()
+            step_thread.join(2.0)
+        self.assertFalse(step_thread.is_alive())
+        self.assertGreaterEqual(bridge_.stop_calls, 1)
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'off')
+
     def test_concurrent_stop_calls_are_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             eng = self._engine()

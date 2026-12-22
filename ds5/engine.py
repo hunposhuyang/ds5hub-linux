@@ -122,6 +122,11 @@ class Engine:
         self.link = None
         self.running = threading.Event()
         self._lifecycle_lock = threading.RLock()
+        self._lifecycle_cond = threading.Condition(self._lifecycle_lock)
+        self._stopping = False
+        self._stopping_thread = None
+        self._generation = 0
+        self._deferred_cleanup = False
         self.status = {'device': None, 'bus': None, 'virtual': False, 'battery': None, 'haptics': False,
                        'mic': False, 'audio': False, 'monitor': False,
                        'monitor_error': None, 'audio_backend': None, 'error': None,
@@ -143,7 +148,9 @@ class Engine:
                        'default_sink_restored': False,
                        'can_switch_default_sink': False}
         self._bridge = None
-        self._bridge_lock = threading.Lock()
+        self._bridge_lock = threading.RLock()
+        self._bridge_cond = threading.Condition(self._bridge_lock)
+        self._bridge_busy = False
         self._bridge_retry_at = 0.0
         self._lock_fd = None
         self._run_thread = None
@@ -271,9 +278,15 @@ class Engine:
                 self._teardown_pipeline()
             except Exception:
                 pass
-        with self._bridge_lock:
-            if self._bridge is not None:
-                self._stop_bridge_locked()
+            self._deferred_cleanup = False
+        else:
+            # The still-live run thread owns the pipeline and link; it will
+            # tear them down when it observes running cleared.
+            self._deferred_cleanup = True
+        with self._bridge_cond:
+            has_bridge = self._bridge is not None
+        if has_bridge:
+            self._stop_bridge_locked()
         self._stop_event_server()
         if not run_alive:
             self._release_lock()
@@ -325,13 +338,28 @@ class Engine:
         return '/tmp', None
 
     def start(self):
-        with self._lifecycle_lock:
+        with self._lifecycle_cond:
+            while self._stopping:
+                self._lifecycle_cond.wait()
             if self.running.is_set():
                 return True
             old_run = getattr(self, '_run_thread', None)
             if _thread_alive(old_run):
                 self.status['error'] = '上一个引擎线程仍在退出'
                 return False
+            if getattr(self, '_deferred_cleanup', False):
+                # A previous stop deferred cleanup because the run thread was
+                # still alive; it has now exited, so leftovers can be reclaimed
+                # safely before starting a new generation.
+                try:
+                    self._teardown_pipeline()
+                except Exception:
+                    pass
+                try:
+                    self._close_link()
+                except Exception:
+                    pass
+                self._deferred_cleanup = False
             if getattr(self, '_lock_fd', None) is not None:
                 self._release_lock()
                 self._run_thread = None
@@ -378,6 +406,8 @@ class Engine:
                 self._lock_fd = None
                 self.status['error'] = f'无法获取引擎锁: {exc}'
                 return False
+            self._generation += 1
+            generation = self._generation
             self.running.set()
             try:
                 self._capture_default_sink_baseline()
@@ -387,7 +417,8 @@ class Engine:
                 self._run_thread.start()
                 if self.manage_bridge:
                     self._bridge_thread = threading.Thread(
-                        target=self._bridge_loop, daemon=True, name='ds5-bridge')
+                        target=self._bridge_loop, args=(generation,),
+                        daemon=True, name='ds5-bridge')
                     self._bridge_thread.start()
             except BaseException as exc:
                 self._abort_start_failure(exc)
@@ -483,42 +514,108 @@ class Engine:
             self._bridge_cleanup_retry_at = 0.0
             self._bridge_cleanup_retry_delay = 5.0
 
-    def _retry_bridge_cleanup_locked(self):
-        b = self._bridge_cleanup_retry
-        if b is None:
-            return
-        now = time.monotonic()
-        if now < self._bridge_cleanup_retry_at:
-            return
+    def _acquire_bridge_lease(self, *, wait, require_running):
+        with self._bridge_cond:
+            if wait:
+                while self._bridge_busy:
+                    self._bridge_cond.wait()
+            elif self._bridge_busy:
+                return False
+            if require_running and not self.running.is_set():
+                return False
+            self._bridge_busy = True
+            return True
+
+    def _release_bridge_lease(self):
+        with self._bridge_cond:
+            self._bridge_busy = False
+            self._bridge_cond.notify_all()
+
+    def _retry_bridge_cleanup_owned(self):
+        with self._bridge_cond:
+            b = self._bridge_cleanup_retry
+            if b is None:
+                return
+            now = time.monotonic()
+            if now < self._bridge_cleanup_retry_at:
+                return
+        stop_err = None
         try:
             b.stop()
         except Exception as exc:
-            self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
-        self._retain_bridge_for_cleanup_locked(b)
-        if self._bridge_cleanup_retry is b:
-            delay = min(60.0, max(5.0, self._bridge_cleanup_retry_delay * 2.0))
-            self._bridge_cleanup_retry_delay = delay
-            self._bridge_cleanup_retry_at = time.monotonic() + delay
+            stop_err = f'{type(exc).__name__}: {exc}'
+        with self._bridge_cond:
+            if stop_err:
+                self._merge_bridge_error(stop_err)
+            self._retain_bridge_for_cleanup_locked(b)
+            if self._bridge_cleanup_retry is b:
+                delay = min(60.0, max(
+                    5.0, self._bridge_cleanup_retry_delay * 2.0))
+                self._bridge_cleanup_retry_delay = delay
+                self._bridge_cleanup_retry_at = time.monotonic() + delay
 
-    def _stop_bridge_locked(self):
-        b = self._bridge
-        self._bridge = None
+    def _retry_bridge_cleanup_locked(self):
+        if not self._acquire_bridge_lease(
+                wait=True, require_running=False):
+            return
+        try:
+            self._retry_bridge_cleanup_owned()
+        finally:
+            self._release_bridge_lease()
+
+    def _stop_bridge_owned(self, b):
+        stop_err = None
         if b is not None:
             try:
                 b.stop()
             except Exception as exc:
-                self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
-            self._retain_bridge_for_cleanup_locked(b)
-        self.status['bridge'] = 'off'
+                stop_err = f'{type(exc).__name__}: {exc}'
+        with self._bridge_cond:
+            if stop_err:
+                self._merge_bridge_error(stop_err)
+            if b is not None:
+                if self._bridge is b:
+                    self._bridge = None
+                self._retain_bridge_for_cleanup_locked(b)
+            self.status['bridge'] = 'off'
+
+    def _stop_bridge_locked(self):
+        if not self._acquire_bridge_lease(
+                wait=True, require_running=False):
+            return
+        try:
+            with self._bridge_cond:
+                b = self._bridge
+            self._stop_bridge_owned(b)
+        finally:
+            self._release_bridge_lease()
 
     def stop(self):
-        with self._lifecycle_lock:
+        current = threading.current_thread()
+        with self._lifecycle_cond:
+            if self._stopping and self._stopping_thread is current:
+                return
+            while self._stopping:
+                self._lifecycle_cond.wait()
+            self._stopping = True
+            self._stopping_thread = current
             self.running.clear()
-            run_thread = getattr(self, '_run_thread', None)
-            self._join_thread(run_thread, 2.0)
-            if (getattr(self, '_run_thread', None) is run_thread
-                    and not _thread_alive(run_thread)):
-                self._run_thread = None
+        try:
+            self._stop_impl()
+        finally:
+            with self._lifecycle_cond:
+                self._stopping = False
+                self._stopping_thread = None
+                self._lifecycle_cond.notify_all()
+
+    def _stop_impl(self):
+        run_thread = getattr(self, '_run_thread', None)
+        self._join_thread(run_thread, 2.0)
+        run_alive = _thread_alive(run_thread)
+        if (getattr(self, '_run_thread', None) is run_thread
+                and not run_alive):
+            self._run_thread = None
+        if not run_alive:
             audio_thread = getattr(self, '_audio_thread', None)
             self._join_thread(audio_thread, 1.5)
             self._reap_retiring_audio_threads(0.05)
@@ -526,57 +623,65 @@ class Engine:
                 self._teardown_pipeline()
             except Exception:
                 pass
-            link = self.link
-            if link is not None:
-                try:
-                    self._apply_triggers_off()
-                except Exception:
-                    pass
-                close_error = None
-                try:
-                    link.close()
-                except Exception as exc:
-                    close_error = f'{type(exc).__name__}: {exc}'
-                if self.link is link:
-                    self.link = None
-                link_error = getattr(link, 'error', None) or close_error
-                if link_error:
-                    self._record_status_error(f'link: {link_error}')
-            # Acquire the bridge lock so an in-flight _bridge_step() finishes and
-            # cannot start a new bridge after stop() returns.
-            with self._bridge_lock:
-                self._stop_bridge_locked()
-            bridge_thread = getattr(self, '_bridge_thread', None)
-            self._join_thread(bridge_thread, 2.0)
-            if (getattr(self, '_bridge_thread', None) is bridge_thread
-                    and not _thread_alive(bridge_thread)):
-                self._bridge_thread = None
-            with self._bridge_lock:
-                if self._bridge is not None:
-                    self._stop_bridge_locked()
-                self._bridge_cleanup_retry_at = 0.0
-                try:
-                    self._retry_bridge_cleanup_locked()
-                except Exception as exc:
-                    self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
             try:
-                self._stop_event_server()
+                self._close_link()
             except Exception:
                 pass
-            run_still_alive = _thread_alive(run_thread)
-            if run_still_alive:
-                self._record_status_error('引擎线程退出超时，保留引擎锁')
-            else:
-                if getattr(self, '_run_thread', None) is run_thread:
-                    self._run_thread = None
-                self._release_lock()
+            self._deferred_cleanup = False
+        else:
+            # The run thread still owns the pipeline and link; its finally
+            # block tears them down once it observes running cleared.  Do not
+            # touch them (or join the audio thread) concurrently.
+            self._deferred_cleanup = True
+        # Wait for an in-flight bridge step and tear down the bridge without
+        # holding _lifecycle_lock across blocking Bridge calls.
+        self._stop_bridge_locked()
+        bridge_thread = getattr(self, '_bridge_thread', None)
+        self._join_thread(bridge_thread, 2.0)
+        if (getattr(self, '_bridge_thread', None) is bridge_thread
+                and not _thread_alive(bridge_thread)):
+            self._bridge_thread = None
+        with self._bridge_cond:
+            has_bridge = self._bridge is not None
+        if has_bridge:
+            self._stop_bridge_locked()
+        with self._bridge_cond:
+            self._bridge_cleanup_retry_at = 0.0
+        try:
+            self._retry_bridge_cleanup_locked()
+        except Exception as exc:
+            self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
+        try:
+            self._stop_event_server()
+        except Exception:
+            pass
+        if _thread_alive(run_thread):
+            self._record_status_error('引擎线程退出超时，保留引擎锁')
+            return
+        if self._deferred_cleanup:
+            # The run thread exited while stop() was waiting on the bridge;
+            # it may have been a run thread that did not finish its own
+            # pipeline cleanup, so reclaim leftovers now that it is gone.
+            try:
+                self._teardown_pipeline()
+            except Exception:
+                pass
+            try:
+                self._close_link()
+            except Exception:
+                pass
+            self._deferred_cleanup = False
+        if getattr(self, '_run_thread', None) is run_thread:
+            self._run_thread = None
+        self._release_lock()
 
     def _bridge_auto_on(self):
         return self.manage_bridge and bool(self.config.get('bridge_auto'))
 
     def _bridge_running(self):
-        b = self._bridge
-        return bool(b is not None and getattr(b, 'running', False))
+        with self._bridge_cond:
+            b = self._bridge
+            return bool(b is not None and getattr(b, 'running', False))
 
     def _mic_controls(self):
         return (
@@ -586,92 +691,136 @@ class Engine:
             bool(self.config.get('mic_rnnoise')),
         )
 
-    def _bridge_step(self):
+    def _bridge_step(self, generation=None):
         from .bridge import Bridge
-        with self._bridge_lock:
-            if not self.running.is_set():
+        if generation is not None and generation != self._generation:
+            return
+        if not self._acquire_bridge_lease(
+                wait=False, require_running=True):
+            return
+        try:
+            if generation is not None and generation != self._generation:
                 return
-            self._retry_bridge_cleanup_locked()
-            want = self._bridge_auto_on()
-            usb_phys = any(d.bus == 'usb' and not d.virtual
-                           for d in enumerate_devices())
+            self._bridge_step_owned(Bridge)
+        finally:
+            self._release_bridge_lease()
+
+    def _bridge_step_owned(self, Bridge):
+        # Run pending cleanup retries outside the state lock.
+        self._retry_bridge_cleanup_owned()
+        if not self.running.is_set():
+            return
+        want = self._bridge_auto_on()
+        usb_phys = any(d.bus == 'usb' and not d.virtual
+                       for d in enumerate_devices())
+        with self._bridge_cond:
             b = self._bridge
-            if b is not None and b.running:
-                if not want or usb_phys:
-                    self._stop_bridge_locked()
+            bridge_running = bool(b is not None and b.running)
+        if bridge_running:
+            if not want or usb_phys:
+                self._stop_bridge_owned(b)
+                with self._bridge_cond:
                     self.status['bridge'] = 'usb' if usb_phys else 'off'
-                return
-            if b is not None and not b.running:
-                err = getattr(b, 'error', None)
-                if not err:
-                    err = getattr(getattr(b, 'backend', None), 'error', None)
-                try:
-                    b.stop()
-                except Exception as exc:
-                    self._merge_bridge_error(
-                        f'{type(exc).__name__}: {exc}')
-                after_err = getattr(b, 'error', None)
+            return
+        if b is not None:
+            err = getattr(b, 'error', None)
+            if not err:
+                err = getattr(getattr(b, 'backend', None), 'error', None)
+            stop_err = None
+            try:
+                b.stop()
+            except Exception as exc:
+                stop_err = f'{type(exc).__name__}: {exc}'
+            after_err = getattr(b, 'error', None)
+            with self._bridge_cond:
+                if stop_err:
+                    self._merge_bridge_error(stop_err)
                 self._retain_bridge_for_cleanup_locked(b)
-                self._bridge = None
-                b = None
+                if self._bridge is b:
+                    self._bridge = None
                 if want and not usb_phys:
                     self.status['bridge'] = 'error'
                     self._merge_bridge_error(after_err or err)
                     self._bridge_retry_at = 0.0
-            if want and not usb_phys and self._bridge is None \
-                    and self._bridge_cleanup_retry is None \
-                    and time.monotonic() >= self._bridge_retry_at:
-                bt = find_device('bt')
-                if bt is not None and not self.running.is_set():
-                    return
-                if bt is not None:
-                    b = Bridge()
-                    if hasattr(b, 'set_mic_controls'):
-                        b.set_mic_controls(*self._mic_controls())
+        if not self.running.is_set():
+            return
+        with self._bridge_cond:
+            eligible = (
+                want and not usb_phys
+                and self._bridge is None
+                and self._bridge_cleanup_retry is None
+                and time.monotonic() >= self._bridge_retry_at)
+        if eligible:
+            bt = find_device('bt')
+            if bt is not None and not self.running.is_set():
+                return
+            if bt is not None:
+                b = Bridge()
+                if hasattr(b, 'set_mic_controls'):
+                    b.set_mic_controls(*self._mic_controls())
+                with self._bridge_cond:
+                    if (not self.running.is_set()
+                            or self._bridge is not None
+                            or self._bridge_cleanup_retry is not None
+                            or time.monotonic() < self._bridge_retry_at):
+                        return
                     self._bridge = b
-                    started = b.start()
-                    if started and self.running.is_set():
+                started = b.start()
+                if started and self.running.is_set():
+                    with self._bridge_cond:
                         self.status['bridge'] = 'running'
                         self.status['bridge_error'] = None
                         self._capture_bridge_diagnostics(b)
-                    elif started:
-                        # stop() cleared running while start() was in flight;
-                        # tear the just-started bridge down before returning.
-                        try:
-                            b.stop()
-                        except Exception as exc:
-                            self._merge_bridge_error(
-                                f'{type(exc).__name__}: {exc}')
+                    return
+                if started:
+                    # stop() cleared running while start() was in flight;
+                    # tear the just-started bridge down before returning.
+                    stop_err = None
+                    try:
+                        b.stop()
+                    except Exception as exc:
+                        stop_err = f'{type(exc).__name__}: {exc}'
+                    with self._bridge_cond:
+                        if stop_err:
+                            self._merge_bridge_error(stop_err)
                         if self._bridge is b:
                             self._bridge = None
                         err = getattr(b, 'error', None)
                         self._merge_bridge_error(err)
                         self._retain_bridge_for_cleanup_locked(b)
                         self.status['bridge'] = 'off'
-                        return
-                    else:
-                        err = b.error
-                        stop_err = None
-                        try:
-                            b.stop()
-                        except Exception as exc:
-                            stop_err = f'{type(exc).__name__}: {exc}'
-                        after_err = getattr(b, 'error', None)
+                    return
+                err = getattr(b, 'error', None)
+                stop_err = None
+                try:
+                    b.stop()
+                except Exception as exc:
+                    stop_err = f'{type(exc).__name__}: {exc}'
+                after_err = getattr(b, 'error', None)
+                with self._bridge_cond:
+                    if self._bridge is b:
                         self._bridge = None
-                        self._retain_bridge_for_cleanup_locked(b)
-                        self.status['bridge'] = 'error'
-                        self.status['bridge_error'] = None
-                        self._merge_bridge_error(after_err or err)
-                        self._merge_bridge_error(stop_err)
-                        self._bridge_retry_at = time.monotonic() + 5.0
-            elif not want or usb_phys:
+                    self._retain_bridge_for_cleanup_locked(b)
+                    self.status['bridge'] = 'error'
+                    self.status['bridge_error'] = None
+                    self._merge_bridge_error(after_err or err)
+                    self._merge_bridge_error(stop_err)
+                    self._bridge_retry_at = time.monotonic() + 5.0
+            return
+        if not want or usb_phys:
+            with self._bridge_cond:
                 self.status['bridge'] = 'usb' if usb_phys else 'off'
 
-    def _bridge_loop(self):
-        while self.running.is_set():
+    def _bridge_loop(self, generation=None):
+        if generation is None:
+            generation = self._generation
+        while (self.running.is_set()
+               and generation == self._generation):
             try:
-                self._bridge_step()
+                self._bridge_step(generation)
             except Exception as exc:
+                if generation != self._generation:
+                    break
                 self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
             time.sleep(1.0)
 
@@ -681,7 +830,11 @@ class Engine:
         while self.running.is_set() and time.monotonic() < deadline:
             devs = enumerate_devices()
             with self._bridge_lock:
-                bridge_present = self._bridge is not None
+                # While a bridge operation (blocking start/stop/cleanup) is
+                # in flight the bridge may be temporarily unset; treat that as
+                # present so the run loop never races it on the raw BT hidraw.
+                bridge_present = (self._bridge is not None
+                                  or self._bridge_busy)
                 bridge_running = self._bridge_running()
             usb = [d for d in devs if d.bus == 'usb']
             usb_phys = [d for d in usb if not d.virtual]
@@ -725,7 +878,8 @@ class Engine:
         return any(d.bus == 'usb' and d.virtual for d in enumerate_devices())
 
     def _run(self):
-        while self.running.is_set():
+        generation = self._generation
+        while self.running.is_set() and generation == self._generation:
             dev = self._pick_device(timeout=5)
             if dev is None:
                 self._discard_pending_events()
@@ -738,28 +892,19 @@ class Engine:
                 self.status['error'] = str(exc)
                 time.sleep(1.0)
                 continue
-            if not self.running.is_set():
+            if (not self.running.is_set()
+                    or generation != self._generation):
                 link = self.link
-                try:
-                    self._apply_triggers_off()
-                except Exception:
-                    pass
-                close_error = None
-                try:
-                    link.close()
-                except Exception as exc:
-                    close_error = f'{type(exc).__name__}: {exc}'
-                if self.link is link:
-                    self.link = None
-                link_error = getattr(link, 'error', None) or close_error
-                if link_error:
-                    self._record_status_error(f'link: {link_error}')
+                if link is not None:
+                    self._close_link(link)
                 return
             self.status.update(device=dev.path, bus=dev.bus, virtual=dev.virtual, error=None)
             self._speaker_sig = None
             try:
                 self._setup_pipeline(dev)
-                while self.running.is_set() and not self.link.stop.is_set():
+                while (self.running.is_set()
+                       and generation == self._generation
+                       and not self.link.stop.is_set()):
                     if self._should_switch_to_virtual(dev):
                         break
                     self._tick()
@@ -767,30 +912,19 @@ class Engine:
             except Exception as exc:
                 self.status['error'] = f'{type(exc).__name__}: {exc}'
             finally:
-                link = self.link
-                try:
-                    self._teardown_pipeline()
-                except Exception:
-                    pass
-                if link is not None:
+                if generation == self._generation:
+                    link = self.link
                     try:
-                        self._apply_triggers_off()
+                        self._teardown_pipeline()
                     except Exception:
                         pass
-                    close_error = None
-                    try:
-                        link.close()
-                    except Exception as exc:
-                        close_error = f'{type(exc).__name__}: {exc}'
-                    if self.link is link:
-                        self.link = None
-                    link_error = getattr(link, 'error', None) or close_error
-                    if link_error:
-                        self._record_status_error(f'link: {link_error}')
-                self.status.update(device=None, bus=None, virtual=False,
-                                   battery=None, haptics=False, mic=False,
-                                   audio=False, monitor=False,
-                                   monitor_error=None, audio_backend=None)
+                    if link is not None:
+                        self._close_link(link)
+                    self.status.update(device=None, bus=None, virtual=False,
+                                       battery=None, haptics=False, mic=False,
+                                       audio=False, monitor=False,
+                                       monitor_error=None, audio_backend=None)
+                    self._deferred_cleanup = False
             time.sleep(0.5)
 
     # ---------- pipeline ----------
@@ -1746,6 +1880,10 @@ class Engine:
                 block = np.concatenate((block, pad), axis=0)
             elif block.shape[0] > HOP:
                 block = block[:HOP]
+            if stop_event is not None and stop_event.is_set():
+                return
+            if not self.running.is_set():
+                return
             try:
                 self._process_block(block)
             except Exception as exc:
@@ -1810,11 +1948,33 @@ class Engine:
                 expected=out, error=f'alsa: {write_error}')
 
     # ---------- speaker / trigger cleanup ----------
-    def _apply_triggers_off(self):
-        if self.link is None:
+    def _apply_triggers_off(self, link=None):
+        if link is None:
+            link = self.link
+        if link is None:
             return
         off = triggers.effect_off()
-        self.link.send_output(right_effect=off, left_effect=off)
+        link.send_output(right_effect=off, left_effect=off)
+
+    def _close_link(self, link=None):
+        if link is None:
+            link = self.link
+        if link is None:
+            return
+        try:
+            self._apply_triggers_off(link)
+        except Exception:
+            pass
+        close_error = None
+        try:
+            link.close()
+        except Exception as exc:
+            close_error = f'{type(exc).__name__}: {exc}'
+        if self.link is link:
+            self.link = None
+        link_error = getattr(link, 'error', None) or close_error
+        if link_error:
+            self._record_status_error(f'link: {link_error}')
 
     def _speaker_fields(self):
         enabled = bool(self.config.get('speaker_enabled'))
