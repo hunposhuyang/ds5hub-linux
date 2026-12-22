@@ -1862,12 +1862,29 @@ class IsoPacingTests(UsbipTestBase):
         sock = self.open_import()
         for seq in (1, 2):
             sock.sendall(self._iso_out(seq, 8))
-        times = []
         for _ in range(2):
             ret = recv_ret_submit(sock, proto.USBIP_DIR_OUT)
             self.assertEqual(ret.status, 0)
-            times.append(time.monotonic())
-        self.assertGreaterEqual(times[1] - times[0], 0.004)
+
+        # Verify pacing offsets deterministically instead of comparing
+        # client wall-clock receive times: when the pacer thread is delayed
+        # on a busy CI runner, multiple due replies can be flushed in one
+        # burst and make a real-time lower bound flaky.
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        server._lifecycle_state = "running"
+        server._run_token = object()
+        client = object()
+        ep_key = (0x01, proto.USBIP_DIR_OUT)
+        with mock.patch.object(
+                server_module, "time",
+                mock.Mock(monotonic=mock.Mock(return_value=1000.0))):
+            for seq in (1, 2):
+                self.assertTrue(server._enqueue_iso(
+                    client, ep_key, 8, seq, b"reply",
+                    run_token=server._run_token))
+        dues = sorted(float(item[0]) for item in server._pace_heap)
+        self.assertAlmostEqual(
+            dues[1] - dues[0], 8 * server.ISO_FRAME_SECONDS, places=6)
 
     def test_pacing_queue_bounds_reject_with_stall_and_cleanup(self):
         server = self.server
