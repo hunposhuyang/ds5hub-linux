@@ -2280,6 +2280,7 @@ class PwOut:
         self._backend = None
         self._sample_format = 's16'
         self._stdin_fd = None
+        self._target_sink_id = None
         self._lock = threading.RLock()
 
     @property
@@ -2421,6 +2422,10 @@ class PwOut:
         item = self._stream_input()
         if item is None or item.get('index') is None:
             return False
+        current_sink = item.get('sink')
+        if (self._target_sink_id is not None
+                and current_sink == self._target_sink_id):
+            return False
         if self._env is None:
             rc, out, _ = _run_cmd(
                 ['pactl', 'list', 'short', 'sinks'], timeout=2.0)
@@ -2439,7 +2444,11 @@ class PwOut:
                 except ValueError:
                     pass
                 break
-        if want is None or item.get('sink') == want:
+        if want is None:
+            self._target_sink_id = None
+            return False
+        self._target_sink_id = want
+        if current_sink == want:
             return False
         if self._env is None:
             rc, _, _ = _run_cmd(
@@ -2528,6 +2537,7 @@ class PwOut:
             proc = self._proc
             self._proc = None
             self._stdin_fd = None
+            self._target_sink_id = None
             if proc is None:
                 return
             try:

@@ -1229,6 +1229,58 @@ class BridgeDeferredCleanupTests(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_bridge_stop_defers_dev_close_until_workers_exit(self):
+        class BlockingBt(FakeBtDev):
+            def __init__(self):
+                super().__init__()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def read_report(self, size=78, timeout_ms=50):
+                self.entered.set()
+                self.release.wait(2.0)
+                return None
+
+        class FakeDev:
+            def __init__(self):
+                self.close_calls = 0
+
+            def close(self):
+                self.close_calls += 1
+
+        bt = BlockingBt()
+        backend = BridgeBackend(bt)
+        backend.THREAD_JOIN_TIMEOUT = 0.05
+        backend.start()
+        dev = FakeDev()
+        b = Bridge(port=0)
+        b.backend = backend
+        b.dev = dev
+        b._running = True
+        try:
+            self.assertTrue(bt.entered.wait(1.0))
+            b.stop()
+            self.assertIsNone(b.backend)
+            self.assertIsNone(b.dev)
+            self.assertFalse(b.running)
+            self.assertEqual(dev.close_calls, 0)
+            bt.release.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and dev.close_calls == 0:
+                time.sleep(0.005)
+            self.assertEqual(dev.close_calls, 1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and backend._reaper is not None:
+                time.sleep(0.005)
+            b.stop()
+            self.assertEqual(dev.close_calls, 1)
+        finally:
+            bt.release.set()
+            try:
+                backend.stop_all()
+            except Exception:
+                pass
+
     def test_bridge_mic_controls_concurrent_with_stop_is_safe(self):
         backend = BridgeBackend(FakeBtDev())
         backend.set_mic_controls(True, 0.5, -38.0, False)

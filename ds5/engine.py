@@ -1512,7 +1512,7 @@ class Engine:
             ensure = getattr(active_mic, 'ensure_default_sink', None)
             if (callable(ensure)
                     and now >= getattr(self, '_mic_default_sink_check_at', 0.0)):
-                self._mic_default_sink_check_at = now + 1.0
+                self._mic_default_sink_check_at = now + 2.0
                 try:
                     ensure(force=True)
                 except Exception:
@@ -1940,6 +1940,6 @@ class Engine:
             self._refresh_tap_if_needed()
             self._ensure_audio_target()
         if now >= self._vol_check_at:
-            self._vol_check_at = now + 1.0
+            self._vol_check_at = now + 2.0
             self._refresh_sink_volume()
         self._sync_mic()

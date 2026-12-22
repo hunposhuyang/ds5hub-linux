@@ -526,6 +526,8 @@ class BridgeBackend(DeviceBackend):
         self._cleanup_done = False
         self._lifecycle_lock = threading.Lock()
         self._reaper = None
+        self._exit_callback = None
+        self._exit_callback_fired = False
         self._finish_close_done = False
         self.mic = MicStream()
         self.mic_enabled = False
@@ -1222,11 +1224,40 @@ class BridgeBackend(DeviceBackend):
                 except Exception:
                     pass
         try:
-            self._finish_close(reset_mic=True)
+            try:
+                self._finish_close(reset_mic=True)
+            finally:
+                self._fire_exit_callback()
         finally:
             with self._lifecycle_lock:
                 if self._reaper is current:
                     self._reaper = None
+
+    def _fire_exit_callback(self):
+        with self._lifecycle_lock:
+            callback = self._exit_callback
+            if callback is None or self._exit_callback_fired:
+                return
+            if any(t.is_alive() for t in self.threads):
+                return
+            self._exit_callback = None
+            self._exit_callback_fired = True
+        try:
+            callback()
+        except Exception as exc:
+            log.warning('deferred backend cleanup failed: %s', exc)
+
+    def set_exit_callback(self, callback):
+        """Run *callback* once all backend worker threads have exited."""
+        if callback is None:
+            return
+        with self._lifecycle_lock:
+            self._exit_callback = callback
+            self._exit_callback_fired = False
+            alive = [t for t in self.threads if t.is_alive()]
+        if alive:
+            self._schedule_reaper(alive)
+        self._fire_exit_callback()
 
     def _schedule_reaper(self, alive):
         if not alive:
@@ -1297,6 +1328,7 @@ class BridgeBackend(DeviceBackend):
         finally:
             if not alive:
                 self._finish_close(reset_mic=not mic_reset)
+                self._fire_exit_callback()
             else:
                 # Do not block Bridge.stop() on a stuck worker, but ensure the
                 # native resources are still released once it exits.
@@ -1917,8 +1949,16 @@ class Bridge:
             self.attached_port = None
         return False
 
+    def _close_deferred_device(self, dev):
+        try:
+            dev.close()
+        except Exception as exc:
+            self._record_cleanup_error(
+                f'关闭蓝牙设备失败: {exc}')
+
     def stop(self):
         with self.lock:
+            backend = None
             try:
                 try:
                     detached = self._detach_vhci()
@@ -1948,11 +1988,11 @@ class Bridge:
             finally:
                 dev, self.dev = self.dev, None
                 if dev is not None:
-                    try:
-                        dev.close()
-                    except Exception as exc:
-                        self._record_cleanup_error(
-                            f'关闭蓝牙设备失败: {exc}')
+                    attach = getattr(backend, 'set_exit_callback', None)
+                    if callable(attach):
+                        attach(lambda d=dev: self._close_deferred_device(d))
+                    else:
+                        self._close_deferred_device(dev)
                 grabbed, self.grabbed = self.grabbed, []
                 for fd in grabbed:
                     try:
