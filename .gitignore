@@ -1,10 +1,40 @@
+# Python
 .venv/
+venv/
 __pycache__/
-*.pyc
-*.pyo
-*.log
-*.tmp
-.mimosa/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Build and release artifacts
 build/
+dist/
 *.AppImage
 squashfs-root/
+*.deb
+*.rpm
+*.tar.gz
+
+# Logs and temp files
+*.log
+*.tmp
+
+# Local tool state and secrets
+.mimosa/
+.env
+.env.*
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
