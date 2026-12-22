@@ -1525,7 +1525,8 @@ class App(Adw.Application):
         if (self._setup_dialog is not None or self._setup_in_progress
                 or self._uninstall_in_progress):
             return False
-        if not appimage.should_show_first_run_prompt():
+        show_welcome = appimage.should_show_first_run_prompt()
+        if not show_welcome and not appimage.should_offer_setup_prompt():
             return False
         if self.win is None:
             return False
@@ -1534,10 +1535,11 @@ class App(Adw.Application):
         except Exception:
             needs_setup = True
         if needs_setup:
-            heading = '首次启动：需要配置系统权限'
+            heading = ('首次启动：需要配置系统权限' if show_welcome
+                       else '需要配置系统权限')
             body = (
                 '欢迎使用 DS5Hub Linux。\n\n'
-                '首次使用前需要完成一次管理员权限配置，用于加载内核模块、'
+                '使用前需要完成一次管理员权限配置，用于加载内核模块、'
                 '安装 udev 规则并授权访问 DualSense 设备。\n\n'
                 '点击「立即配置」后会弹出系统授权窗口，请输入当前账号的 '
                 'sudo/管理员密码。\n\n'
@@ -1575,6 +1577,10 @@ class App(Adw.Application):
             appimage.mark_first_run_prompted()
         except Exception:
             log.debug('无法写入首次启动标记', exc_info=True)
+        try:
+            appimage.mark_prompted()
+        except Exception:
+            log.debug('无法写入权限配置提示标记', exc_info=True)
         if response == 'configure':
             self._start_setup_root()
 

@@ -416,6 +416,40 @@ class InstallerMigrationTests(unittest.TestCase):
             self.assertFalse(new_desktop.exists())
             self.assertFalse((data / 'ds5hub-linux').exists())
 
+    def test_tar_installer_uninstall_cleans_legacy_only_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dist = root / 'dist'
+            dist.mkdir()
+            shutil.copy2(ROOT / 'tools' / 'install.sh', dist / 'install.sh')
+            home = root / 'home'
+            home.mkdir()
+            data = root / 'data'
+            legacy_entries = [
+                home / '.local' / 'bin' / 'dualsense-linux',
+                data / 'applications' / 'dev.hpsy.DualSense.desktop',
+                data / 'icons' / 'hicolor' / '256x256' / 'apps' /
+                'dev.hpsy.DualSense.png',
+                data / 'dualsense-linux' / 'app' / 'AppRun',
+            ]
+            for entry in legacy_entries:
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_text('legacy\n')
+            env = {
+                'HOME': str(home),
+                'XDG_DATA_HOME': str(data),
+                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                'LC_ALL': 'C',
+            }
+            proc = subprocess.run(
+                ['/bin/sh', str(dist / 'install.sh'),
+                 '--uninstall', '--no-root'],
+                env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for entry in legacy_entries:
+                self.assertFalse(entry.exists(), entry)
+            self.assertFalse((data / 'dualsense-linux').exists())
+
     def test_source_installer_uninstall_removes_new_and_legacy_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -456,6 +490,11 @@ class InstallerMigrationTests(unittest.TestCase):
         script = ROOT / 'tools' / 'setup_root.sh'
         text = script.read_text(encoding='utf-8')
         self.assertGreaterEqual(text.count('remove_legacy_setup'), 3)
+        # The upgrade path removes legacy system files only after the new
+        # helpers/rules and state marker are fully written.
+        state_write = text.index('mv -f "$state_tmp" "$STATE_FILE"')
+        install_cleanup = text.rindex('remove_legacy_setup')
+        self.assertGreater(install_cleanup, state_write)
         func = _shell_function(script, 'remove_legacy_setup')
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -466,6 +505,7 @@ class InstallerMigrationTests(unittest.TestCase):
                 'LEGACY_HID_DRIVER_HELPER': base / 'hid-driver',
                 'LEGACY_SUDOERS_FILE': base / 'sudoers',
                 'LEGACY_SERVICE': base / 'old.service',
+                'LEGACY_SERVICE_WANTS': base / 'wants.service',
             }
             for path in files.values():
                 path.write_text('legacy\n')

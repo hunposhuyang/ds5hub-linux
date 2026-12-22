@@ -1376,6 +1376,16 @@ class PermissionSetupTests(AppImageTestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertTrue(appimage.first_run_prompted())
             self.assertFalse(appimage.should_show_first_run_prompt())
+        # Old markers suppress the welcome dialog, but a missing new permission
+        # setup must still offer the one-time permission prompt on upgrade.
+        (legacy_dir / appimage.FIRST_RUN_MARKER_NAME).unlink()
+        prompt.write_bytes(appimage.PROMPT_MARKER_CONTENT)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(appimage, 'permission_setup_needed',
+                                  return_value=True):
+            self.assertTrue(appimage.first_run_prompted())
+            self.assertFalse(appimage.should_show_first_run_prompt())
+            self.assertTrue(appimage.should_offer_setup_prompt())
 
     def test_data_and_config_home_reject_unsafe_paths(self):
         bad_paths = [

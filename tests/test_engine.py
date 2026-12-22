@@ -1637,6 +1637,62 @@ class EngineHardeningTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_start_blocks_when_legacy_engine_lock_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = os.path.join(
+                tmp, f'dualsense-linux-engine-{os.getuid()}.lock')
+            legacy_fd = os.open(
+                legacy_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(legacy_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                eng = self._engine()
+                with mock.patch.dict(
+                        os.environ, {'XDG_RUNTIME_DIR': tmp}, clear=False):
+                    self.assertFalse(eng.start())
+            finally:
+                os.close(legacy_fd)
+            self.assertIsNone(eng._lock_fd)
+            self.assertEqual(eng._lock_extra_fds, [])
+            self.assertIn('另一个 DualSense 引擎实例正在运行',
+                          eng.status['error'] or '')
+            new_path = os.path.join(
+                tmp, f'ds5hub-linux-engine-{os.getuid()}.lock')
+            probe = os.open(new_path, os.O_RDWR)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+    def test_start_blocks_on_legacy_private_lock_without_runtime_dir(self):
+        with tempfile.TemporaryDirectory() as home:
+            legacy_dir = os.path.join(
+                home, '.local', 'state', 'dualsense-linux')
+            os.makedirs(legacy_dir)
+            os.chmod(legacy_dir, 0o700)
+            legacy_path = os.path.join(
+                legacy_dir, f'dualsense-linux-engine-{os.getuid()}.lock')
+            legacy_fd = os.open(
+                legacy_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(legacy_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            eng = self._engine()
+            env = {
+                'HOME': home,
+                'XDG_RUNTIME_DIR': '',
+                'XDG_STATE_HOME': '',
+                'XDG_CACHE_HOME': '',
+            }
+            try:
+                with mock.patch.dict(os.environ, env, clear=False):
+                    self.assertFalse(eng.start())
+            finally:
+                os.close(legacy_fd)
+            self.assertIsNone(eng._lock_fd)
+            self.assertEqual(eng._lock_extra_fds, [])
+            self.assertIn('另一个 DualSense 引擎实例正在运行',
+                          eng.status['error'] or '')
+            self.assertTrue(os.path.isdir(os.path.join(
+                home, '.local', 'state', 'ds5hub-linux')))
+
     def test_start_uses_nofollow_and_cloexec_lock_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             eng = self._engine()

@@ -36,6 +36,7 @@ LEGACY_PERMS_SCRIPT=/usr/local/libexec/dualsense-linux-perms.sh
 LEGACY_HID_DRIVER_HELPER=/usr/local/libexec/dualsense-linux-hid-driver
 LEGACY_SUDOERS_FILE=/etc/sudoers.d/dualsense-linux-hid-driver
 LEGACY_SERVICE=/etc/systemd/system/dualsense-linux-perms.service
+LEGACY_SERVICE_WANTS=/etc/systemd/system/multi-user.target.wants/dualsense-linux-perms.service
 LEGACY_STATE_DIR=/var/lib/dualsense-linux
 LEGACY_STATE_FILE=/var/lib/dualsense-linux/permissions-state
 
@@ -72,9 +73,9 @@ remove_legacy_setup() {
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now dualsense-linux-perms.service >/dev/null 2>&1 || true
     fi
-    rm -f "$LEGACY_SERVICE" "$LEGACY_UDEV_RULE" "$LEGACY_PERMS_SCRIPT" \
-        "$LEGACY_HID_DRIVER_HELPER" "$LEGACY_SUDOERS_FILE" \
-        "$LEGACY_MODULES_CONF" "$LEGACY_STATE_FILE"
+    rm -f "$LEGACY_SERVICE" "$LEGACY_SERVICE_WANTS" "$LEGACY_UDEV_RULE" \
+        "$LEGACY_PERMS_SCRIPT" "$LEGACY_HID_DRIVER_HELPER" \
+        "$LEGACY_SUDOERS_FILE" "$LEGACY_MODULES_CONF" "$LEGACY_STATE_FILE"
     rmdir "$LEGACY_STATE_DIR" 2>/dev/null || true
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
@@ -224,7 +225,6 @@ if ! modprobe hid_generic 2>/dev/null; then
          "蓝牙桥接需要 hid-generic 驱动切换物理手柄" >&2
 fi
 restore_legacy_hid_perms
-remove_legacy_setup
 
 if [ -L /usr/local/libexec ] \
         || { [ -e /usr/local/libexec ] && [ ! -d /usr/local/libexec ]; }; then
@@ -590,6 +590,12 @@ EOS
 chown root:root "$state_tmp"
 chmod 644 "$state_tmp"
 mv -f "$state_tmp" "$STATE_FILE"
+
+# Only remove the old dualsense-linux setup after the new helpers/rules have
+# been fully installed and validated, so a failed upgrade leaves the previous
+# working configuration intact.
+remove_legacy_setup
+run_udevadm udevadm control --reload-rules
 
 echo "DualSense access configured for user: $TARGET_USER"
 echo "permissions:"

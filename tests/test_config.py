@@ -235,6 +235,40 @@ class ConfigMigrationTests(unittest.TestCase):
         self.assertEqual([entry[0] for entry in opened], [self.NEW_PATH])
         save_mock.assert_not_called()
 
+    def test_corrupt_or_non_dict_legacy_config_is_ignored(self):
+        for payload in ('{broken', '[]', '"text"'):
+            with self.subTest(payload=payload):
+                cfg, opened, save_mock = self._load(
+                    new_exists=False, payload=payload)
+                self.assertEqual(cfg.get('speaker_volume'),
+                                 DEFAULTS['speaker_volume'])
+                self.assertEqual(
+                    [entry[0] for entry in opened],
+                    [self.NEW_PATH, self.OLD_PATH])
+                save_mock.assert_not_called()
+
+    def test_custom_config_path_does_not_fall_back_to_legacy(self):
+        custom = '/custom/place/config.json'
+        payload = json.dumps({'speaker_volume': 31})
+        opened = []
+
+        def fake_open(path, *args, **kwargs):
+            opened.append(path)
+            return mock.mock_open(read_data=payload)()
+
+        with mock.patch.object(config_mod, 'CONFIG_PATH', self.NEW_PATH), \
+                mock.patch.object(
+                    config_mod, 'LEGACY_CONFIG_PATH', self.OLD_PATH), \
+                mock.patch.object(
+                    config_mod.os.path, 'exists',
+                    side_effect=lambda p: p == self.OLD_PATH), \
+                mock.patch('builtins.open', side_effect=fake_open), \
+                mock.patch.object(config_mod.Config, 'save') as save_mock:
+            cfg = Config(path=custom)
+        self.assertEqual(cfg.get('speaker_volume'), 31)
+        self.assertEqual(opened, [custom])
+        save_mock.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -668,9 +668,12 @@ class AppDialogFallbackTests(FakeGILayer):
         dialog = app._setup_dialog
         with mock.patch.object(
                 self.app_mod.appimage, 'mark_first_run_prompted') as mark, \
+                mock.patch.object(
+                    self.app_mod.appimage, 'mark_prompted') as mark_prompt, \
                 mock.patch.object(app, '_start_setup_root') as start:
             app._on_setup_dialog_response(dialog, 'later')
         mark.assert_called_once_with()
+        mark_prompt.assert_called_once_with()
         start.assert_not_called()
         self.assertIsNone(app._setup_dialog)
         self.assertTrue(dialog.closed)
@@ -678,10 +681,34 @@ class AppDialogFallbackTests(FakeGILayer):
         app._setup_dialog = dialog
         with mock.patch.object(
                 self.app_mod.appimage, 'mark_first_run_prompted') as mark, \
+                mock.patch.object(
+                    self.app_mod.appimage, 'mark_prompted') as mark_prompt, \
                 mock.patch.object(app, '_start_setup_root') as start:
             app._on_setup_dialog_response(dialog, 'configure')
         mark.assert_called_once_with()
+        mark_prompt.assert_called_once_with()
         start.assert_called_once_with()
+
+    def test_upgrade_with_legacy_marker_still_prompts_for_permission_setup(self):
+        app = self._new_app()
+        app.win = mock.Mock()
+        with mock.patch.object(
+                self.app_mod.appimage, 'should_show_first_run_prompt',
+                return_value=False), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'should_offer_setup_prompt',
+                    return_value=True), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'permission_setup_needed',
+                    return_value=True):
+            self.assertFalse(app._maybe_show_first_run_prompt())
+        dialog = app._setup_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.kwargs['text'], '需要配置系统权限')
+        self.assertIn('sudo/管理员密码', dialog.kwargs['secondary_text'])
+        self.assertEqual(
+            [label for label, _rid in dialog.buttons],
+            ['稍后', '立即配置'])
 
     def test_first_run_prompt_skipped_when_not_first_run(self):
         app = self._new_app()
@@ -689,6 +716,9 @@ class AppDialogFallbackTests(FakeGILayer):
         with mock.patch.object(
                 self.app_mod.appimage, 'should_show_first_run_prompt',
                 return_value=False), \
+                mock.patch.object(
+                    self.app_mod.appimage, 'should_offer_setup_prompt',
+                    return_value=False), \
                 mock.patch.object(
                     self.app_mod.appimage, 'permission_setup_needed',
                     side_effect=AssertionError('must not check permission')):

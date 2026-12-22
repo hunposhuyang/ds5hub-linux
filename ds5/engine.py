@@ -153,6 +153,7 @@ class Engine:
         self._bridge_busy = False
         self._bridge_retry_at = 0.0
         self._lock_fd = None
+        self._lock_extra_fds = []
         self._run_thread = None
         self._bridge_thread = None
         self._engine = None
@@ -293,6 +294,110 @@ class Engine:
         self.status['error'] = f'引擎启动失败: {exc}'
 
     @staticmethod
+    def _legacy_lock_dirs():
+        """Candidate lock dirs used by the old dualsense-linux releases."""
+        home = os.environ.get('HOME') or ''
+        if not home:
+            try:
+                expanded = os.path.expanduser('~')
+            except Exception:
+                expanded = ''
+            if expanded and expanded != '~' and os.path.isabs(expanded):
+                home = expanded
+        if not home or not os.path.isabs(home) or home == os.sep:
+            return []
+        dirs = []
+        uid = os.getuid()
+        candidates = []
+        state_home = os.environ.get('XDG_STATE_HOME') or ''
+        if state_home and os.path.isabs(state_home):
+            candidates.append(os.path.join(state_home, 'dualsense-linux'))
+        candidates.append(
+            os.path.join(home, '.local', 'state', 'dualsense-linux'))
+        cache_home = os.environ.get('XDG_CACHE_HOME') or ''
+        if cache_home and os.path.isabs(cache_home):
+            candidates.append(os.path.join(cache_home, 'dualsense-linux'))
+        candidates.append(os.path.join(home, '.cache', 'dualsense-linux'))
+        seen = set()
+        for path in candidates:
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o700:
+                continue
+            dirs.append(path)
+        return dirs
+
+    def _acquire_legacy_locks(self, lock_dir):
+        """Hold the old lock names too so an old release cannot run alongside."""
+        uid = os.getuid()
+        name = f'dualsense-linux-engine-{uid}.lock'
+        base_flags = (os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+                      | getattr(os, 'O_CLOEXEC', 0))
+        targets = [os.path.join(lock_dir, name)]
+        if not (os.environ.get('XDG_RUNTIME_DIR') or '').strip():
+            for directory in self._legacy_lock_dirs():
+                targets.append(os.path.join(directory, name))
+        fds = []
+        try:
+            for path in targets:
+                flags = base_flags | os.O_CREAT
+                try:
+                    fd = os.open(path, flags, 0o600)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid):
+                        os.close(fd)
+                        continue
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                except OSError:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    continue
+                fds.append(fd)
+            return fds
+        except BaseException:
+            for fd in fds:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+
+    @staticmethod
+    def _unlock_and_close(fd):
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    @staticmethod
     def _prepare_private_lock_dir(path):
         try:
             os.makedirs(path, mode=0o700, exist_ok=True)
@@ -388,22 +493,17 @@ class Engine:
                 if st.st_uid != os.getuid():
                     raise OSError(f'引擎锁文件属主不是当前用户: {self._lock_path}')
                 self._lock_fd = fd
+                self._lock_extra_fds = self._acquire_legacy_locks(lock_dir)
             except BlockingIOError:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                self._unlock_and_close(fd)
                 self._lock_fd = None
+                self._lock_extra_fds = []
                 self.status['error'] = '另一个 DualSense 引擎实例正在运行'
                 return False
             except OSError as exc:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                self._unlock_and_close(fd)
                 self._lock_fd = None
+                self._lock_extra_fds = []
                 self.status['error'] = f'无法获取引擎锁: {exc}'
                 return False
             self._generation += 1
@@ -428,17 +528,16 @@ class Engine:
             return True
 
     def _release_lock(self):
+        fds = []
         fd = getattr(self, '_lock_fd', None)
         self._lock_fd = None
         if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            fds.append(fd)
+        extra = getattr(self, '_lock_extra_fds', None) or []
+        self._lock_extra_fds = []
+        fds.extend(extra)
+        for item in fds:
+            self._unlock_and_close(item)
 
     @staticmethod
     def _join_thread(thread, timeout):

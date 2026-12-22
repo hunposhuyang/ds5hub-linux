@@ -214,8 +214,13 @@ remove_user_icons() {
 remove_legacy_user_install() {
     rm -f -- "$LEGACY_LAUNCHER"
     rm -f -- "$LEGACY_DESKTOP_DEST"
-    rm -rf -- "$LEGACY_APP_DIR"
-    rmdir -- "$LEGACY_APP_ROOT" 2>/dev/null || true
+    if [ -d "$LEGACY_APP_ROOT" ] && [ ! -L "$LEGACY_APP_ROOT" ] \
+            && [ -d "$LEGACY_APP_DIR" ] && [ ! -L "$LEGACY_APP_DIR" ]; then
+        rm -rf -- "$LEGACY_APP_DIR"
+    fi
+    if [ -d "$LEGACY_APP_ROOT" ] && [ ! -L "$LEGACY_APP_ROOT" ]; then
+        rmdir -- "$LEGACY_APP_ROOT" 2>/dev/null || true
+    fi
 }
 
 refresh_caches() {
