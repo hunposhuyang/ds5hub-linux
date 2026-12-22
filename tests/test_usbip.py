@@ -189,6 +189,18 @@ class FailingBackend(RecordingBackend):
         return super().fill_iso_in(max_bytes)
 
 
+class BlockingIsoOutBackend(RecordingBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.iso_out_entered = threading.Event()
+        self.iso_out_release = threading.Event()
+
+    def submit_iso_out(self, frames: bytes) -> None:
+        self.iso_out_entered.set()
+        self.iso_out_release.wait(5.0)
+        super().submit_iso_out(frames)
+
+
 class UsbipTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.backend = RecordingBackend()
@@ -1268,6 +1280,50 @@ class ServerResourceTests(UsbipTestBase):
         finally:
             holder.close()
 
+    def test_start_failure_after_accept_thread_rolls_back(self) -> None:
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        orig_start = threading.Thread.start
+        failed = {"port": None}
+
+        def flaky_start(thread):
+            if thread.name == "ds5-usbip-pacer" and failed["port"] is None:
+                failed["port"] = server.port
+                raise RuntimeError("pacer start failed")
+            return orig_start(thread)
+
+        with mock.patch.object(threading.Thread, "start", flaky_start):
+            with self.assertRaises(RuntimeError):
+                server.start()
+        self.assertGreater(failed["port"], 0)
+        self.assertIsNone(server._listen_sock)
+        self.assertIsNone(server._accept_thread)
+        self.assertIsNone(server._pacer)
+        self.assertEqual(server._lifecycle_state, "stopped")
+        self.assertEqual(server.port, 0)
+        # The listening socket from the failed start is closed.
+        with self.assertRaises(OSError):
+            probe = socket.create_connection(
+                ("127.0.0.1", failed["port"]), timeout=0.5
+            )
+            probe.close()
+        # A subsequent start works normally.
+        server.start()
+        try:
+            self.assertGreater(server.port, 0)
+            sock = socket.create_connection(
+                ("127.0.0.1", server.port), timeout=2
+            )
+            try:
+                sock.sendall(proto.encode_op_req_devlist())
+                reply = recv_exact(sock, 12 + 312 + 16)
+                status, devices = proto.decode_op_rep_devlist(reply)
+                self.assertEqual(status, 0)
+                self.assertEqual(len(devices), 1)
+            finally:
+                sock.close()
+        finally:
+            server.stop()
+
     def test_stop_joins_pacer_and_clears_queue_for_restart(self) -> None:
         server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
         server.start()
@@ -1468,6 +1524,47 @@ class ServerRobustnessTests(UsbipTestBase):
         # The connection is still usable afterwards.
         ret = self.control_in(sock, 3, 0x80, 0x06, 0x0100, 0, 18)
         self.assertEqual(ret.status, 0)
+
+    def test_stop_timeout_old_client_cannot_pollute_restart(self) -> None:
+        backend = BlockingIsoOutBackend()
+        server = UsbipServer(backend, host="127.0.0.1", port=0)
+        server.start()
+        self.addCleanup(server.stop)
+        self.addCleanup(backend.iso_out_release.set)
+        sock = self._open_import_on(server)
+        iso = [proto.IsoPacket(i * 48, 48) for i in range(8)]
+        packet = proto.encode_cmd_submit(
+            1, proto.USBIP_DIR_OUT, 1, b"\x00" * 8, bytes(384), iso,
+            transfer_buffer_length=384, start_frame=0,
+            number_of_packets=8,
+        )
+        sock.sendall(packet)
+        self.assertTrue(backend.iso_out_entered.wait(2.0))
+        with server._clients_lock:
+            old_threads = list(server._client_threads)
+            old_clients = list(server._clients)
+        server.stop()
+        self.assertTrue(any(t.is_alive() for t in old_threads))
+        try:
+            server.start()
+            self.assertFalse(server._enqueue_iso(
+                old_clients[0], (1, 0), 8, 99, b"stale", 0))
+            backend.iso_out_release.set()
+            self.assertTrue(wait_until(
+                lambda: not any(t.is_alive() for t in old_threads)
+            ))
+            self.assertEqual(server._pace_heap, [])
+            self.assertEqual(server._pace_entries, {})
+            self.assertEqual(server._pace_by_key, {})
+            self.assertEqual(server._iso_clock, {})
+            self.assertEqual(server._iso_frames, {})
+            sock2 = self._open_import_on(server)
+            ret = self.control_in(sock2, 1, 0x80, 0x06, 0x0100, 0, 18)
+            self.assertEqual(ret.status, 0)
+            self.assertEqual(len(ret.payload), 18)
+        finally:
+            backend.iso_out_release.set()
+            server.stop()
 
     def test_backend_exception_logged_and_control_requests_stall(self) -> None:
         backend = FailingBackend({
@@ -1851,6 +1948,56 @@ class IsoPacingTests(UsbipTestBase):
             client, (1, 0), 1, 7, b"x" * 300, 0))
         self.assertTrue(small._enqueue_iso(
             client, (2, 0), 1, 8, b"x" * 300, 0))
+
+    def test_slow_client_send_does_not_block_other_clients(self):
+        server = self.server
+        orig_send = server._send
+        slow = object()
+        fast = object()
+        entered = threading.Event()
+        release = threading.Event()
+        fast_sent = threading.Event()
+        self.addCleanup(setattr, server, "_send", orig_send)
+        self.addCleanup(release.set)
+
+        def hooked_send(client, data):
+            if client is slow:
+                entered.set()
+                release.wait(5.0)
+                return
+            if client is fast:
+                fast_sent.set()
+                return
+            return orig_send(client, data)
+
+        server._send = hooked_send
+        self.assertTrue(server._enqueue_iso(
+            slow, (1, 0), 8, 1, b"s" * 64, 0))
+        self.assertTrue(entered.wait(1.0))
+        self.assertTrue(server._enqueue_iso(
+            fast, (1, 0), 8, 2, b"f" * 64, 0))
+        self.assertTrue(fast_sent.wait(1.0))
+        release.set()
+        self.assertTrue(wait_until(
+            lambda: not server._pace_entries and not server._pace_heap))
+
+    def test_cancel_sending_timeout_detaches_entry(self):
+        server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)
+        client = object()
+        self.assertTrue(server._enqueue_iso(
+            client, (1, 0), 8, 5, b"reply", 0))
+        with server._pace_cv:
+            token = server._pace_by_key[(client, 5)]
+            entry = server._pace_entries[token]
+            entry.state = "sending"
+        with mock.patch.object(
+            server_module.time, "monotonic", side_effect=[0.0, 10.0]
+        ):
+            self.assertFalse(server._cancel_iso(client, 5))
+        self.assertEqual(entry.state, "removed")
+        self.assertEqual(server._pace_entries, {})
+        self.assertEqual(server._pace_by_key, {})
+        self.assertEqual(server._pace_heap, [])
 
     def test_stop_clears_bounded_pacing_state(self):
         server = UsbipServer(RecordingBackend(), host="127.0.0.1", port=0)

@@ -13,11 +13,13 @@ from __future__ import annotations
 import argparse
 import heapq
 import ipaddress
+from collections import deque
 import logging
 import socket
 import time
 import struct
 import threading
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -214,8 +216,41 @@ class _PaceEntry:
     client: socket.socket
     seqnum: int
     reply: bytes
-    state: str = "pending"  # pending | sending | sent | removed
+    state: str = "pending"  # pending | queued | sending | sent | removed
     pace_key: tuple[Any, int, int] | None = None
+
+
+class _PaceSender:
+    """Per-client outbound worker used by the global pacer.
+
+    The pacer thread only schedules entries into these queues.  A client that
+    stops reading can therefore block only its own sendall() call without
+    stalling ISO pacing for every other client or endpoint.
+    """
+
+    __slots__ = (
+        "client",
+        "run_token",
+        "stop_event",
+        "queue",
+        "thread",
+        "stop",
+        "busy",
+    )
+
+    def __init__(
+        self,
+        client: socket.socket,
+        run_token: Any,
+        stop_event: threading.Event,
+    ) -> None:
+        self.client = client
+        self.run_token = run_token
+        self.stop_event = stop_event
+        self.queue: deque[int] = deque()
+        self.thread: threading.Thread | None = None
+        self.stop = False
+        self.busy = False
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
@@ -340,11 +375,17 @@ class UsbipServer:
             self.device.busid = busid
             self.device.path = f"/sys/devices/platform/dualsense-linux/usb1/{busid}"
 
+        self._lifecycle_lock = threading.RLock()
+        self._lifecycle_state = "init"  # init | running | stopped
+        self._run_token: object | None = None
         self._listen_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
+        self._client_run_tokens: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
         self._client_threads: list[threading.Thread] = []
         self._session_lock = threading.Lock()
         self._active_session: socket.socket | None = None
@@ -357,6 +398,8 @@ class UsbipServer:
         self._pace_by_key: dict[tuple[socket.socket, int], int] = {}
         self._iso_clock: dict[tuple[socket.socket, int, int], float] = {}
         self._iso_frames: dict[tuple[socket.socket, int, int], tuple[int, int]] = {}
+        self._pace_senders: dict[socket.socket, _PaceSender] = {}
+        self._sender_threads: set[threading.Thread] = set()
         self._send_locks: dict[int, threading.Lock] = {}
         self._send_lock_users: dict[int, int] = {}
         self._send_locks_guard = threading.Lock()
@@ -393,42 +436,98 @@ class UsbipServer:
         )
 
     def start(self) -> "UsbipServer":
-        if self._accept_thread is not None and self._accept_thread.is_alive():
-            return self
-        bind_host, family = _normalize_loopback_host(self.host)
-        self._bind_host, self._bind_family = bind_host, family
-        sock = socket.socket(family, socket.SOCK_STREAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if family == socket.AF_INET6:
-                try:
-                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                except OSError:
-                    pass
-            sock.bind((bind_host, self.port))
-            sock.listen(8)
-            sock.settimeout(0.2)
-        except Exception:
-            sock.close()
-            raise
-        self._listen_sock = sock
-        self.port = sock.getsockname()[1]
-        self._stop_event.clear()
-        self._accept_thread = threading.Thread(
-            target=self._accept_loop, name="ds5-usbip-accept", daemon=True
-        )
-        self._accept_thread.start()
-        if self._pacer is None or not self._pacer.is_alive():
-            self._pacer = threading.Thread(
-                target=self._pacer_loop, name="ds5-usbip-pacer", daemon=True
+        with self._lifecycle_lock:
+            if self._lifecycle_state == "running":
+                return self
+            bind_host, family = _normalize_loopback_host(self.host)
+            self._bind_host, self._bind_family = bind_host, family
+            requested_port = self.port
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    try:
+                        sock.setsockopt(
+                            socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1
+                        )
+                    except OSError:
+                        pass
+                sock.bind((bind_host, self.port))
+                sock.listen(8)
+                sock.settimeout(0.2)
+            except Exception:
+                sock.close()
+                raise
+            stop_event = threading.Event()
+            run_token = object()
+            accept_thread = threading.Thread(
+                target=self._accept_loop,
+                args=(sock, stop_event, run_token),
+                name="ds5-usbip-accept",
+                daemon=True,
             )
-            self._pacer.start()
-        return self
+            pacer_thread = threading.Thread(
+                target=self._pacer_loop,
+                args=(stop_event, run_token),
+                name="ds5-usbip-pacer",
+                daemon=True,
+            )
+            with self._pace_cv:
+                self._pace_heap.clear()
+                self._pace_entries.clear()
+                self._pace_by_key.clear()
+                self._iso_clock.clear()
+                self._iso_frames.clear()
+                self._pace_senders.clear()
+                self._sender_threads.clear()
+                self._stop_event = stop_event
+                self._run_token = run_token
+                self._lifecycle_state = "running"
+                self._listen_sock = sock
+                self.port = sock.getsockname()[1]
+                self._accept_thread = accept_thread
+                self._pacer = pacer_thread
+            try:
+                accept_thread.start()
+                pacer_thread.start()
+            except BaseException:
+                try:
+                    self._stop_locked()
+                except Exception:
+                    log.exception("usbip server start rollback failed")
+                self.port = requested_port
+                raise
+            return self
 
     def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
         self._stop_event.set()
+        current = threading.current_thread()
         with self._pace_cv:
+            self._lifecycle_state = "stopped"
+            self._run_token = None
+            senders = list(self._pace_senders.values())
+            self._pace_senders.clear()
+            for sender in senders:
+                sender.stop = True
+                sender.queue.clear()
+            sender_threads = set(self._sender_threads)
+            sender_threads.update(
+                sender.thread
+                for sender in senders
+                if sender.thread is not None
+            )
+            self._sender_threads.clear()
+            pacer = self._pacer
             self._pace_cv.notify_all()
+            self._pace_heap.clear()
+            self._pace_entries.clear()
+            self._pace_by_key.clear()
+            self._iso_clock.clear()
+            self._iso_frames.clear()
         listen = self._listen_sock
         self._listen_sock = None
         if listen is not None:
@@ -438,6 +537,8 @@ class UsbipServer:
                 pass
         with self._clients_lock:
             clients = list(self._clients)
+            self._clients.clear()
+            threads = list(self._client_threads)
         for client in clients:
             try:
                 client.shutdown(socket.SHUT_RDWR)
@@ -447,27 +548,40 @@ class UsbipServer:
                 client.close()
             except OSError:
                 pass
-        if self._accept_thread is not None and self._accept_thread.is_alive():
-            self._accept_thread.join(timeout=2.0)
-        with self._clients_lock:
-            threads = list(self._client_threads)
-        current = threading.current_thread()
+        accept = self._accept_thread
+        if accept is not None and accept is not current and accept.is_alive():
+            try:
+                accept.join(timeout=2.0)
+            except RuntimeError:
+                pass
+        if accept is None or not accept.is_alive():
+            self._accept_thread = None
         for thread in threads:
             if thread is not current and thread.is_alive():
-                thread.join(timeout=1.0)
-        pacer = self._pacer
+                try:
+                    thread.join(timeout=1.0)
+                except RuntimeError:
+                    pass
         if pacer is not None and pacer is not current and pacer.is_alive():
-            pacer.join(timeout=2.0)
+            try:
+                pacer.join(timeout=2.0)
+            except RuntimeError:
+                pass
         if pacer is None or not pacer.is_alive():
             self._pacer = None
+        sender_deadline = time.monotonic() + 1.0
+        for thread in sender_threads:
+            if thread is current or not thread.is_alive():
+                continue
+            remaining = sender_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                thread.join(timeout=remaining)
+            except RuntimeError:
+                pass
         with self._session_lock:
             self._active_session = None
-        with self._pace_cv:
-            self._pace_heap.clear()
-            self._pace_entries.clear()
-            self._pace_by_key.clear()
-            self._iso_clock.clear()
-            self._iso_frames.clear()
         with self._send_locks_guard:
             for key in list(self._send_locks):
                 if self._send_lock_users.get(key, 0) == 0:
@@ -491,9 +605,37 @@ class UsbipServer:
 
     # -- networking --------------------------------------------------------
 
-    def _accept_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _run_active(
+        self,
+        run_token: object | None,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        if stop_event is None:
+            stop_event = self._stop_event
+        if stop_event.is_set():
+            return False
+        if run_token is None:
+            return self._lifecycle_state != "stopped"
+        return (
+            self._lifecycle_state == "running"
+            and self._run_token is run_token
+        )
+
+    def _accept_loop(
+        self,
+        listen: socket.socket | None = None,
+        stop_event: threading.Event | None = None,
+        run_token: object | None = None,
+    ) -> None:
+        if listen is None:
             listen = self._listen_sock
+        if stop_event is None:
+            stop_event = self._stop_event
+        if run_token is None:
+            run_token = self._run_token
+        while not stop_event.is_set():
+            if run_token is not None and self._run_token is not run_token:
+                break
             if listen is None:
                 break
             try:
@@ -511,66 +653,96 @@ class UsbipServer:
                     client.settimeout(self.client_timeout)
                 except OSError:
                     pass
-            over_limit = False
-            thread = None
+            thread_started = False
             with self._clients_lock:
-                if len(self._clients) >= self.max_clients:
-                    over_limit = True
-                else:
-                    self._clients.add(client)
+                stale = stop_event.is_set() or (
+                    run_token is not None
+                    and self._run_token is not run_token
+                )
+                if not stale and len(self._clients) < self.max_clients:
                     thread = threading.Thread(
                         target=self._client_entry,
-                        args=(client,),
+                        args=(client, stop_event, run_token),
                         name="ds5-usbip-client",
                         daemon=True,
                     )
+                    self._clients.add(client)
+                    self._client_run_tokens[client] = run_token
                     self._client_threads.append(thread)
-            if over_limit:
+                    try:
+                        thread.start()
+                        thread_started = True
+                    except Exception:
+                        self._client_threads.remove(thread)
+                        self._clients.discard(client)
+            if not thread_started:
                 try:
                     client.close()
                 except OSError:
                     pass
-                continue
-            thread.start()
 
     def _cleanup_client_state(self, client: socket.socket) -> None:
+        sender: _PaceSender | None = None
+        sender_thread: threading.Thread | None = None
         with self._pace_cv:
-            removed: list[_PaceEntry] = []
+            removed_tokens: set[int] = set()
+            for token, entry in list(self._pace_entries.items()):
+                if entry.client is not client:
+                    continue
+                if entry.state in ("pending", "queued", "sending"):
+                    entry.state = "removed"
+                self._pace_entries.pop(token, None)
+                key = (entry.client, entry.seqnum)
+                if self._pace_by_key.get(key) == token:
+                    self._pace_by_key.pop(key, None)
+                removed_tokens.add(token)
+            changed = False
             kept_heap = []
             for item in self._pace_heap:
-                if (
-                    len(item) >= 5
-                    and item[2] is client
-                ):
-                    token = item[1]
-                    entry = self._pace_entries.get(token)
-                    if entry is not None and entry.state == "pending":
-                        entry.state = "removed"
-                        removed.append(entry)
+                if len(item) >= 5 and item[2] is client:
+                    changed = True
+                    continue
+                if len(item) >= 2 and item[1] in removed_tokens:
+                    changed = True
                     continue
                 kept_heap.append(item)
-            if removed:
+            if changed:
                 self._pace_heap[:] = kept_heap
                 heapq.heapify(self._pace_heap)
-                for entry in removed:
-                    if self._pace_entries.get(entry.token) is entry:
-                        self._pace_entries.pop(entry.token, None)
-                    key = (entry.client, entry.seqnum)
-                    if self._pace_by_key.get(key) == entry.token:
-                        self._pace_by_key.pop(key, None)
             for table in (self._iso_clock, self._iso_frames):
                 for key in list(table):
                     if isinstance(key, tuple) and key and key[0] is client:
                         del table[key]
+            sender = self._pace_senders.pop(client, None)
+            if sender is not None:
+                sender.stop = True
+                sender.queue.clear()
+                sender_thread = sender.thread
             self._pace_cv.notify_all()
+        if (
+            sender_thread is not None
+            and sender_thread is not threading.current_thread()
+            and sender_thread.is_alive()
+            and sender is not None
+            and not sender.busy
+        ):
+            try:
+                sender_thread.join(timeout=0.2)
+            except RuntimeError:
+                pass
         key = id(client)
         with self._send_locks_guard:
             if self._send_lock_users.get(key, 0) == 0:
                 self._send_locks.pop(key, None)
 
-    def _client_entry(self, client: socket.socket) -> None:
+    def _client_entry(
+        self,
+        client: socket.socket,
+        stop_event: threading.Event | None = None,
+        run_token: object | None = None,
+    ) -> None:
         try:
-            self._handle_client(client)
+            self._handle_client(client, stop_event, run_token)
         except (OSError, ValueError) as exc:
             if self._trace:
                 log.debug("usbip client error: %s", exc)
@@ -588,7 +760,16 @@ class UsbipServer:
             except OSError:
                 pass
 
-    def _handle_client(self, client: socket.socket) -> None:
+    def _handle_client(
+        self,
+        client: socket.socket,
+        stop_event: threading.Event | None = None,
+        run_token: object | None = None,
+    ) -> None:
+        if stop_event is None:
+            stop_event = self._stop_event
+        if run_token is None:
+            run_token = self._run_token
         raw = _recv_exact(client, 8)
         if raw is None:
             return
@@ -597,6 +778,8 @@ class UsbipServer:
         except ValueError:
             return
         if version != USBIP_VERSION:
+            return
+        if not self._run_active(run_token, stop_event):
             return
 
         if code == OP_REQ_DEVLIST:
@@ -611,7 +794,11 @@ class UsbipServer:
             if wanted != self.device.busid:
                 client.sendall(encode_op_rep_import(None, status=1))
                 return
+            if not self._run_active(run_token, stop_event):
+                return
             with self._session_lock:
+                if not self._run_active(run_token, stop_event):
+                    return
                 if self._active_session is not None:
                     busy = True
                 else:
@@ -621,8 +808,10 @@ class UsbipServer:
                 client.sendall(encode_op_rep_import(None, status=1))
                 return
             try:
+                if not self._run_active(run_token, stop_event):
+                    return
                 client.sendall(encode_op_rep_import(self.device, status=0))
-                self._urb_loop(client)
+                self._urb_loop(client, stop_event, run_token)
             finally:
                 with self._session_lock:
                     if self._active_session is client:
@@ -636,23 +825,51 @@ class UsbipServer:
         ok, _ = self._backend_call_result("on_alt_setting", 2, 0)
         return ok
 
-    def _urb_loop(self, client: socket.socket) -> None:
+    def _urb_loop(
+        self,
+        client: socket.socket,
+        stop_event: threading.Event | None = None,
+        run_token: object | None = None,
+    ) -> None:
+        if stop_event is None:
+            stop_event = self._stop_event
+        if run_token is None:
+            run_token = self._run_token
         session = _Session()
         try:
-            self._urb_loop_body(client, session)
+            self._urb_loop_body(client, session, stop_event, run_token)
         finally:
-            self._reset_alternates(session)
+            # A zombie handler from an earlier generation must not reset the
+            # alternate setting of a newer session after a restart.
+            if self._run_token is run_token or self._run_token is None:
+                self._reset_alternates(session)
 
-    def _urb_loop_body(self, client: socket.socket, session: _Session) -> None:
-        while not self._stop_event.is_set():
+    def _urb_loop_body(
+        self,
+        client: socket.socket,
+        session: _Session,
+        stop_event: threading.Event | None = None,
+        run_token: object | None = None,
+    ) -> None:
+        if stop_event is None:
+            stop_event = self._stop_event
+        if run_token is None:
+            run_token = self._run_token
+        while self._run_active(run_token, stop_event):
             header = _recv_exact(client, HEADER_SIZE)
             if header is None:
+                return
+            if not self._run_active(run_token, stop_event):
                 return
             command = struct.unpack_from(">I", header, 0)[0]
 
             if command == CMD_UNLINK:
                 outer_seq, victim = decode_cmd_unlink(header)
-                cancelled = self._cancel_iso(client, victim)
+                cancelled = self._cancel_iso(
+                    client, victim, run_token=run_token, stop_event=stop_event
+                )
+                if not self._run_active(run_token, stop_event):
+                    return
                 status = STATUS_ECONNRESET if cancelled else STATUS_OK
                 self._send(client, encode_ret_unlink(outer_seq, status))
                 continue
@@ -691,6 +908,8 @@ class UsbipServer:
                 if iso_raw is None:
                     return
                 iso_packets = decode_iso_packets(iso_raw, count)
+            if not self._run_active(run_token, stop_event):
+                return
 
             ep_no = submit.ep & 0x0F
             paced_iso = (
@@ -702,18 +921,27 @@ class UsbipServer:
                 client, (ep_no, submit.direction), length,
                 submit.number_of_packets,
             ):
+                if not self._run_active(run_token, stop_event):
+                    return
                 self.iso_pace_rejected += 1
                 self._send(client, self._iso_stall_reply(submit, iso_packets))
                 continue
 
+            if not self._run_active(run_token, stop_event):
+                return
             reply = self._dispatch_urb(session, submit, out_data, iso_packets)
+            if not self._run_active(run_token, stop_event):
+                return
             if paced_iso:
                 accepted = self._enqueue_iso(
                     client, (ep_no, submit.direction),
                     submit.number_of_packets, submit.seqnum, reply,
                     submit.start_frame,
+                    run_token=run_token,
                 )
                 if not accepted:
+                    if not self._run_active(run_token, stop_event):
+                        return
                     self.iso_pace_rejected += 1
                     self._send(client, self._iso_stall_reply(submit, iso_packets))
             else:
@@ -775,7 +1003,7 @@ class UsbipServer:
         )
         active = [
             entry for entry in self._pace_entries.values()
-            if entry.state in ("pending", "sending")
+            if entry.state in ("pending", "queued", "sending")
         ]
         if max_ep <= 0 or max_global <= 0:
             return False
@@ -833,8 +1061,38 @@ class UsbipServer:
             iso_packets=iso_reply,
         )
 
+    def _pace_ops_allowed_locked(self, client, run_token) -> bool:
+        if run_token is not None:
+            return (
+                self._lifecycle_state == "running"
+                and self._run_token is run_token
+                and not self._stop_event.is_set()
+            )
+        if self._lifecycle_state == "stopped":
+            return False
+        if self._lifecycle_state == "running":
+            if self._stop_event.is_set():
+                return False
+            with self._clients_lock:
+                try:
+                    recorded = self._client_run_tokens.get(client)
+                except TypeError:
+                    recorded = None
+            if recorded is not None and recorded is not self._run_token:
+                return False
+        return True
+
+    def _discard_heap_token_locked(self, token: int) -> None:
+        kept = [
+            item for item in self._pace_heap
+            if not (len(item) >= 2 and item[1] == token)
+        ]
+        if len(kept) != len(self._pace_heap):
+            self._pace_heap[:] = kept
+            heapq.heapify(self._pace_heap)
+
     def _enqueue_iso(self, client, ep_key, n_packets, seqnum, reply,
-                     start_frame=0) -> bool:
+                     start_frame=0, run_token=None) -> bool:
         now = time.monotonic()
         packets = max(1, int(n_packets))
         duration = packets * self.ISO_FRAME_SECONDS
@@ -842,6 +1100,8 @@ class UsbipServer:
         ep_no, direction = ep_key
         pace_key = (client, ep_no, direction)
         with self._pace_cv:
+            if not self._pace_ops_allowed_locked(client, run_token):
+                return False
             if not self._iso_pace_available_locked(pace_key, len(reply)):
                 return False
             next_due = self._iso_clock.get(pace_key)
@@ -875,9 +1135,20 @@ class UsbipServer:
             self._pace_cv.notify_all()
             return True
 
-    def _cancel_iso(self, client, victim_seqnum) -> bool:
+    def _cancel_iso(
+        self,
+        client,
+        victim_seqnum,
+        *,
+        run_token=None,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        if stop_event is None:
+            stop_event = self._stop_event
         key = (client, int(victim_seqnum))
         with self._pace_cv:
+            if not self._pace_ops_allowed_locked(client, run_token):
+                return False
             token = self._pace_by_key.get(key)
             entry = self._pace_entries.get(token) if token is not None else None
             if entry is None:
@@ -904,6 +1175,23 @@ class UsbipServer:
                 heapq.heapify(self._pace_heap)
                 self._pace_cv.notify_all()
                 return True
+            if entry.state == "queued":
+                # Due, but the per-client sender has not started the write
+                # yet.  It can be cancelled safely without waiting.
+                entry.state = "removed"
+                if self._pace_entries.get(entry.token) is entry:
+                    self._pace_entries.pop(entry.token, None)
+                if self._pace_by_key.get(key) == entry.token:
+                    self._pace_by_key.pop(key, None)
+                self._discard_heap_token_locked(entry.token)
+                sender = self._pace_senders.get(entry.client)
+                if sender is not None:
+                    try:
+                        sender.queue.remove(entry.token)
+                    except ValueError:
+                        pass
+                self._pace_cv.notify_all()
+                return True
             if entry.state == "sending":
                 # A RET_SUBMIT is already being handed to the socket.  Wait
                 # until it has been sent so the caller can safely send
@@ -913,7 +1201,16 @@ class UsbipServer:
                 deadline = time.monotonic() + 5.0
                 while entry.state == "sending":
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or self._stop_event.is_set():
+                    if remaining <= 0 or stop_event.is_set():
+                        # Timed out or stopping: detach the entry so a stuck
+                        # sender cannot leak pacing quota or lookup state.
+                        entry.state = "removed"
+                        if self._pace_entries.get(entry.token) is entry:
+                            self._pace_entries.pop(entry.token, None)
+                        if self._pace_by_key.get(key) == entry.token:
+                            self._pace_by_key.pop(key, None)
+                        self._discard_heap_token_locked(entry.token)
+                        self._pace_cv.notify_all()
                         return False
                     self._pace_cv.wait(remaining)
                 if self._pace_entries.get(entry.token) is entry:
@@ -921,13 +1218,30 @@ class UsbipServer:
                 if self._pace_by_key.get(key) == entry.token:
                     self._pace_by_key.pop(key, None)
                 return False
-            if token is not None and self._pace_by_key.get(key) == token:
+            if self._pace_entries.get(entry.token) is entry:
+                self._pace_entries.pop(entry.token, None)
+            if self._pace_by_key.get(key) == entry.token:
                 self._pace_by_key.pop(key, None)
             return False
 
-    def _pacer_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _pacer_loop(
+        self,
+        stop_event: threading.Event | None = None,
+        run_token: object | None = None,
+    ) -> None:
+        if stop_event is None:
+            stop_event = self._stop_event
+        if run_token is None:
+            run_token = self._run_token
+        while not stop_event.is_set():
             with self._pace_cv:
+                if stop_event.is_set():
+                    break
+                if (
+                    run_token is not None
+                    and self._run_token is not run_token
+                ):
+                    break
                 if not self._pace_heap:
                     self._pace_cv.wait(0.05)
                     continue
@@ -941,26 +1255,128 @@ class UsbipServer:
                     continue
                 _due, token, client, _seqnum, reply = item[:5]
                 entry = self._pace_entries.get(token)
-                if entry is not None:
-                    if entry.state != "pending":
-                        continue
-                    entry.state = "sending"
-            try:
-                self._send(client, reply)
-            except OSError:
-                pass
-            except Exception:
-                log.exception("usbip pacer send failed")
-            finally:
-                if entry is not None:
-                    with self._pace_cv:
-                        entry.state = "sent"
+                if entry is None or entry.state != "pending":
+                    continue
+                if run_token is not None and (
+                    self._run_token is not run_token
+                    or self._lifecycle_state != "running"
+                ):
+                    continue
+                entry.state = "queued"
+                sender = self._pace_senders.get(client)
+                if (
+                    sender is None
+                    or sender.run_token is not run_token
+                    or sender.stop
+                    or (
+                        sender.thread is not None
+                        and not sender.thread.is_alive()
+                    )
+                ):
+                    sender = _PaceSender(client, run_token, stop_event)
+                    # Paced RET_SUBMIT sends keep the historical
+                    # "ds5-usbip-pacer" thread name (existing send hooks and
+                    # tests identify paced sends by this name), but each
+                    # client gets an independent worker so one blocked
+                    # sendall() cannot stall the scheduler or other clients.
+                    thread = threading.Thread(
+                        target=self._sender_loop,
+                        args=(sender,),
+                        name="ds5-usbip-pacer",
+                        daemon=True,
+                    )
+                    sender.thread = thread
+                    self._pace_senders[client] = sender
+                    try:
+                        thread.start()
+                        self._sender_threads.add(thread)
+                    except Exception as exc:
+                        log.warning(
+                            "usbip pacer sender start failed: %s", exc
+                        )
+                        if self._pace_senders.get(client) is sender:
+                            self._pace_senders.pop(client, None)
+                        entry.state = "removed"
                         if self._pace_entries.get(token) is entry:
                             self._pace_entries.pop(token, None)
                         key = (entry.client, entry.seqnum)
                         if self._pace_by_key.get(key) == token:
                             self._pace_by_key.pop(key, None)
                         self._pace_cv.notify_all()
+                        continue
+                sender.queue.append(token)
+                self._pace_cv.notify_all()
+
+    def _sender_loop(self, sender: _PaceSender) -> None:
+        stop_event = sender.stop_event
+        client = sender.client
+        try:
+            while True:
+                entry = None
+                token = None
+                with self._pace_cv:
+                    while (
+                        not sender.queue
+                        and not sender.stop
+                        and not stop_event.is_set()
+                    ):
+                        self._pace_cv.wait(0.05)
+                    if sender.stop or stop_event.is_set():
+                        break
+                    token = sender.queue.popleft()
+                    entry = self._pace_entries.get(token)
+                    if entry is None or entry.state != "queued":
+                        continue
+                    if sender.run_token is not None and (
+                        self._run_token is not sender.run_token
+                        or self._lifecycle_state != "running"
+                    ):
+                        entry.state = "removed"
+                        if self._pace_entries.get(token) is entry:
+                            self._pace_entries.pop(token, None)
+                        key = (entry.client, entry.seqnum)
+                        if self._pace_by_key.get(key) == token:
+                            self._pace_by_key.pop(key, None)
+                        self._pace_cv.notify_all()
+                        continue
+                    entry.state = "sending"
+                    sender.busy = True
+                try:
+                    self._send(client, entry.reply)
+                except OSError:
+                    pass
+                except Exception:
+                    log.exception("usbip pacer send failed")
+                finally:
+                    with self._pace_cv:
+                        sender.busy = False
+                        if entry is not None:
+                            if entry.state == "sending":
+                                entry.state = "sent"
+                            if self._pace_entries.get(token) is entry:
+                                self._pace_entries.pop(token, None)
+                            key = (entry.client, entry.seqnum)
+                            if self._pace_by_key.get(key) == token:
+                                self._pace_by_key.pop(key, None)
+                        self._pace_cv.notify_all()
+        finally:
+            with self._pace_cv:
+                self._sender_threads.discard(threading.current_thread())
+                if self._pace_senders.get(client) is sender:
+                    self._pace_senders.pop(client, None)
+                while sender.queue:
+                    token = sender.queue.popleft()
+                    entry = self._pace_entries.get(token)
+                    if entry is None:
+                        continue
+                    if entry.state in ("pending", "queued"):
+                        entry.state = "removed"
+                    if self._pace_entries.get(token) is entry:
+                        self._pace_entries.pop(token, None)
+                    key = (entry.client, entry.seqnum)
+                    if self._pace_by_key.get(key) == token:
+                        self._pace_by_key.pop(key, None)
+                self._pace_cv.notify_all()
 
     def _record_error(self, message: str) -> None:
         with self._error_lock:
