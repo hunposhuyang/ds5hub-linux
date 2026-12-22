@@ -25,6 +25,9 @@ squashfs-root/
 *.log
 *.tmp
 
+# Local analysis and report documents
+docs/
+
 # Local tool state and secrets
 .mimosa/
 .env
