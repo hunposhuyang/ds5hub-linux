@@ -210,6 +210,7 @@ class BuildAppImageSelectionAndBaselineTests(unittest.TestCase):
                 args, ['-s', '-m', 'ds5.envcheck', '--mode', 'appdir'])
             env = dict(base_env)
             env['APPIMAGE'] = str(tmp_path / 'DualSense.AppImage')
+            env['APPDIR'] = str(appdir)
             proc = subprocess.run(
                 ['/bin/sh', str(apprun_path), '--check'],
                 env=env, capture_output=True, text=True, timeout=30)
@@ -217,6 +218,22 @@ class BuildAppImageSelectionAndBaselineTests(unittest.TestCase):
             args = capture.read_text().splitlines()
             self.assertEqual(
                 args, ['-s', '-m', 'ds5.envcheck', '--mode', 'appimage'])
+            # APPIMAGE inherited from another AppImage (APPDIR missing or
+            # pointing elsewhere) must not turn an extracted AppDir into an
+            # AppImage.
+            for stale_env in (
+                    dict(base_env,
+                         APPIMAGE=str(tmp_path / 'ZCode.AppImage')),
+                    dict(base_env,
+                         APPIMAGE=str(tmp_path / 'ZCode.AppImage'),
+                         APPDIR=str(tmp_path / 'ZCodeMount'))):
+                proc = subprocess.run(
+                    ['/bin/sh', str(apprun_path), '--check'],
+                    env=stale_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                args = capture.read_text().splitlines()
+                self.assertEqual(
+                    args, ['-s', '-m', 'ds5.envcheck', '--mode', 'appdir'])
 
 
 

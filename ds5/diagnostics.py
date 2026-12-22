@@ -72,14 +72,17 @@ def _modules_load_ok(path):
 
 def permission_status(*, rule_path=None, perms_helper_path=None,
                       hid_driver_helper_path=None, sudoers_path=None,
-                      vhci_attrs=None, state_path=None):
+                      vhci_attrs=None, state_path=None,
+                      sudoers_runtime_checker=None):
     """Check whether the system permission setup is installed and current.
 
     Returns ``{'ok': bool, 'missing': [...], 'outdated': [...],
-    'unverified': [...], 'state_confirmed': [...]}``.  When the sudoers
-    drop-in is unreadable (e.g. /etc/sudoers.d is 0750 root:root), a valid
-    root-owned state marker written by setup_root.sh confirms it; otherwise
-    it stays unverified and ``ok`` is False.
+    'unverified': [...], 'state_confirmed': [...],
+    'runtime_confirmed': [...]}``.  When the sudoers drop-in is unreadable
+    (e.g. /etc/sudoers.d is 0750 root:root), a valid root-owned state marker
+    written by setup_root.sh confirms it; if the marker is absent, the live
+    sudo policy is probed for a passwordless helper grant.  Only when both
+    checks fail is it reported as unverified (``ok`` False).
     """
     rule = UDEV_RULE_PATH if rule_path is None else rule_path
     perms_helper = (PERMS_HELPER_PATH if perms_helper_path is None
@@ -94,6 +97,7 @@ def permission_status(*, rule_path=None, perms_helper_path=None,
         sudoers_path=sudoers,
         vhci_attrs=vhci_attrs,
         sudoers_state_fn=_sudoers_state,
+        sudoers_runtime_checker=sudoers_runtime_checker,
         state_path=state_path)
 
 
@@ -179,6 +183,10 @@ def format_details(report, summary=None):
                     '  系统权限: 已配置（未直接读取 '
                     + '、'.join(perm['state_confirmed'])
                     + '，已由 root 状态标记确认）')
+            elif perm.get('runtime_confirmed'):
+                lines.append(
+                    '  系统权限: 已配置（已通过 sudo 非交互探测确认 '
+                    + '、'.join(perm['runtime_confirmed']) + '）')
             elif perm.get('unverified'):
                 lines.append(
                     '  系统权限: 已配置（未确认 '

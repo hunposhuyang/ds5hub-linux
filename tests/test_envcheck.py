@@ -396,7 +396,9 @@ class MissingDetectionTests(EnvcheckTestBase):
         with mock.patch.object(
                 appimage, 'sudoers_state', return_value='unverified'), \
                 mock.patch.object(
-                    appimage, 'read_permissions_state', return_value=None):
+                    appimage, 'read_permissions_state', return_value=None), \
+                mock.patch.object(
+                    appimage, 'sudoers_runtime_ok', return_value=False):
             report = self._run_source()
         by_id = {item['id']: item for item in report['items']}
         self.assertEqual(by_id['udev_permissions']['status'], envcheck.WARNING)
@@ -420,6 +422,24 @@ class MissingDetectionTests(EnvcheckTestBase):
         by_id = {item['id']: item for item in report['items']}
         self.assertEqual(by_id['udev_permissions']['status'], envcheck.OK)
         self.assertIn('状态标记确认', by_id['udev_permissions']['detail'])
+
+    def test_kernel_permission_unreadable_sudoers_confirmed_by_runtime_probe(self):
+        user = pwd.getpwuid(os.getuid()).pw_name
+        self.sudoers.write_text(
+            f'{user} ALL=(root) NOPASSWD: {self.hid_helper} *\n')
+        with mock.patch.object(
+                appimage, 'sudoers_state', return_value='unverified'), \
+                mock.patch.object(
+                    appimage, 'read_permissions_state', return_value=None), \
+                mock.patch.object(
+                    appimage, 'sudoers_runtime_ok',
+                    return_value=True) as probe:
+            report = self._run_source()
+        by_id = {item['id']: item for item in report['items']}
+        self.assertEqual(by_id['udev_permissions']['status'], envcheck.OK)
+        self.assertIn('已通过 sudo 非交互探测确认',
+                      by_id['udev_permissions']['detail'])
+        probe.assert_called_once_with(str(self.hid_helper))
 
     def test_simulated_ssh_session_does_not_fail(self):
         env = {
@@ -649,33 +669,83 @@ class ProbeAndHelperTests(unittest.TestCase):
         self.assertIn('broken ndimage', result['scipy']['error'])
 
     def test_mode_auto_detection_env_and_path(self):
-        self.assertEqual(
-            envcheck.detect_mode(
-                'auto', env={'APPIMAGE': '/tmp/a.AppImage',
-                             'APPDIR': '/tmp/AppDir'}),
-            'appimage')
-        self.assertEqual(
-            envcheck.detect_mode('auto', env={'APPDIR': '/tmp/AppDir'}),
-            'appdir')
-        self.assertEqual(
-            envcheck.detect_mode('source', env={'APPDIR': '/tmp/AppDir'}),
-            'source')
-        self.assertEqual(
-            envcheck.detect_mode('appimage', env={}), 'appimage')
-        # Repository package path is source mode.
-        self.assertEqual(
-            envcheck.detect_mode('auto', env={}, package_path=ROOT / 'ds5'),
-            'source')
         with tempfile.TemporaryDirectory() as tmp:
             appdir = Path(tmp) / 'AppDir'
             pkg = appdir / 'usr/share/dualsense-linux/ds5'
             pkg.mkdir(parents=True)
             (appdir / 'AppRun').write_text('#!/bin/sh\n')
+            bundle_env = {'APPIMAGE': '/tmp/a.AppImage',
+                          'APPDIR': str(appdir)}
+            self.assertEqual(
+                envcheck.detect_mode('auto', env=bundle_env,
+                                     package_path=pkg),
+                'appimage')
+            self.assertEqual(
+                envcheck.detect_mode('auto', env={'APPDIR': str(appdir)},
+                                     package_path=pkg),
+                'appdir')
+            self.assertEqual(
+                envcheck.detect_mode('source', env={'APPDIR': str(appdir)},
+                                     package_path=pkg),
+                'source')
+            self.assertEqual(
+                envcheck.detect_mode('appimage', env={}), 'appimage')
+            # APPIMAGE/APPDIR leaked from another AppImage must be ignored
+            # when the package does not live inside that mount.
+            self.assertEqual(
+                envcheck.detect_mode('auto', env=bundle_env,
+                                     package_path=ROOT / 'ds5'),
+                'source')
+            self.assertEqual(
+                envcheck.detect_mode(
+                    'auto', env={'APPDIR': '/tmp/ForeignAppDir'},
+                    package_path=ROOT / 'ds5'),
+                'source')
+            self.assertEqual(
+                envcheck.detect_mode(
+                    'auto', env={'APPIMAGE': '/tmp/a.AppImage'},
+                    package_path=ROOT / 'ds5'),
+                'source')
+            # Repository package path is source mode.
+            self.assertEqual(
+                envcheck.detect_mode('auto', env={},
+                                     package_path=ROOT / 'ds5'),
+                'source')
             self.assertEqual(
                 envcheck.detect_mode('auto', env={}, package_path=pkg),
                 'appdir')
             self.assertEqual(envcheck.detect_appdir(env={}, package_path=pkg),
                              appdir)
+            # Own APPDIR with stale APPIMAGE (AppRun marker=0) is appdir.
+            stale_env = {'APPIMAGE': '/tmp/ZCode.AppImage',
+                         'APPDIR': str(appdir),
+                         'DS5_APPIMAGE_RUNTIME': '0'}
+            self.assertEqual(
+                envcheck.detect_mode('auto', env=stale_env,
+                                     package_path=pkg),
+                'appdir')
+            stale_env['DS5_APPIMAGE_RUNTIME'] = '1'
+            self.assertEqual(
+                envcheck.detect_mode('auto', env=stale_env,
+                                     package_path=pkg),
+                'appimage')
+            # Ancestor directories with AppRun are not the bundle root; the
+            # validated owner dir still wins over a foreign env APPDIR.
+            ancestor = Path(tmp)
+            (ancestor / 'AppRun').write_text('#!/bin/sh\n')
+            self.assertEqual(
+                envcheck.detect_appdir(
+                    env={'APPDIR': str(ancestor)}, package_path=pkg,
+                    verify_env=True),
+                appdir)
+            hint = envcheck._setup_root_hint(
+                'appdir',
+                {'APPIMAGE': '/tmp/ZCode.AppImage',
+                 'APPDIR': str(ancestor),
+                 'DS5_APPIMAGE_RUNTIME': '0'},
+                package_path=pkg, verify_env=True)
+            self.assertEqual(
+                hint, shlex.quote(str(appdir / 'AppRun')) + ' --setup-root')
 
     def test_cli_help_lists_appdir_mode(self):
         help_text = envcheck._build_parser().format_help()

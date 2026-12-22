@@ -50,6 +50,8 @@ class AppImageTestCase(unittest.TestCase):
         self.data_home = self.root / 'data'
         self.config_home = self.root / 'config'
         (self.home).mkdir()
+        self.appdir.mkdir(parents=True, exist_ok=True)
+        (self.appdir / 'AppRun').write_text('#!/bin/sh\n')
         resource_patch = mock.patch.object(
             appimage, '_resource_root', return_value=str(self.appdir))
         resource_patch.start()
@@ -60,6 +62,7 @@ class AppImageTestCase(unittest.TestCase):
             'XDG_CONFIG_HOME': str(self.config_home),
             'APPDIR': str(self.appdir),
             'APPIMAGE': str(self.root / 'DualSense Linux.AppImage'),
+            'DS5_APPIMAGE_RUNTIME': '1',
             'PATH': str(self.root / 'empty-bin'),
         }
 
@@ -92,17 +95,69 @@ class AppImageTestCase(unittest.TestCase):
 
 class AppImageDetectionTests(AppImageTestCase):
     def test_is_appimage_requires_appimage_env(self):
-        self.assertTrue(appimage.is_appimage({'APPIMAGE': '/tmp/a.AppImage'}))
-        self.assertTrue(appimage.is_appimage(
-            {'APPIMAGE': '/tmp/a.AppImage', 'APPDIR': '/tmp/AppDir'}))
+        appdir = str(self.appdir)
+        valid = {'APPIMAGE': '/tmp/a.AppImage', 'APPDIR': appdir,
+                 'DS5_APPIMAGE_RUNTIME': '1'}
+        self.assertTrue(appimage.is_appimage(valid))
+        # APPIMAGE without its matching APPDIR is not trusted.
+        self.assertFalse(appimage.is_appimage({'APPIMAGE': '/tmp/a.AppImage'}))
+        # Foreign APPIMAGE/APPDIR from a parent AppImage must be ignored.
+        self.assertFalse(appimage.is_appimage(
+            {'APPIMAGE': '/tmp/a.AppImage', 'APPDIR': '/tmp/ForeignAppDir'}))
+        # Own APPDIR with a stale APPIMAGE from another AppImage is rejected.
+        self.assertFalse(appimage.is_appimage(dict(
+            valid, APPIMAGE='/tmp/ZCode.AppImage',
+            DS5_APPIMAGE_RUNTIME='0')))
+        # Ancestor directories are not accepted as the bundle root.
+        self.assertFalse(appimage.is_appimage(dict(
+            valid, APPDIR=str(self.root), DS5_APPIMAGE_RUNTIME='1')))
         # APPDIR alone is a tar.gz install or unpacked AppDir, not AppImage.
-        self.assertFalse(appimage.is_appimage({'APPDIR': '/tmp/AppDir'}))
+        self.assertFalse(appimage.is_appimage({'APPDIR': appdir}))
         self.assertFalse(appimage.is_appimage({}))
         self.assertFalse(appimage.is_appimage({'APPIMAGE': '', 'APPDIR': ''}))
-        with mock.patch.dict(os.environ, {'APPIMAGE': '/x.AppImage'}, clear=True):
+        with mock.patch.dict(
+                os.environ,
+                {'APPIMAGE': '/x.AppImage', 'APPDIR': appdir,
+                 'DS5_APPIMAGE_RUNTIME': '1'}, clear=True):
             self.assertTrue(appimage.is_appimage())
+        with mock.patch.dict(os.environ, {'APPIMAGE': '/x.AppImage'},
+                             clear=True):
+            self.assertFalse(appimage.is_appimage())
         with mock.patch.dict(os.environ, {'APPDIR': '/x/AppDir'}, clear=True):
             self.assertFalse(appimage.is_appimage())
+
+    def test_own_appdir_with_stale_appimage_does_not_integrate(self):
+        self._make_appdir()
+        env = dict(
+            self.env,
+            APPIMAGE='/home/hpsy/AppImage/ZCode-4.2.1-linux-x64.AppImage',
+            DS5_APPIMAGE_RUNTIME='0',
+        )
+        self.assertFalse(appimage.is_appimage(env))
+        self.assertFalse(appimage.integrate_desktop(env=env))
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        self.assertFalse(desktop.exists())
+        hint = appimage.manual_setup_hint(env)
+        self.assertEqual(
+            hint, shlex.quote(str(self.appdir / 'AppRun'))
+            + ' --setup-root')
+
+    def test_foreign_appimage_env_is_ignored_for_desktop_and_hint(self):
+        self._make_appdir()
+        foreign = self.root / 'ZCodeAppDir'
+        foreign.mkdir()
+        env = dict(
+            self.env,
+            APPIMAGE='/home/hpsy/AppImage/ZCode-4.2.1-linux-x64.AppImage',
+            APPDIR=str(foreign),
+        )
+        self.assertFalse(appimage.is_appimage(env))
+        self.assertFalse(appimage.integrate_desktop(env=env))
+        desktop = self.data_home / 'applications' / 'dev.hpsy.DualSense.desktop'
+        self.assertFalse(desktop.exists())
+        hint = appimage.manual_setup_hint(env)
+        self.assertEqual(
+            hint, 'sudo sh ' + shlex.quote(str(ROOT / 'tools' / 'setup_root.sh')))
 
     def test_appdir_helpers_detect_apdir_only(self):
         self.assertEqual(
@@ -142,15 +197,22 @@ class AppImageDetectionTests(AppImageTestCase):
     def test_manual_setup_hint_uses_absolute_quoted_appimage(self):
         path = str(self.root / 'dir with space' /
                    "DualSense $x`y'o\"q.AppImage")
-        with mock.patch.dict(os.environ, {'APPIMAGE': path}, clear=True):
+        appdir = str(self.appdir)
+        with mock.patch.dict(
+                os.environ,
+                {'APPIMAGE': path, 'APPDIR': appdir,
+                 'DS5_APPIMAGE_RUNTIME': '1'}, clear=True):
             hint = appimage.manual_setup_hint()
         self.assertEqual(hint, shlex.quote(path) + ' --setup-root')
         self.assertEqual(shlex.split(hint), [path, '--setup-root'])
         cwd = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, cwd)
-        with mock.patch.dict(os.environ, {'APPIMAGE': 'relative.AppImage'},
-                             clear=True):
+        with mock.patch.dict(
+                os.environ,
+                {'APPIMAGE': 'relative.AppImage', 'APPDIR': appdir,
+                 'DS5_APPIMAGE_RUNTIME': '1'},
+                clear=True):
             hint = appimage.manual_setup_hint()
         expected = os.path.abspath(str(self.root / 'relative.AppImage'))
         self.assertEqual(hint, shlex.quote(expected) + ' --setup-root')
@@ -163,7 +225,7 @@ class AppImageDetectionTests(AppImageTestCase):
         self.assertTrue(os.path.isfile(setup_script))
 
     def test_manual_setup_hint_appdir_and_extracted_install_script(self):
-        appdir = str(self.root / 'unpacked AppDir')
+        appdir = str(self.appdir)
         with mock.patch.dict(os.environ, {'APPDIR': appdir}, clear=True):
             hint = appimage.manual_setup_hint()
         apprun = os.path.join(appdir, 'AppRun')
@@ -195,6 +257,101 @@ class AppImageDetectionTests(AppImageTestCase):
                     side_effect=AssertionError('must not prompt')):
             self.assertFalse(appimage.should_offer_setup_prompt())
         perm.assert_not_called()
+
+
+class SudoRuntimeProbeTests(unittest.TestCase):
+    HELPER = '/usr/local/libexec/dualsense-linux-hid-driver'
+
+    def test_sudo_list_allows_helper_parses_nopasswd_rules(self):
+        output = (
+            'Matching Defaults entries for hpsy on host:\n'
+            '    secure_path=/usr/bin\n\n'
+            'User hpsy may run the following commands on host:\n'
+            '    (ALL : ALL) ALL\n'
+            f'    (root) NOPASSWD: {self.HELPER} *\n')
+        self.assertTrue(
+            appimage.sudo_list_allows_helper(output, self.HELPER))
+        self.assertFalse(appimage.sudo_list_allows_helper(
+            output, '/usr/local/libexec/other-helper'))
+        self.assertFalse(appimage.sudo_list_allows_helper(
+            f'    (root) PASSWD: {self.HELPER} *\n', self.HELPER))
+        self.assertFalse(appimage.sudo_list_allows_helper(
+            f'    (root) NOPASSWD: {self.HELPER} badarg\n', self.HELPER))
+        self.assertTrue(appimage.sudo_list_allows_helper(
+            f'    (root) NOPASSWD: /bin/true, {self.HELPER} *\n',
+            self.HELPER))
+        self.assertTrue(appimage.sudo_list_allows_helper(
+            f'    (root) NOPASSWD: {self.HELPER} \\\n        *\n',
+            self.HELPER))
+
+    def test_sudo_list_last_match_semantics(self):
+        self.assertFalse(appimage.sudo_list_allows_helper(
+            f'    (root) NOPASSWD: {self.HELPER} *, !{self.HELPER} *\n',
+            self.HELPER))
+        self.assertFalse(appimage.sudo_list_allows_helper(
+            f'    (root) NOPASSWD: {self.HELPER}, PASSWD: {self.HELPER}\n',
+            self.HELPER))
+        self.assertTrue(appimage.sudo_list_allows_helper(
+            f'    (root) PASSWD: {self.HELPER}, NOPASSWD: {self.HELPER} *\n',
+            self.HELPER))
+        self.assertTrue(appimage.sudo_list_allows_helper(
+            f'    (root) NOPASSWD: {self.HELPER} *, /bin/true\n',
+            self.HELPER))
+
+    def test_sudoers_runtime_ok_runs_fixed_noninteractive_probe(self):
+        output = f'    (root) NOPASSWD: {self.HELPER} *\n'
+        proc = SimpleNamespace(returncode=0, stdout=output)
+        with mock.patch.object(
+                appimage, '_validate_privilege_tool',
+                side_effect=lambda path: path), \
+                mock.patch.object(
+                    appimage.subprocess, 'run',
+                    return_value=proc) as run:
+            self.assertTrue(appimage.sudoers_runtime_ok(
+                self.HELPER, timeout=1.5))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ['/usr/bin/sudo', '-n', '-l'])
+        kwargs = run.call_args.kwargs
+        self.assertFalse(kwargs['check'])
+        self.assertEqual(kwargs['timeout'], 1.5)
+        self.assertEqual(kwargs['env'], {
+            'PATH': appimage.SAFE_PATH, 'LC_ALL': 'C', 'LANG': 'C'})
+
+        with mock.patch.object(
+                appimage, '_validate_privilege_tool',
+                side_effect=lambda path: path), \
+                mock.patch.object(
+                    appimage.subprocess, 'run',
+                    return_value=SimpleNamespace(returncode=1, stdout=output)):
+            self.assertFalse(appimage.sudoers_runtime_ok(self.HELPER))
+        with mock.patch.object(
+                appimage, '_validate_privilege_tool',
+                side_effect=lambda path: path), \
+                mock.patch.object(
+                    appimage.subprocess, 'run',
+                    side_effect=subprocess.TimeoutExpired('sudo', 1)):
+            self.assertFalse(appimage.sudoers_runtime_ok(self.HELPER))
+        with mock.patch.object(
+                appimage, '_validate_privilege_tool',
+                side_effect=lambda path: path), \
+                mock.patch.object(
+                    appimage.subprocess, 'run',
+                    side_effect=OSError('no sudo')):
+            self.assertFalse(appimage.sudoers_runtime_ok(self.HELPER))
+        with mock.patch.object(
+                appimage, '_validate_privilege_tool', return_value=None):
+            self.assertFalse(appimage.sudoers_runtime_ok(self.HELPER))
+        # Falls back to /bin/sudo when /usr/bin/sudo is not trusted.
+        with mock.patch.object(
+                appimage, '_validate_privilege_tool',
+                side_effect=lambda path: (
+                    '/bin/sudo' if path == '/bin/sudo' else None)), \
+                mock.patch.object(
+                    appimage.subprocess, 'run', return_value=proc) as run:
+            self.assertTrue(appimage.sudoers_runtime_ok(self.HELPER))
+        self.assertEqual(run.call_args.args[0], ['/bin/sudo', '-n', '-l'])
+        self.assertFalse(appimage.sudoers_runtime_ok('relative-helper'))
 
 
 class SetupRootPermissionTests(AppImageTestCase):
@@ -740,7 +897,7 @@ class DesktopIntegrationTests(AppImageTestCase):
         self.assertEqual(other_icon.read_text(), '<svg/>')
 
     def test_integrate_accepts_usr_share_applications_template(self):
-        self.appdir.mkdir(parents=True)
+        self.appdir.mkdir(parents=True, exist_ok=True)
         self._write('AppDir/usr/share/applications/dev.hpsy.DualSense.desktop',
                     DESKTOP_TEMPLATE)
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -965,12 +1122,15 @@ class PermissionSetupTests(AppImageTestCase):
             rule_path=str(rule), perms_helper_path=str(helper),
             hid_driver_helper_path=str(hid),
             sudoers_path=str(sudoers), vhci_attrs=[],
-            state_path=str(state))
+            state_path=str(state),
+            sudoers_runtime_checker=lambda _helper: False)
         needed_kwargs = dict(
             hid_driver_helper_path=str(hid),
             sudoers_path=str(sudoers), state_path=str(state))
         with mock.patch.object(
-                appimage, 'sudoers_state', return_value='unverified'):
+                appimage, 'sudoers_state', return_value='unverified'), \
+                mock.patch.object(
+                    appimage, 'sudoers_runtime_ok', return_value=False):
             # No marker: unreadable sudoers must be treated as not configured.
             status = appimage.permission_setup_status(**kwargs)
             self.assertFalse(status['ok'])
@@ -1026,6 +1186,40 @@ class PermissionSetupTests(AppImageTestCase):
                     self.assertFalse(status['ok'])
                     self.assertEqual(status['unverified'], ['sudoers'])
                     self.assertEqual(status.get('state_confirmed'), [])
+
+    def test_unverified_sudoers_confirmed_by_runtime_probe(self):
+        rule = self.root / 'rule-runtime'
+        helper = self.root / 'helper-runtime'
+        hid = self.root / 'hid-runtime'
+        sudoers = self.root / 'sudoers-runtime'
+        state = self.root / 'permissions-state-runtime'
+        rule.write_text(appimage.UDEV_RULE_VERSION_MARKER + '\n')
+        helper.write_text('')
+        hid.write_text('')
+        sudoers.write_text('')
+        kwargs = dict(
+            rule_path=str(rule), perms_helper_path=str(helper),
+            hid_driver_helper_path=str(hid),
+            sudoers_path=str(sudoers), vhci_attrs=[],
+            state_path=str(state))
+        with mock.patch.object(
+                appimage, 'sudoers_state', return_value='unverified'):
+            status = appimage.permission_setup_status(
+                **kwargs,
+                sudoers_runtime_checker=lambda h: h == str(hid))
+            self.assertTrue(status['ok'])
+            self.assertEqual(status['unverified'], [])
+            self.assertEqual(status['state_confirmed'], [])
+            self.assertEqual(status['runtime_confirmed'], ['sudoers'])
+
+            def broken(_helper):
+                raise RuntimeError('probe failed')
+
+            status = appimage.permission_setup_status(
+                **kwargs, sudoers_runtime_checker=broken)
+            self.assertFalse(status['ok'])
+            self.assertEqual(status['unverified'], ['sudoers'])
+            self.assertEqual(status['runtime_confirmed'], [])
 
     def test_readable_sudoers_actual_content_wins_over_state_marker(self):
         rule = self.root / 'rule4'
@@ -1494,7 +1688,7 @@ class SetupRootTests(AppImageTestCase):
         return script
 
     def test_missing_script_fails(self):
-        self.appdir.mkdir(parents=True)
+        self.appdir.mkdir(parents=True, exist_ok=True)
         with mock.patch.dict(os.environ, self.env, clear=True):
             ok, message = appimage.run_setup_root()
         self.assertFalse(ok)

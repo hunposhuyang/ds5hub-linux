@@ -77,6 +77,7 @@ class PermissionStatusTests(unittest.TestCase):
             'sudoers_path': str(self.sudoers),
             'vhci_attrs': [str(self.attrs)],
             'state_path': str(self.state),
+            'sudoers_runtime_checker': lambda _helper: False,
         }
         kwargs.update(overrides)
         return diagnostics.permission_status(**kwargs)
@@ -205,6 +206,28 @@ class PermissionStatusTests(unittest.TestCase):
                 self.assertFalse(result['ok'])
                 self.assertEqual(result['unverified'], ['sudoers'])
                 self.assertEqual(result.get('state_confirmed'), [])
+
+    def test_unreadable_sudoers_confirmed_by_runtime_probe(self):
+        with mock.patch.object(
+                diagnostics, '_sudoers_state', return_value='unverified'), \
+                mock.patch.object(diagnostics.os, 'access', return_value=True):
+            result = self.status(
+                sudoers_runtime_checker=lambda helper: helper == str(self.hid))
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['unverified'], [])
+        self.assertEqual(result['state_confirmed'], [])
+        self.assertEqual(result['runtime_confirmed'], ['sudoers'])
+
+        def broken(_helper):
+            raise RuntimeError('probe failed')
+
+        with mock.patch.object(
+                diagnostics, '_sudoers_state', return_value='unverified'), \
+                mock.patch.object(diagnostics.os, 'access', return_value=True):
+            result = self.status(sudoers_runtime_checker=broken)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['unverified'], ['sudoers'])
+        self.assertEqual(result['runtime_confirmed'], [])
 
     def test_sudoers_wrong_user_is_outdated(self):
         other = '_ds5_not_current_user_'
@@ -591,6 +614,31 @@ class CollectAndFormatTests(unittest.TestCase):
         self.assertIn(
             '系统权限: 已配置（未直接读取 sudoers，已由 root 状态标记确认）',
             text)
+
+    def test_format_details_notes_runtime_confirmed_sudoers(self):
+        report = {
+            'mode': 'source',
+            'mode_label': '源码运行',
+            'distro': {'pretty_name': 'Test Linux', 'id': 'test',
+                       'family': 'debian'},
+            'ok': True,
+            'summary': {'ok': 1, 'missing': 0, 'warning': 0,
+                        'required_missing': 0, 'total': 1},
+            'missing_required': [],
+            'items': [_report_item('python', 'Python', envcheck.OK)],
+            'suggested_commands': [],
+            'notes': [],
+        }
+        summary = {
+            'driver': {'ok': True, 'missing': []},
+            'dependencies': {'ok': True, 'missing': []},
+            'permission': {'ok': True, 'missing': [], 'outdated': [],
+                           'unverified': [],
+                           'runtime_confirmed': ['sudoers']},
+        }
+        text = diagnostics.format_details(report, summary)
+        self.assertIn(
+            '系统权限: 已配置（已通过 sudo 非交互探测确认 sudoers）', text)
 
     def test_format_details_unverified_not_ok_mentions_setup_root(self):
         report = {

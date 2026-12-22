@@ -325,28 +325,71 @@ def _package_dir(package_path=None):
     return Path(__file__).resolve().parent
 
 
-def _is_appdir_layout(pkg_dir):
+def _appdir_from_layout(pkg_dir):
     parent = pkg_dir.parent
     # AppDir root containing AppRun next to the package tree.
     if (parent / 'AppRun').is_file():
-        return True
+        return parent
     # <appdir>/usr/share/dualsense-linux/ds5
     if (parent.name == 'dualsense-linux'
             and parent.parent.name == 'share'
             and parent.parent.parent.name == 'usr'):
         appdir = parent.parent.parent.parent
-        if (appdir / 'AppRun').is_file() or (appdir / 'usr').is_dir():
+        if (appdir / 'AppRun').is_file():
+            return appdir
+    return None
+
+
+def _is_appdir_layout(pkg_dir):
+    return _appdir_from_layout(pkg_dir) is not None
+
+
+def _env_appdir_matches_package(env, package_path=None):
+    """Whether APPDIR is exactly this checkout/bundle root, not a parent dir.
+
+    APPIMAGE/APPDIR are inherited by child processes of other AppImages (for
+    example an editor running this checkout from its terminal).  Trust the
+    variables only when APPDIR is the exact bundle root containing the
+    package tree (and has the AppRun bundle marker).
+    """
+    appdir = (env.get('APPDIR') or '').strip()
+    if not appdir or not os.path.isabs(appdir):
+        return False
+    try:
+        app_real = os.path.realpath(appdir)
+        pkg_real = os.path.realpath(_package_dir(package_path))
+        if app_real == os.path.sep:
+            return False
+        if not os.path.isfile(os.path.join(app_real, 'AppRun')):
+            return False
+        if pkg_real == os.path.join(app_real, 'ds5'):
             return True
-    return False
+        expected = os.path.join(
+            app_real, 'usr', 'share', 'dualsense-linux', 'ds5')
+        return pkg_real == expected
+    except (OSError, ValueError):
+        return False
+
+
+def _env_appimage_trusted(env, package_path=None):
+    """Return APPIMAGE only when it belongs to this trusted bundle env."""
+    appimage_path = (env.get('APPIMAGE') or '').strip()
+    if not appimage_path:
+        return ''
+    if (env.get('DS5_APPIMAGE_RUNTIME') or '').strip() == '0':
+        return ''
+    if not _env_appdir_matches_package(env, package_path):
+        return ''
+    return appimage_path
 
 
 def detect_mode(mode='auto', env=None, package_path=None):
     if mode in ('source', 'appimage', 'appdir'):
         return mode
     env = os.environ if env is None else env
-    if (env.get('APPIMAGE') or '').strip():
+    if _env_appimage_trusted(env, package_path):
         return 'appimage'
-    if (env.get('APPDIR') or '').strip():
+    if _env_appdir_matches_package(env, package_path):
         # APPDIR alone is a tar.gz/extracted AppDir, not a real AppImage
         # runtime (see ds5.appimage.is_appimage()).
         return 'appdir'
@@ -355,21 +398,13 @@ def detect_mode(mode='auto', env=None, package_path=None):
     return 'source'
 
 
-def detect_appdir(env=None, package_path=None):
+def detect_appdir(env=None, package_path=None, *, verify_env=False):
     env = os.environ if env is None else env
-    appdir = env.get('APPDIR')
-    if appdir:
+    appdir = (env.get('APPDIR') or '').strip()
+    if appdir and (not verify_env or _env_appdir_matches_package(
+            env, package_path)):
         return Path(appdir)
-    pkg = _package_dir(package_path)
-    if _is_appdir_layout(pkg):
-        parent = pkg.parent
-        if (parent / 'AppRun').is_file():
-            return parent
-        if (parent.name == 'dualsense-linux'
-                and parent.parent.name == 'share'
-                and parent.parent.parent.name == 'usr'):
-            return parent.parent.parent.parent
-    return None
+    return _appdir_from_layout(_package_dir(package_path))
 
 
 def parse_os_release_text(text):
@@ -1219,12 +1254,16 @@ def _check_kernel(mode, appdir, items):
     outdated = list(status.get('outdated') or [])
     unverified = list(status.get('unverified') or [])
     confirmed = list(status.get('state_confirmed') or [])
+    runtime_confirmed = list(status.get('runtime_confirmed') or [])
     if status.get('ok'):
         detail = (f'已配置: {UDEV_RULE_PATH}、{PERMS_HELPER_PATH}、'
                   f'{HID_DRIVER_HELPER_PATH}、{SUDOERS_PATH}')
         if confirmed:
             detail += ('（' + '、'.join(confirmed)
                        + ' 未直接读取，已由 root 状态标记确认）')
+        elif runtime_confirmed:
+            detail += ('（' + '、'.join(runtime_confirmed)
+                       + ' 已通过 sudo 非交互探测确认）')
         items.append(_item(
             'udev_permissions', 'udev 规则 / 权限 helper', OK, False,
             detail, 'kernel'))
@@ -1354,18 +1393,24 @@ def collect_items(mode='auto', env=None, appdir=None):
 # ---------------------------------------------------------------------------
 # Report assembly / output
 # ---------------------------------------------------------------------------
-def _setup_root_hint(mode, env):
+def _setup_root_hint(mode, env, *, package_path=None, verify_env=False):
     if mode in BUNDLE_MODES:
-        appimage_path = (env.get('APPIMAGE') or '').strip()
+        if verify_env:
+            appimage_path = _env_appimage_trusted(env, package_path)
+            detected = detect_appdir(
+                env, package_path=package_path, verify_env=True)
+            appdir = str(detected) if detected is not None else ''
+        else:
+            appimage_path = (env.get('APPIMAGE') or '').strip()
+            appdir = (env.get('APPDIR') or '').strip()
+            if not appdir:
+                detected = detect_appdir(env)
+                if detected is not None:
+                    appdir = str(detected)
         if appimage_path:
             if not os.path.isabs(appimage_path):
                 appimage_path = os.path.abspath(appimage_path)
             return f'{shlex.quote(appimage_path)} --setup-root'
-        appdir = (env.get('APPDIR') or '').strip()
-        if not appdir:
-            detected = detect_appdir(env)
-            if detected is not None:
-                appdir = str(detected)
         if appdir:
             if not os.path.isabs(appdir):
                 appdir = os.path.abspath(appdir)
@@ -1379,10 +1424,12 @@ def _setup_root_hint(mode, env):
     return 'sudo sh ' + shlex.quote(str(script))
 
 
-def _fix_for_item(item, mode, env, family):
+def _fix_for_item(item, mode, env, family, *, package_path=None,
+                  verify_env=False):
     item_id = item['id']
     if item_id == 'udev_permissions':
-        return _setup_root_hint(mode, env)
+        return _setup_root_hint(
+            mode, env, package_path=package_path, verify_env=verify_env)
     if item_id in ('display', 'dbus_session', 'tray'):
         return None
     packages = packages_for(item_id, family)
@@ -1391,7 +1438,8 @@ def _fix_for_item(item, mode, env, family):
     return None
 
 
-def finalize_report(mode, distro, items, env=None):
+def finalize_report(mode, distro, items, env=None, *, package_path=None,
+                    verify_env=False):
     env = os.environ if env is None else env
     family = distro.get('family', 'unknown')
     final_items = []
@@ -1403,7 +1451,9 @@ def finalize_report(mode, distro, items, env=None):
         entry['status_label'] = STATUS_LABELS.get(entry['status'], entry['status'])
         entry['fix'] = None
         if entry['status'] != OK:
-            fix = _fix_for_item(entry, mode, env, family)
+            fix = _fix_for_item(
+                entry, mode, env, family,
+                package_path=package_path, verify_env=verify_env)
             entry['fix'] = fix
             packages = packages_for(entry['id'], family)
             if packages:
@@ -1461,14 +1511,18 @@ def finalize_report(mode, distro, items, env=None):
 def run_checks(mode='auto', env=None, *, package_path=None, appdir=None,
                os_release_path=None):
     env = dict(os.environ if env is None else env)
+    verify_env = mode == 'auto'
     resolved_mode = detect_mode(mode, env, package_path=package_path)
     distro = detect_distro(os_release_path)
     if appdir is None and resolved_mode in BUNDLE_MODES:
-        appdir = detect_appdir(env, package_path=package_path)
+        appdir = detect_appdir(
+            env, package_path=package_path, verify_env=verify_env)
     if appdir is not None:
         appdir = Path(appdir)
     items = collect_items(resolved_mode, env, appdir)
-    return finalize_report(resolved_mode, distro, items, env)
+    return finalize_report(
+        resolved_mode, distro, items, env,
+        package_path=package_path, verify_env=verify_env)
 
 
 def format_report(report):

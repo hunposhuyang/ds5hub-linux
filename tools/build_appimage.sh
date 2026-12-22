@@ -1162,7 +1162,20 @@ cat > "$APP_DIR/AppRun" <<'APPRUN_EOF'
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
 
-# AppDir location (APPIMAGE, when set by the AppImage runtime, is preserved).
+# Preserve APPIMAGE only when the inherited APPDIR is this bundle itself;
+# otherwise APPIMAGE leaked from a parent AppImage (e.g. an editor's
+# integrated terminal) would make an extracted AppDir look like a real
+# AppImage and rewrite desktop entries to the wrong executable.
+_INHERITED_APPDIR="${APPDIR:-}"
+if [ -n "${APPIMAGE:-}" ] && [ -n "$_INHERITED_APPDIR" ] && \
+        [ "$(readlink -f -- "$_INHERITED_APPDIR" 2>/dev/null || true)" = "$HERE" ]; then
+    export DS5_APPIMAGE_RUNTIME=1
+else
+    unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN OWD 2>/dev/null || true
+    export DS5_APPIMAGE_RUNTIME=0
+fi
+unset _INHERITED_APPDIR 2>/dev/null || true
+# AppDir location (APPIMAGE preserved only when it matches this bundle).
 export APPDIR="$HERE"
 export PATH="$HERE/usr/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
 

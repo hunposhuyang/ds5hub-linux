@@ -63,15 +63,83 @@ def _env(env=None):
     return os.environ if env is None else env
 
 
-def is_appimage(env=None):
-    """True only for a real AppImage runtime (APPIMAGE is set).
+def _appdir_belongs_to_app(appdir):
+    """Whether ``appdir`` is exactly this application's bundle root."""
+    appdir = (appdir or '').strip()
+    if not appdir or not os.path.isabs(appdir):
+        return False
+    try:
+        app_real = os.path.realpath(appdir)
+        root_real = os.path.realpath(_resource_root())
+        if app_real == os.path.sep:
+            return False
+        if not os.path.isfile(os.path.join(app_real, 'AppRun')):
+            return False
+        if root_real == app_real:
+            return True
+        expected_root = os.path.join(
+            app_real, 'usr', 'share', 'dualsense-linux')
+        return root_real == expected_root
+    except (OSError, ValueError):
+        return False
 
-    APPDIR alone is also set by extracted/tar.gz installs and by running
-    build/AppDir/AppRun directly; those must not trigger AppImage desktop
-    integration or the first-run permission prompt.
-    """
+
+def _resource_root_is_appdir():
+    """Whether the package itself is laid out inside an AppDir."""
+    try:
+        root = os.path.realpath(_resource_root())
+    except OSError:
+        return False
+    if os.path.basename(root) != 'dualsense-linux':
+        return False
+    share = os.path.dirname(root)
+    usr = os.path.dirname(share)
+    if os.path.basename(share) != 'share' or os.path.basename(usr) != 'usr':
+        return False
+    appdir = os.path.dirname(usr)
+    if not appdir or appdir == os.path.sep:
+        return False
+    return os.path.isfile(os.path.join(appdir, 'AppRun'))
+
+
+def _own_appdir(env=None):
+    """Return APPDIR only when it is this application's own bundle."""
     env = _env(env)
-    return bool((env.get('APPIMAGE') or '').strip())
+    appdir = (env.get('APPDIR') or '').strip()
+    if appdir and _appdir_belongs_to_app(appdir):
+        return appdir
+    return None
+
+
+def _own_appimage_path(env=None):
+    """Return APPIMAGE only when it belongs to this application's bundle."""
+    env = _env(env)
+    appimage_path = (env.get('APPIMAGE') or '').strip()
+    if not appimage_path:
+        return None
+    if _own_appdir(env) is None:
+        return None
+    runtime_marker = (env.get('DS5_APPIMAGE_RUNTIME') or '').strip()
+    if runtime_marker == '0':
+        # AppRun detected a stale APPIMAGE inherited from another AppImage.
+        return None
+    if runtime_marker == '1' or _resource_root_is_appdir():
+        return appimage_path
+    return None
+
+
+def is_appimage(env=None):
+    """True only for this application's real AppImage runtime.
+
+    APPIMAGE/APPDIR are inherited by child processes of *other* AppImages
+    (for example an editor running this checkout from its terminal).  Only
+    trust them when APPDIR actually contains this package, so a leaked value
+    cannot switch a source checkout into AppImage mode.  APPDIR alone is also
+    set by extracted/tar.gz installs and by running build/AppDir/AppRun
+    directly; those must not trigger AppImage desktop integration or the
+    first-run permission prompt.
+    """
+    return _own_appimage_path(env) is not None
 
 
 def appdir_path(env=None):
@@ -324,7 +392,9 @@ def integrate_desktop(env=None):
     env = _env(env)
     if not is_appimage(env):
         return False
-    appimage_path = (env.get('APPIMAGE') or '').strip()
+    appimage_path = _own_appimage_path(env)
+    if not appimage_path:
+        return False
     if not os.path.isabs(appimage_path):
         appimage_path = os.path.abspath(appimage_path)
 
@@ -358,12 +428,12 @@ def integrate_desktop(env=None):
 def manual_setup_hint(env=None):
     """Copy-pasteable command shown when interactive setup fails."""
     env = _env(env)
-    appimage_path = (env.get('APPIMAGE') or '').strip()
+    appimage_path = (_own_appimage_path(env) or '').strip()
     if appimage_path:
         if not os.path.isabs(appimage_path):
             appimage_path = os.path.abspath(appimage_path)
         return shlex.quote(appimage_path) + ' --setup-root'
-    appdir = appdir_path(env)
+    appdir = _own_appdir(env)
     if appdir:
         if not os.path.isabs(appdir):
             appdir = os.path.abspath(appdir)
@@ -725,6 +795,121 @@ def sudoers_text_ok(text, user=None, groups=None, helper_path=None, host=None):
     return False
 
 
+def _iter_sudo_list_specs(line):
+    """Yield (runas_ok, nopasswd, negated, tokens) from one ``sudo -l`` line."""
+    nopasswd = False
+    runas_ok = True
+    for raw_item in _sudoers_strip_comment(line).split(','):
+        item = raw_item.strip()
+        if not item:
+            continue
+        item, runas_ok, nopasswd = _sudoers_parse_spec_prefix(
+            item, runas_ok, nopasswd)
+        if item is None:
+            return
+        for part in re.split(r'\s+:\s*', item):
+            part = part.strip()
+            if not part:
+                continue
+            part, runas_ok, nopasswd = _sudoers_parse_spec_prefix(
+                part, runas_ok, nopasswd)
+            if part is None:
+                return
+            negated = False
+            while part.startswith('!'):
+                negated = not negated
+                part = part[1:].strip()
+            part, runas_ok, nopasswd = _sudoers_parse_spec_prefix(
+                part, runas_ok, nopasswd)
+            if part is None:
+                return
+            try:
+                tokens = shlex.split(part)
+            except ValueError:
+                tokens = part.split()
+            yield runas_ok, nopasswd, negated, tokens
+
+
+def sudo_list_allows_helper(text, helper_path):
+    """Whether ``sudo -n -l`` output grants NOPASSWD access to the helper.
+
+    Command specs are evaluated in order so a trailing negation or PASSWD
+    override wins, matching sudoers last-match semantics instead of returning
+    True on the first positive entry.
+    """
+    merged = []
+    pending = ''
+    for raw in str(text or '').splitlines():
+        line = raw.rstrip()
+        if line.endswith('\\'):
+            pending += line[:-1] + ' '
+            continue
+        merged.append(pending + line)
+        pending = ''
+    if pending:
+        merged.append(pending)
+    state = None
+    for line in merged:
+        line = line.strip()
+        if not line:
+            continue
+        for runas_ok, nopasswd, negated, tokens in _iter_sudo_list_specs(line):
+            if not tokens or tokens[0] != helper_path:
+                continue
+            if negated:
+                state = False
+            else:
+                state = bool(
+                    runas_ok and nopasswd
+                    and _sudoers_tokens_allow_helper(tokens, helper_path))
+    return bool(state)
+
+
+def _run_sudo_list(probe_env, timeout):
+    """Run the fixed ``sudo -n -l`` command and return stdout or None."""
+    kwargs = dict(
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, timeout=timeout,
+        env=probe_env, check=False)
+    try:
+        if _validate_privilege_tool('/usr/bin/sudo'):
+            proc = subprocess.run(['/usr/bin/sudo', '-n', '-l'], **kwargs)
+        elif _validate_privilege_tool('/bin/sudo'):
+            proc = subprocess.run(['/bin/sudo', '-n', '-l'], **kwargs)
+        elif _validate_privilege_tool('/usr/sbin/sudo'):
+            proc = subprocess.run(['/usr/sbin/sudo', '-n', '-l'], **kwargs)
+        elif _validate_privilege_tool('/usr/local/bin/sudo'):
+            proc = subprocess.run(
+                ['/usr/local/bin/sudo', '-n', '-l'], **kwargs)
+        else:
+            return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(proc, 'returncode', 1) != 0:
+        return None
+    return getattr(proc, 'stdout', '')
+
+
+def sudoers_runtime_ok(helper_path=None, *, timeout=2.0):
+    """Probe the live sudo policy for a passwordless grant to the helper.
+
+    ``/etc/sudoers.d`` is commonly unreadable to the desktop user, so a
+    sudoers drop-in can be active even when diagnostics cannot read it.  Run
+    ``sudo -n -l`` (read-only and non-interactive) and parse the NOPASSWD
+    command list; when the helper is granted, existing permissions must not
+    be reported as unverified.  Any failure returns False conservatively.
+    """
+    helper = (HID_DRIVER_HELPER_PATH if helper_path is None
+              else str(helper_path)).strip()
+    if not helper or not os.path.isabs(helper):
+        return False
+    probe_env = {'PATH': SAFE_PATH, 'LC_ALL': 'C', 'LANG': 'C'}
+    output = _run_sudo_list(probe_env, max(0.1, float(timeout)))
+    if output is None:
+        return False
+    return sudo_list_allows_helper(output, helper)
+
+
 def sudoers_state(path, text_checker=None):
     """Return 'ok', 'missing', 'outdated' or 'unverified' for the drop-in."""
     try:
@@ -858,13 +1043,17 @@ def permissions_state_valid(path=None, *, rule_path=None,
 def permission_setup_status(*, rule_path=None, perms_helper_path=None,
                             hid_driver_helper_path=None, sudoers_path=None,
                             vhci_attrs=None, sudoers_state_fn=None,
+                            sudoers_runtime_checker=None,
                             udev_rule_checker=None, state_path=None):
     """Check every component installed by setup_root for permissions.
 
     Returns ``{'ok': bool, 'missing': [...], 'outdated': [...],
-    'unverified': [...], 'state_confirmed': [...]}``.  ``state_confirmed``
-    lists components that could not be read directly but were confirmed by
-    the root-owned state marker written by setup_root.sh.
+    'unverified': [...], 'state_confirmed': [...],
+    'runtime_confirmed': [...]}``.  ``state_confirmed`` lists components
+    that could not be read directly but were confirmed by the root-owned
+    state marker written by setup_root.sh.  ``runtime_confirmed`` lists
+    components confirmed by probing the live sudo policy (for example when
+    an older install has no state marker yet).
     """
     rule = UDEV_RULE_PATH if rule_path is None else rule_path
     perms_helper = (PERMS_HELPER_PATH if perms_helper_path is None
@@ -877,6 +1066,7 @@ def permission_setup_status(*, rule_path=None, perms_helper_path=None,
     outdated = []
     unverified = []
     state_confirmed = []
+    runtime_confirmed = []
     if not os.path.isfile(rule):
         missing.append('udev 规则')
     else:
@@ -921,7 +1111,16 @@ def permission_setup_status(*, rule_path=None, perms_helper_path=None,
                 sudoers_path=sudoers):
             state_confirmed.append('sudoers')
         else:
-            unverified.append('sudoers')
+            checker = (sudoers_runtime_ok if sudoers_runtime_checker is None
+                       else sudoers_runtime_checker)
+            try:
+                confirmed = bool(checker(hid_helper))
+            except Exception:
+                confirmed = False
+            if confirmed:
+                runtime_confirmed.append('sudoers')
+            else:
+                unverified.append('sudoers')
     if vhci_attrs is None:
         attrs = sorted(set(
             glob.glob('/sys/devices/platform/vhci_hcd.*/attach')
@@ -937,6 +1136,7 @@ def permission_setup_status(*, rule_path=None, perms_helper_path=None,
         'outdated': outdated,
         'unverified': unverified,
         'state_confirmed': state_confirmed,
+        'runtime_confirmed': runtime_confirmed,
     }
 
 
@@ -1065,7 +1265,7 @@ def _setup_script_path(env=None, script_path=None):
     if script_path is not None:
         return script_path
     env = _env(env)
-    appdir = appdir_path(env)
+    appdir = _own_appdir(env)
     if appdir:
         candidate = os.path.join(
             appdir, 'usr', 'share', 'dualsense-linux', 'tools',
