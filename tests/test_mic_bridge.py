@@ -1115,6 +1115,119 @@ class MicBridgeWriteTests(unittest.TestCase):
             os.close(write_fd)
 
 
+class MicBridgeLifecycleConcurrencyTests(unittest.TestCase):
+    def test_stop_during_blocked_start_cancels_and_destroys_sink(self):
+        b = MicBridge(source='fake-src', sink_name='test-sink')
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_sink(*args, **kwargs):
+            entered.set()
+            release.wait(2.0)
+            return 303
+
+        result = {}
+
+        def run_start():
+            try:
+                result['value'] = b.start()
+            except BaseException as exc:  # pragma: no cover
+                result['error'] = exc
+
+        try:
+            with mock.patch.object(mic_mod, 'create_null_sink',
+                                   side_effect=slow_sink), \
+                    mock.patch.object(mic_mod, 'destroy_pw_node') as destroy, \
+                    mock.patch.object(b, '_default_sink', return_value=''), \
+                    mock.patch.object(b, '_choose_default_sink_target',
+                                      return_value=''), \
+                    mock.patch.object(b, '_spawn_playback') as spawn_play:
+                thread = threading.Thread(target=run_start, daemon=True)
+                thread.start()
+                self.assertTrue(entered.wait(1.0))
+                # status()/stop() must not be blocked by the in-flight start.
+                self.assertFalse(b.status()['active'])
+                t0 = time.monotonic()
+                b.stop()
+                self.assertLess(time.monotonic() - t0, 1.0)
+                release.set()
+                thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive())
+                self.assertNotIn('error', result)
+                self.assertIs(result['value'], b)
+                destroy.assert_called_once_with(303)
+                spawn_play.assert_not_called()
+            self.assertFalse(b.status()['active'])
+            self.assertIsNone(b._sink_node_id)
+        finally:
+            release.set()
+
+    def test_stop_timeout_defers_stream_close_to_pump_thread(self):
+        b = MicBridge(source='fake-src', sink_name='test-sink')
+        cap_r, cap_w = os.pipe()
+        play_r, play_w = os.pipe()
+        cap_file = os.fdopen(cap_r, 'rb', buffering=0)
+        play_file = os.fdopen(play_w, 'wb', buffering=0)
+        cap = _FakeProc(stdout=cap_file)
+        play = _FakeProc(stdin=play_file)
+        entered = threading.Event()
+        release = threading.Event()
+        old_fd = cap_file.fileno()
+        real_select = select.select
+
+        def selective_select(r, w, x, timeout):
+            if r and r[0] == old_fd:
+                entered.set()
+                release.wait(2.0)
+                return ([], [], [])
+            return real_select(r, w, x, timeout)
+
+        try:
+            with mock.patch.object(mic_mod, 'create_null_sink',
+                                   return_value=101), \
+                    mock.patch.object(mic_mod, 'destroy_pw_node') as destroy, \
+                    mock.patch.object(b, '_default_sink', return_value=''), \
+                    mock.patch.object(b, '_choose_default_sink_target',
+                                      return_value=''), \
+                    mock.patch.object(b, '_spawn_playback',
+                                      return_value=play), \
+                    mock.patch.object(b, '_spawn_capture',
+                                      return_value=(cap, 'pwcat')), \
+                    mock.patch.object(mic_mod.select, 'select',
+                                      side_effect=selective_select), \
+                    mock.patch.object(mic_mod, 'STOP_JOIN_TIMEOUT', 0.05):
+                b.start()
+                old_thread = b._thread
+                self.assertTrue(entered.wait(1.0))
+                b.stop()
+                self.assertFalse(b.status()['active'])
+                destroy.assert_any_call(101)
+                self.assertTrue(old_thread.is_alive())
+                # The still-running pump keeps ownership of its raw fds.
+                self.assertFalse(cap_file.closed)
+                self.assertFalse(play_file.closed)
+                release.set()
+                old_thread.join(timeout=2.0)
+                self.assertFalse(old_thread.is_alive())
+                self.assertTrue(cap_file.closed)
+                self.assertTrue(play_file.closed)
+        finally:
+            release.set()
+            try:
+                os.close(cap_w)
+            except OSError:
+                pass
+            try:
+                os.close(play_r)
+            except OSError:
+                pass
+            for stream in (cap_file, play_file):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
 class MicConcurrencyTests(unittest.TestCase):
     def test_concurrent_parameter_updates_stay_finite(self):
         dn = MicDenoise(strength=0.5, enabled=True, threshold_db=-45.0)

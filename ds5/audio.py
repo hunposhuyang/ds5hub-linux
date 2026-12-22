@@ -1460,6 +1460,8 @@ class MonitorTap:
         self._buf = bytearray()
         self._active_backend = None
         self._last_error = None
+        self._starting = False
+        self._start_token = None
         self._lock = threading.RLock()
 
     @property
@@ -1499,7 +1501,17 @@ class MonitorTap:
             stderr=subprocess.DEVNULL, bufsize=0,
             env=host_env() if env is None else env)
 
-    def _setup_proc(self, proc, backend):
+    def _start_cancelled(self, token):
+        with self._lock:
+            return self._start_token is not token
+
+    def _release_start(self, token):
+        with self._lock:
+            if self._start_token is token:
+                self._start_token = None
+                self._starting = False
+
+    def _setup_proc(self, proc, backend, token=None):
         try:
             if proc.stdout is None:
                 raise AudioError('monitor process has no stdout')
@@ -1509,10 +1521,20 @@ class MonitorTap:
             self._terminate_and_reap(proc)
             raise
         with self._lock:
-            self._proc = proc
-            self._out_fd = out_fd
-            self._active_backend = backend
-            self._buf.clear()
+            if token is not None and self._start_token is not token:
+                installed = False
+            else:
+                self._proc = proc
+                self._out_fd = out_fd
+                self._active_backend = backend
+                self._buf.clear()
+                installed = True
+        if not installed:
+            # A concurrent close()/replacement cancelled this start; dispose
+            # of the uninstalled process without touching the live state.
+            self._terminate_and_reap(proc)
+            return False
+        return True
 
     def _terminate_and_reap(self, proc):
         """Close a failed/closed subprocess's pipes and reap it."""
@@ -1542,100 +1564,176 @@ class MonitorTap:
 
     def start(self):
         with self._lock:
-            if self._proc is not None:
+            if self._proc is not None or self._starting:
                 return self
-        source = self.source or resolve_monitor_source(sink=self.sink)
-        self.source = source
-        errors = []
-        use_parec = self.backend in ('auto', 'parec')
-        use_pwcat = self.backend in ('auto', 'pwcat', 'pw-cat')
-        if use_parec:
-            try:
-                proc = self._spawn_parec(source)
-            except (FileNotFoundError, OSError) as exc:
-                errors.append(f'parec: {exc}')
-                proc = None
-            if proc is not None:
-                # Give parec a brief moment to fail fast on a bad device.
-                time.sleep(0.05)
-                rc = proc.poll()
-                if rc is None:
-                    try:
-                        self._setup_proc(proc, 'parec')
+            self._starting = True
+            token = object()
+            self._start_token = token
+            source = self.source
+        try:
+            if not source:
+                source = resolve_monitor_source(sink=self.sink)
+                with self._lock:
+                    if self._start_token is token:
+                        self.source = source
+            if self._start_cancelled(token):
+                return self
+            errors = []
+            use_parec = self.backend in ('auto', 'parec')
+            use_pwcat = self.backend in ('auto', 'pwcat', 'pw-cat')
+            if use_parec:
+                try:
+                    proc = self._spawn_parec(source)
+                except (FileNotFoundError, OSError) as exc:
+                    errors.append(f'parec: {exc}')
+                    proc = None
+                if self._start_cancelled(token):
+                    if proc is not None:
+                        self._terminate_and_reap(proc)
+                    return self
+                if proc is not None:
+                    # Give parec a brief moment to fail fast on a bad device.
+                    time.sleep(0.05)
+                    if self._start_cancelled(token):
+                        self._terminate_and_reap(proc)
                         return self
-                    except Exception as exc:
-                        errors.append(f'parec: {exc}')
-                else:
-                    errors.append(f'parec exited with rc={rc}')
-                    self._terminate_and_reap(proc)
-                if self.backend == 'parec':
-                    raise AudioError(
-                        f'MonitorTap: parec failed for {source}: '
-                        f'{"; ".join(errors)}')
-        if use_pwcat:
-            if not pw_cat_supports_raw():
-                errors.append(
-                    'pw-cat: --raw/--properties not supported '
-                    '(PipeWire too old; need parec from pulseaudio-utils)')
-                use_pwcat = False
-        if use_pwcat:
-            try:
-                proc = self._spawn_pwcat(source)
-            except (FileNotFoundError, OSError) as exc:
-                errors.append(f'pw-cat: {exc}')
-                proc = None
-            if proc is not None:
-                time.sleep(0.05)
-                rc = proc.poll()
-                if rc is None:
-                    try:
-                        self._setup_proc(proc, 'pwcat')
+                    rc = proc.poll()
+                    if rc is None:
+                        try:
+                            if self._setup_proc(proc, 'parec', token=token):
+                                return self
+                        except Exception as exc:
+                            errors.append(f'parec: {exc}')
+                        if self._start_cancelled(token):
+                            return self
+                    else:
+                        errors.append(f'parec exited with rc={rc}')
+                        self._terminate_and_reap(proc)
+                    if self._start_cancelled(token):
                         return self
-                    except Exception as exc:
-                        errors.append(f'pw-cat: {exc}')
-                else:
-                    errors.append(f'pw-cat exited with rc={rc}')
-                    self._terminate_and_reap(proc)
-        self._last_error = '; '.join(errors) if errors else 'no capture backend'
-        raise AudioError(
-            f'MonitorTap: cannot capture monitor source {source}: {self._last_error}')
+                    if self.backend == 'parec':
+                        raise AudioError(
+                            f'MonitorTap: parec failed for {source}: '
+                            f'{"; ".join(errors)}')
+            if use_pwcat:
+                if self._start_cancelled(token):
+                    return self
+                if not pw_cat_supports_raw():
+                    errors.append(
+                        'pw-cat: --raw/--properties not supported '
+                        '(PipeWire too old; need parec from pulseaudio-utils)')
+                    use_pwcat = False
+            if use_pwcat:
+                if self._start_cancelled(token):
+                    return self
+                try:
+                    proc = self._spawn_pwcat(source)
+                except (FileNotFoundError, OSError) as exc:
+                    errors.append(f'pw-cat: {exc}')
+                    proc = None
+                if self._start_cancelled(token):
+                    if proc is not None:
+                        self._terminate_and_reap(proc)
+                    return self
+                if proc is not None:
+                    time.sleep(0.05)
+                    if self._start_cancelled(token):
+                        self._terminate_and_reap(proc)
+                        return self
+                    rc = proc.poll()
+                    if rc is None:
+                        try:
+                            if self._setup_proc(proc, 'pwcat', token=token):
+                                return self
+                        except Exception as exc:
+                            errors.append(f'pw-cat: {exc}')
+                        if self._start_cancelled(token):
+                            return self
+                    else:
+                        errors.append(f'pw-cat exited with rc={rc}')
+                        self._terminate_and_reap(proc)
+            if self._start_cancelled(token):
+                return self
+            self._last_error = '; '.join(errors) if errors else 'no capture backend'
+            raise AudioError(
+                f'MonitorTap: cannot capture monitor source {source}: '
+                f'{self._last_error}')
+        finally:
+            self._release_start(token)
 
     def _maybe_fallback(self):
         with self._lock:
-            if (self._active_backend == 'parec' and self.fallback
+            if self._starting:
+                return False
+            if not (self._active_backend == 'parec' and self.fallback
                     and self.backend == 'auto' and self.source):
-                proc = self._proc
-                if (proc is not None and proc.poll() is not None
-                        and not self._buf):
-                    if not pw_cat_supports_raw():
-                        return False
+                return False
+            old_proc = self._proc
+            if (old_proc is None or old_proc.poll() is None
+                    or self._buf):
+                return False
+            self._starting = True
+            token = object()
+            self._start_token = token
+            source = self.source
+        try:
+            if self._start_cancelled(token):
+                return False
+            if not pw_cat_supports_raw():
+                return False
+            if self._start_cancelled(token):
+                return False
+            new_proc = None
+            try:
+                new_proc = self._spawn_pwcat(source)
+                time.sleep(0.02)
+                if self._start_cancelled(token):
+                    self._terminate_and_reap(new_proc)
                     new_proc = None
+                    return False
+                with self._lock:
+                    still_current = (self._proc is old_proc
+                                     and self._start_token is token)
+                if not still_current:
+                    self._terminate_and_reap(new_proc)
+                    new_proc = None
+                    return False
+                if new_proc.poll() is None:
+                    self._close_proc()
                     try:
-                        new_proc = self._spawn_pwcat(self.source)
-                        time.sleep(0.02)
-                        if new_proc.poll() is None:
-                            self._close_proc()
-                            try:
-                                self._setup_proc(new_proc, 'pwcat')
-                            except Exception as exc:
-                                # _setup_proc already reaped the failed process
-                                # and left _proc/_out_fd detached.
-                                new_proc = None
-                                self._last_error = (
-                                    f'pw-cat setup failed: {exc}')
-                                return False
+                        if self._setup_proc(new_proc, 'pwcat', token=token):
+                            new_proc = None
                             return True
                     except Exception as exc:
+                        # _setup_proc already reaped the failed process and
+                        # left _proc/_out_fd detached.
+                        new_proc = None
+                        with self._lock:
+                            if self._start_token is token:
+                                self._last_error = (
+                                    f'pw-cat setup failed: {exc}')
+                        return False
+                    # _setup_proc returned False because a concurrent
+                    # close()/replacement cancelled this attempt; it already
+                    # reaped new_proc.
+                    new_proc = None
+                    return False
+            except Exception as exc:
+                with self._lock:
+                    if self._start_token is token:
                         self._last_error = (
                             f'pw-cat fallback failed: {exc}')
-                    if new_proc is not None:
-                        try:
-                            if new_proc.poll() is not None:
-                                new_proc.kill()
-                        except Exception:
-                            pass
-                        self._terminate_and_reap(new_proc)
+            if new_proc is not None:
+                try:
+                    if new_proc.poll() is not None:
+                        new_proc.kill()
+                except Exception:
+                    pass
+                self._terminate_and_reap(new_proc)
+                new_proc = None
             return False
+        finally:
+            self._release_start(token)
 
     def read(self, n_frames, timeout=0.1):
         """Read n_frames of float32 stereo (n, 2); zero-pads on timeout."""
@@ -1669,6 +1767,7 @@ class MonitorTap:
                 ready, _, _ = select.select([fd], [], [], select_wait)
             except (OSError, ValueError):
                 break
+            fallback = False
             with self._lock:
                 if self._proc is not proc or self._out_fd != fd:
                     if self._proc is None:
@@ -1676,32 +1775,45 @@ class MonitorTap:
                     continue
                 if not ready:
                     if proc.poll() is not None:
-                        if not self._maybe_fallback():
+                        fallback = True
+                    elif deadline is not None and time.monotonic() >= deadline:
+                        break
+                    else:
+                        continue
+                else:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        fallback = True
+                    else:
+                        self._buf.extend(chunk)
+                        # Bound backlog so a stalled consumer cannot
+                        # accumulate stale system-audio blocks; drop whole
+                        # oldest frames.
+                        max_backlog = max(need * 4, frame_bytes)
+                        if len(self._buf) > max_backlog:
+                            excess = len(self._buf) - max_backlog
+                            drop = (((excess + frame_bytes - 1)
+                                     // frame_bytes) * frame_bytes)
+                            del self._buf[:drop]
+                        if (deadline is not None
+                                and time.monotonic() >= deadline
+                                and len(self._buf) >= need):
                             break
                         continue
-                    if deadline is not None and time.monotonic() >= deadline:
-                        break
+            if fallback:
+                # Spawn/reap the fallback process without holding self._lock
+                # so close() and status readers can make progress.
+                if self._maybe_fallback():
                     continue
-                try:
-                    chunk = os.read(fd, 4096)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    break
-                if not chunk:
-                    if self._maybe_fallback():
+                with self._lock:
+                    if self._proc is not proc and self._proc is not None:
                         continue
-                    break
-                self._buf.extend(chunk)
-                # Bound backlog so a stalled consumer cannot accumulate stale
-                # system-audio blocks; drop whole oldest frames.
-                max_backlog = max(need * 4, frame_bytes)
-                if len(self._buf) > max_backlog:
-                    excess = len(self._buf) - max_backlog
-                    drop = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
-                    del self._buf[:drop]
-                if deadline is not None and time.monotonic() >= deadline and len(self._buf) >= need:
-                    break
+                break
         with self._lock:
             avail = min(n_frames, len(self._buf) // frame_bytes)
             take = avail * frame_bytes
@@ -1729,9 +1841,18 @@ class MonitorTap:
 
     def close(self):
         with self._lock:
-            self._close_proc()
-            self._buf.clear()
+            # Cancel any in-flight start/fallback without waiting for its
+            # blocking spawn/reap work; it observes the token change and
+            # disposes of its own uninstalled process.
+            self._start_token = None
+            self._starting = False
+            proc = self._proc
+            self._proc = None
+            self._out_fd = None
             self._active_backend = None
+            self._buf.clear()
+        if proc is not None:
+            self._terminate_and_reap(proc)
 
     def __enter__(self):
         return self.start()

@@ -483,6 +483,9 @@ class MicBridge:
         self.capture_backend = capture_backend
         self._backend = backend
         self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
+        self._starting = False
+        self._deferred_stream_closes = {}
         self._stop = threading.Event()
         self._generation = 0
         self._thread = None
@@ -761,7 +764,25 @@ class MicBridge:
             f'{"; ".join(errors)}')
 
     # -- lifecycle ---------------------------------------------------------
+    def _is_start_cancelled(self, generation, stop_event):
+        with self._lock:
+            return (stop_event.is_set()
+                    or generation != self._generation)
+
+    def _discard_sink(self, node_id=None, handle=None):
+        try:
+            if handle is not None:
+                handle.close()
+            elif node_id is not None:
+                destroy_pw_node(node_id)
+        except Exception:
+            pass
+
     def start(self):
+        with self._start_lock:
+            return self._start_locked()
+
+    def _start_locked(self):
         with self._lock:
             if self._active:
                 return self
@@ -769,74 +790,124 @@ class MicBridge:
             self._level = 0.0
             self._in_sumsq = self._out_sumsq = 0.0
             self._in_count = self._out_count = 0
-            source = self.source or find_dualsense_source()
-            if not source:
-                raise AudioError(
-                    'MicBridge: no DualSense microphone source found '
-                    '(is the controller connected?)')
-            self.source = source
+            self._starting = True
             self._generation += 1
             generation = self._generation
             stop_event = threading.Event()
             self._stop = stop_event
-            node_id = None
-            sink_handle = None
-            play = None
-            cap = None
+            source = self.source
+            denoise = self.denoise
+        node_id = None
+        sink_handle = None
+        sink_published = False
+        play = None
+        cap = None
+        cap_backend = None
+        committed = False
+        try:
+            if not source:
+                source = find_dualsense_source()
+                if not source:
+                    raise AudioError(
+                        'MicBridge: no DualSense microphone source found '
+                        '(is the controller connected?)')
+                with self._lock:
+                    if (generation == self._generation
+                            and not stop_event.is_set()):
+                        self.source = source
+            if self._is_start_cancelled(generation, stop_event):
+                return self
+            previous_default = self._default_sink()
+            if self._is_start_cancelled(generation, stop_event):
+                return self
+            if self._backend is not None:
+                sink_handle = self._backend.create_virtual_sink(
+                    self.sink_name,
+                    description='DualSense denoised microphone',
+                    channels=2)
+                node_id = getattr(sink_handle, 'node_id', None)
+            else:
+                node_id = create_null_sink(
+                    self.sink_name,
+                    description='DualSense denoised microphone',
+                    channels=2)
+            with self._lock:
+                cancelled = (stop_event.is_set()
+                             or generation != self._generation)
+                if not cancelled:
+                    if self._backend is not None:
+                        self._sink_handle = sink_handle
+                    else:
+                        self._sink_node_id = node_id
+                    sink_published = True
+            if cancelled:
+                return self
+            self._default_sink_target = self._choose_default_sink_target(
+                previous_default)
             try:
-                previous_default = self._default_sink()
-                if self._backend is not None:
-                    sink_handle = self._backend.create_virtual_sink(
-                        self.sink_name,
-                        description='DualSense denoised microphone',
-                        channels=2)
-                    self._sink_handle = sink_handle
-                    node_id = getattr(sink_handle, 'node_id', None)
-                else:
-                    node_id = create_null_sink(
-                        self.sink_name,
-                        description='DualSense denoised microphone',
-                        channels=2)
-                    self._sink_node_id = node_id
-                self._default_sink_target = self._choose_default_sink_target(
-                    previous_default)
-                try:
-                    # module-switch-on-connect may make the new null sink
-                    # the default; restore the user's previous default.
-                    self._restore_default_sink(previous_default)
-                except Exception as exc:
-                    self._set_default_sink_error(
-                        f'恢复默认输出失败: {exc}')
-                play = self._spawn_playback(self.sink_name)
-                self._play = play
-                cap, backend = self._spawn_capture(source)
+                # module-switch-on-connect may make the new null sink
+                # the default; restore the user's previous default.
+                self._restore_default_sink(previous_default)
+            except Exception as exc:
+                self._set_default_sink_error(
+                    f'恢复默认输出失败: {exc}')
+            if self._is_start_cancelled(generation, stop_event):
+                return self
+            play = self._spawn_playback(self.sink_name)
+            if self._is_start_cancelled(generation, stop_event):
+                return self
+            cap, cap_backend = self._spawn_capture(source)
+            if self._is_start_cancelled(generation, stop_event):
+                return self
+            thread = threading.Thread(
+                target=self._pump,
+                kwargs={
+                    'generation': generation,
+                    'stop_event': stop_event,
+                    'cap': cap,
+                    'play': play,
+                    'sink_node_id': node_id,
+                    'sink_handle': sink_handle,
+                },
+                name='ds5-mic-bridge', daemon=True)
+            with self._lock:
+                if (stop_event.is_set()
+                        or generation != self._generation):
+                    return self
+                self._denoise = denoise
+                self._cap_backend = cap_backend
+                thread.start()
                 self._cap = cap
-                self._cap_backend = backend
-                self._denoise = self.denoise
-                thread = threading.Thread(
-                    target=self._pump,
-                    kwargs={
-                        'generation': generation,
-                        'stop_event': stop_event,
-                        'cap': cap,
-                        'play': play,
-                        'sink_node_id': node_id,
-                        'sink_handle': sink_handle,
-                    },
-                    name='ds5-mic-bridge', daemon=True)
+                self._play = play
                 self._thread = thread
                 self._active = True
-                thread.start()
-            except Exception:
-                self._teardown_processes(cap=cap, play=play,
-                                         generation=generation)
-                self._destroy_sink(node_id=node_id, handle=sink_handle,
-                                   generation=generation)
-                if getattr(self, '_thread', None) is not None:
-                    self._thread = None
-                self._active = False
-                raise
-            return self
+                self._starting = False
+                committed = True
+                return self
+        finally:
+            if not committed:
+                try:
+                    self._teardown_processes(
+                        cap=cap, play=play, generation=generation,
+                        close_streams=True)
+                except Exception:
+                    pass
+                try:
+                    if sink_published:
+                        self._destroy_sink(
+                            node_id=node_id, handle=sink_handle,
+                            generation=generation)
+                    elif sink_handle is not None or node_id is not None:
+                        self._discard_sink(node_id=node_id,
+                                           handle=sink_handle)
+                except Exception:
+                    pass
+                with self._lock:
+                    if generation == self._generation:
+                        if self._thread is not None:
+                            self._thread = None
+                        self._active = False
+                        self._starting = False
 
     def _record_error(self, message, generation=None):
         with self._lock:
@@ -933,7 +1004,7 @@ class MicBridge:
                 stereo = np.repeat(y, 2).astype('<f4', copy=False)
                 data = stereo.tobytes()
                 try:
-                    self._write_all(play.stdin.fileno(), data,
+                    self._write_all(play_fd, data,
                                     stop_event=stop_event, play=play)
                 except (BrokenPipeError, OSError) as exc:
                     if not stop_event.is_set():
@@ -948,24 +1019,34 @@ class MicBridge:
                     self._error = str(exc)
         finally:
             with self._lock:
+                deferred = self._deferred_stream_closes.pop(
+                    generation, None)
                 current = generation == self._generation
                 unexpected = not stop_event.is_set()
                 if current:
                     self._active = False
                     if unexpected and self._error is None:
                         self._error = 'mic bridge stopped unexpectedly'
-            if unexpected and current:
-                try:
-                    self._teardown_processes(cap=cap, play=play,
-                                             generation=generation)
-                except Exception:
-                    pass
-                try:
-                    self._destroy_sink(node_id=sink_node_id,
-                                       handle=sink_handle,
-                                       generation=generation)
-                except Exception:
-                    pass
+            try:
+                if unexpected and current:
+                    try:
+                        self._teardown_processes(cap=cap, play=play,
+                                                 generation=generation,
+                                                 close_streams=False)
+                    except Exception:
+                        pass
+                    try:
+                        self._destroy_sink(node_id=sink_node_id,
+                                           handle=sink_handle,
+                                           generation=generation)
+                    except Exception:
+                        pass
+            finally:
+                # Only the pump thread closes pipe file objects it used;
+                # stop() either confirms the pump exited or defers the close
+                # here via _deferred_stream_closes.
+                if deferred is not None or (unexpected and current):
+                    self._close_process_streams(cap, play)
 
     def _write_all(self, fd, data, stop_event=None, play=None):
         if stop_event is None:
@@ -1004,14 +1085,7 @@ class MicBridge:
                 raise BrokenPipeError('playback pipe closed')
             view = view[n:]
 
-    def _teardown_processes(self, cap=_UNSET, play=_UNSET, generation=None):
-        with self._lock:
-            if generation is None:
-                generation = self._generation
-            if cap is _UNSET:
-                cap = self._cap
-            if play is _UNSET:
-                play = self._play
+    def _terminate_processes(self, cap, play):
         for proc in (cap, play):
             if proc is None:
                 continue
@@ -1020,6 +1094,29 @@ class MicBridge:
                     proc.terminate()
             except Exception:
                 pass
+
+    def _close_process_streams(self, cap, play):
+        for proc in (cap, play):
+            if proc is None:
+                continue
+            for name in ('stdout', 'stdin'):
+                stream = getattr(proc, name, None)
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def _teardown_processes(self, cap=_UNSET, play=_UNSET, generation=None,
+                            close_streams=True):
+        with self._lock:
+            if generation is None:
+                generation = self._generation
+            if cap is _UNSET:
+                cap = self._cap
+            if play is _UNSET:
+                play = self._play
+        self._terminate_processes(cap, play)
         for proc in (cap, play):
             if proc is None:
                 continue
@@ -1031,12 +1128,8 @@ class MicBridge:
                     proc.wait(timeout=0.5)
                 except Exception:
                     pass
-            for stream in (proc.stdout, proc.stdin):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except Exception:
-                    pass
+        if close_streams:
+            self._close_process_streams(cap, play)
         with self._lock:
             if generation == self._generation:
                 if self._cap is cap:
@@ -1081,10 +1174,31 @@ class MicBridge:
                 play = self._play
                 sink_node_id = self._sink_node_id
                 sink_handle = self._sink_handle
+                try:
+                    stop_event.set()
+                except Exception:
+                    pass
+                existing_deferred = (
+                    generation in self._deferred_stream_closes)
+                has_streams = any(
+                    getattr(proc, name, None) is not None
+                    for proc in (cap, play) if proc is not None
+                    for name in ('stdout', 'stdin'))
+                thread_running = (
+                    thread is not None
+                    and (thread is threading.current_thread()
+                         or thread.is_alive()))
+                marker_set = False
+                if (thread_running and has_streams
+                        and not existing_deferred):
+                    self._deferred_stream_closes[generation] = (cap, play)
+                    marker_set = True
         except Exception:
             return
+        # Terminate the children first so the pump thread observes EOF/exit
+        # and can leave its select/read/write loop promptly.
         try:
-            stop_event.set()
+            self._terminate_processes(cap, play)
         except Exception:
             pass
         if thread is not None and thread is not threading.current_thread():
@@ -1092,9 +1206,32 @@ class MicBridge:
                 thread.join(timeout=STOP_JOIN_TIMEOUT)
             except Exception:
                 pass
+        with self._lock:
+            if thread is None:
+                thread_alive = False
+            elif thread is threading.current_thread():
+                thread_alive = True
+            else:
+                thread_alive = thread.is_alive()
+            if thread_alive or existing_deferred:
+                close_streams = False
+            elif marker_set:
+                if self._deferred_stream_closes.pop(generation, None) is None:
+                    # The pump consumed the marker and closed its own fds.
+                    close_streams = False
+                else:
+                    # Marker never observed by the pump; it is safe to close
+                    # now because the thread is confirmed dead.
+                    close_streams = True
+            else:
+                close_streams = True
+        # Never close the pipe file objects while a pump thread that
+        # outlived the join timeout may still be using their raw fds: the
+        # pump closes them itself in its finally block.
         try:
             self._teardown_processes(cap=cap, play=play,
-                                     generation=generation)
+                                     generation=generation,
+                                     close_streams=close_streams)
         except Exception:
             pass
         try:

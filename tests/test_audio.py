@@ -944,6 +944,156 @@ class MonitorTapCleanupTests(unittest.TestCase):
             self.assertEqual(out.shape, (0, 2))
             self.assertEqual(out.dtype, np.float32)
 
+    def test_concurrent_start_spawns_single_process(self):
+        rfd, wfd = os.pipe()
+        read_file = os.fdopen(rfd, 'rb', buffering=0)
+
+        class FakeProc:
+            stdout = read_file
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        proc = FakeProc()
+        spawned = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def spawn(source):
+            spawned.append(source)
+            entered.set()
+            release.wait(2.0)
+            return proc
+
+        tap = MonitorTap(source='fake.monitor', backend='parec')
+        results = []
+
+        def run_start():
+            results.append(tap.start())
+
+        try:
+            with mock.patch.object(tap, '_spawn_parec',
+                                   side_effect=spawn), \
+                    mock.patch.object(audio.time, 'sleep'):
+                thread = threading.Thread(target=run_start, daemon=True)
+                thread.start()
+                self.assertTrue(entered.wait(1.0))
+                # A concurrent start is an idempotent no-op while the first
+                # start has not published its process yet.
+                self.assertIs(tap.start(), tap)
+                release.set()
+                thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(spawned, ['fake.monitor'])
+            self.assertEqual(results, [tap])
+            self.assertIs(tap._proc, proc)
+            self.assertEqual(tap._active_backend, 'parec')
+        finally:
+            release.set()
+            tap.close()
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+            try:
+                read_file.close()
+            except Exception:
+                pass
+
+    def test_close_during_fallback_cancels_outside_lock_and_reaps(self):
+        class OldProc:
+            stdout = None
+
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        class NewProc:
+            def __init__(self):
+                self.stdout = mock.Mock()
+                self.terminated = 0
+                self.killed = 0
+                self.wait_calls = []
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated += 1
+
+            def kill(self):
+                self.killed += 1
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                return 0
+
+        old = OldProc()
+        new = NewProc()
+        entered = threading.Event()
+        release = threading.Event()
+        tap = MonitorTap(source='fake.monitor', fallback=True, backend='auto')
+        tap._proc = old
+        tap._out_fd = 99
+        tap._active_backend = 'parec'
+        result = []
+
+        def run_fallback():
+            try:
+                result.append(tap._maybe_fallback())
+            except BaseException as exc:  # pragma: no cover
+                result.append(exc)
+
+        try:
+            with mock.patch.object(audio, 'pw_cat_supports_raw',
+                                   return_value=True), \
+                    mock.patch.object(audio.time, 'sleep'), \
+                    mock.patch.object(
+                        tap, '_spawn_pwcat',
+                        side_effect=lambda source: (
+                            entered.set(), release.wait(2.0), new)[-1]):
+                thread = threading.Thread(target=run_fallback, daemon=True)
+                thread.start()
+                self.assertTrue(entered.wait(1.0))
+                # The blocking fallback spawn must not hold MonitorTap._lock.
+                acquired = tap._lock.acquire(blocking=False)
+                if acquired:
+                    tap._lock.release()
+                self.assertTrue(acquired)
+                t0 = time.monotonic()
+                tap.close()
+                self.assertLess(time.monotonic() - t0, 1.0)
+                release.set()
+                thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [False])
+            self.assertIsNone(tap._proc)
+            self.assertIsNone(tap._out_fd)
+            self.assertIsNone(tap._active_backend)
+            self.assertTrue(new.terminated)
+            self.assertTrue(new.wait_calls)
+            new.stdout.close.assert_called_once_with()
+        finally:
+            release.set()
+            tap.close()
+
 
 class DiscoveryTests(unittest.TestCase):
     def test_card_absent_raises_clear_error(self):
