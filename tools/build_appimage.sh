@@ -800,7 +800,7 @@ chmod 644 -- "$APP_DIR/VERSION" "$APP_DATA_ROOT/VERSION" \
     "$DOCS_DIR/VERSION" "$APP_DATA_ROOT/build-info"
 for doc_name in LICENSE LICENSE.md COPYING NOTICE NOTICE.md NOTICE.txt \
     THIRD_PARTY_NOTICES THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES.txt \
-    README README.md; do
+    README README.md CHANGELOG CHANGELOG.md; do
     if [ -f "$REPO_ROOT/$doc_name" ]; then
         cp -- "$REPO_ROOT/$doc_name" "$DOCS_DIR/$doc_name"
         chmod 644 -- "$DOCS_DIR/$doc_name"

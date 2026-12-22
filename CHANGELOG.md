@@ -2,6 +2,13 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [Unreleased]
+
+### 构建与测试
+
+- 将 ISO pacing 韵律测试改为确定性的服务端调度时间断言，避免高负载 CI 下的墙钟竞态。
+- 将 `CHANGELOG.md` 纳入 AppImage / tar.gz 的 `usr/share/doc/dualsense-linux/` 文档目录，修复发布包内 README 的相对链接。
+
 ## [0.2.0] - 2026-12-22
 
 ### 新增
