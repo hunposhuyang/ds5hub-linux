@@ -1493,7 +1493,7 @@ class MonitorTap:
             names = [self._PW_CHANNEL_NAMES.get(n.strip(), n.strip())
                      for n in self.channel_map.split(',')]
             cmd.append(f'--channel-map={",".join(names)}')
-        cmd += [f'--target={source}', '-']
+        cmd += ['--latency=20ms', f'--target={source}', '-']
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0,

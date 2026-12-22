@@ -42,6 +42,7 @@ class MicStream:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._closed = False
         self._decoder = None
         self._buf = np.zeros(0, dtype=np.int16)
         self._last_counter = None
@@ -87,10 +88,12 @@ class MicStream:
         serializes on the same lock, and a second ``close()`` is a no-op.
         """
         with self._lock:
+            self._closed = True
             self._close_decoder_locked()
 
     def reset(self):
         with self._lock:
+            self._closed = False
             self._close_decoder_locked()
             self._buf = np.zeros(0, dtype=np.int16)
             self._last_counter = None
@@ -110,6 +113,8 @@ class MicStream:
 
     def _decode(self, packet: bytes):
         try:
+            if self._closed:
+                return None
             if self._decoder is None:
                 self._decoder = OpusDecoder()
             arr = self._decoder.decode(packet)   # (2, n) float32

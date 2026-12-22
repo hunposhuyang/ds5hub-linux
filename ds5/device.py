@@ -33,11 +33,10 @@ class HidDevice:
 
     def close(self):
         fd = getattr(self, 'fd', None)
-        if fd is not None:
-            try:
-                os.close(fd)
-            finally:
-                self.fd = None
+        if fd is None:
+            return
+        self.fd = None
+        os.close(fd)
 
     def write_report(self, data):
         if not isinstance(data, (bytes, bytearray)):

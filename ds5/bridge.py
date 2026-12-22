@@ -485,6 +485,7 @@ class BridgeBackend(DeviceBackend):
         self.bt = bt
         self.lock = threading.Lock()
         self.ioctl_lock = threading.Lock()
+        self._feature_lock = threading.Lock()
         self.audio_lock = threading.Lock()
         self._iso_out_cv = threading.Condition(self.lock)
         self.common47 = bytearray(47)
@@ -769,6 +770,14 @@ class BridgeBackend(DeviceBackend):
         scaled = np.rint(samples.astype(np.float32) * float(gain))
         return np.clip(scaled, -32768, 32767).astype(np.int16)
 
+    @staticmethod
+    def _s16_peak(samples):
+        if samples.size == 0:
+            return 0
+        lo = int(samples.min())
+        hi = int(samples.max())
+        return hi if hi >= -lo else -lo
+
     def _record_loop_error(self, kind, exc, counter):
         setattr(self, counter, getattr(self, counter) + 1)
         msg = f'{kind}: {type(exc).__name__}: {exc}'
@@ -788,11 +797,11 @@ class BridgeBackend(DeviceBackend):
             left = self._scale_s16(arr[:, 0], gain)
             right = self._scale_s16(arr[:, 1], gain)
             self.spk_peak = max(self.spk_peak * 0.995, float(
-                max(np.abs(left.astype(np.int32)).max(),
-                    np.abs(right.astype(np.int32)).max())
+                max(self._s16_peak(left), self._s16_peak(right))
             ) / 32768.0)
             self.hap_in_peak = max(self.hap_in_peak * 0.995, float(
-                np.abs(arr[:, 2:4].astype(np.int32)).max()) / 32768.0)
+                max(self._s16_peak(arr[:, 2]), self._s16_peak(arr[:, 3]))
+            ) / 32768.0)
             opus = self.reservoir.feed(left, right)
             haptic = self.downsampler.feed(arr[:, 2], arr[:, 3])
         except Exception as exc:
@@ -944,15 +953,17 @@ class BridgeBackend(DeviceBackend):
     def get_feature_report(self, report_id: int, length: int):
         length = max(1, int(length))
         try:
-            with self.ioctl_lock:
+            with self._feature_lock:
                 data = self.bt.get_feature(report_id, length)
             if data and data[0] == report_id:
                 raw = bytes(data)
-                self._local_features[report_id] = raw
+                with self._feature_lock:
+                    self._local_features[report_id] = raw
                 return self._virtualize_feature(report_id, raw)[:length]
         except Exception:
             pass
-        local = self._local_features.get(report_id)
+        with self._feature_lock:
+            local = self._local_features.get(report_id)
         if local is not None:
             raw = self._virtualize_feature(report_id, local)
             return self._fit_length(raw, length)
@@ -977,7 +988,7 @@ class BridgeBackend(DeviceBackend):
                 self.error = msg
             return False
         try:
-            with self.ioctl_lock:
+            with self._feature_lock:
                 result = setter(report_id, bytes(data))
             return True if result is None else bool(result)
         except Exception as exc:

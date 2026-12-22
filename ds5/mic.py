@@ -256,7 +256,8 @@ class MicDenoise:
         self._prev_gain = np.ones(self._bins, dtype=np.float64)
         self._psd_smooth = None
         self._noise_low = None
-        self._psd_ring = []
+        self._psd_buf = np.zeros((self._ring_len, self._bins), dtype=np.float64)
+        self._psd_count = 0
         self._ring_pos = 0
         self._warmup = 0
         self._hp_z1 = 0.0
@@ -284,19 +285,20 @@ class MicDenoise:
             # not inflate its own noise floor).
             self._noise_low = np.maximum(self._median_filter(P, 11), eps)
             self._psd_smooth = P.copy()
-            self._psd_ring = [P.copy()]
+            self._psd_buf[0] = P
+            self._psd_count = 1
             self._ring_pos = 0
             self._warmup = 0
             ms_min = P
         else:
             self._psd_smooth = 0.80 * self._psd_smooth + 0.20 * P
-            if len(self._psd_ring) < self._ring_len:
-                self._psd_ring.append(self._psd_smooth.copy())
+            if self._psd_count < self._ring_len:
+                self._psd_buf[self._psd_count] = self._psd_smooth
+                self._psd_count += 1
             else:
-                self._psd_ring[self._ring_pos] = self._psd_smooth.copy()
+                self._psd_buf[self._ring_pos] = self._psd_smooth
                 self._ring_pos = (self._ring_pos + 1) % self._ring_len
-            stack = np.stack(self._psd_ring, axis=0)
-            ms_min = np.min(stack, axis=0)
+            ms_min = np.min(self._psd_buf[:self._psd_count], axis=0)
 
             frame_power = float(np.mean(P))
             noise_power = max(float(np.mean(self._noise_low)), eps)
@@ -319,15 +321,15 @@ class MicDenoise:
         b0, b1, b2 = self._hp_b0, self._hp_b1, self._hp_b2
         a1, a2 = self._hp_a1, self._hp_a2
         z1, z2 = self._hp_z1, self._hp_z2
-        out = np.empty(arr.size, dtype=np.float32)
-        for i in range(arr.size):
-            xi = float(arr[i])
+        values = arr.tolist() if hasattr(arr, 'tolist') else list(arr)
+        out = [0.0] * len(values)
+        for i, xi in enumerate(values):
             yi = b0 * xi + z1
             z1 = b1 * xi - a1 * yi + z2
             z2 = b2 * xi - a2 * yi
             out[i] = yi
         self._hp_z1, self._hp_z2 = z1, z2
-        return out
+        return np.asarray(out, dtype=np.float32)
 
     def _process_frame(self, frame):
         windowed = frame * self._window
@@ -341,9 +343,11 @@ class MicDenoise:
 
         # Light frequency smoothing.
         g = gain
-        gs = 0.25 * g + 0.5 * np.roll(g, 1) + 0.25 * np.roll(g, -1)
+        gs = np.empty_like(g)
         gs[0] = g[0]
         gs[-1] = g[-1]
+        if g.size > 2:
+            gs[1:-1] = 0.25 * g[1:-1] + 0.5 * g[:-2] + 0.25 * g[2:]
         # Temporal smoothing.
         gain = 0.6 * self._prev_gain + 0.4 * gs
         np.clip(gain, self._floor_lin, 1.0, out=gain)
@@ -1099,14 +1103,16 @@ class MicBridge:
         except Exception:
             pass
         with self._lock:
-            if generation == self._generation:
+            close_denoise = generation == self._generation
+            if close_denoise:
                 if self._thread is thread:
                     self._thread = None
                 self._active = False
-        try:
-            self.denoise.close()
-        except Exception:
-            pass
+        if close_denoise:
+            try:
+                self.denoise.close()
+            except Exception:
+                pass
 
     def status(self):
         with self._lock:

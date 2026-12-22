@@ -136,9 +136,12 @@ def _to_int16_array(values, name: str = "input") -> np.ndarray:
     arr = np.asarray(values)
     if arr.ndim != 1:
         raise ValueError(f"{name} must be a 1-D array, got shape {arr.shape}")
-    if np.issubdtype(arr.dtype, np.floating):
+    kind = arr.dtype.kind
+    if kind == "f":
         return _float_to_int16(arr)
-    if np.issubdtype(arr.dtype, np.integer):
+    if kind in "iu":
+        if arr.dtype == np.int16:
+            return arr
         return np.clip(arr, -32768, 32767).astype(np.int16)
     raise TypeError(f"{name} must be float or integer samples, got {arr.dtype}")
 
@@ -147,10 +150,13 @@ def _to_float32_array(values, name: str = "input") -> np.ndarray:
     arr = np.asarray(values)
     if arr.ndim != 1:
         raise ValueError(f"{name} must be a 1-D array, got shape {arr.shape}")
-    if np.issubdtype(arr.dtype, np.floating):
+    kind = arr.dtype.kind
+    if kind == "f":
         out = arr.astype(np.float32, copy=False)
         return np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
-    if np.issubdtype(arr.dtype, np.integer):
+    if kind in "iu":
+        if arr.dtype == np.int16:
+            return arr.astype(np.float32) / 32768.0
         return np.clip(arr, -32768, 32767).astype(np.float32) / 32768.0
     raise TypeError(f"{name} must be float or integer samples, got {arr.dtype}")
 
@@ -189,11 +195,46 @@ class _LinearResampler:
         self._den = int(output_rate) // g
         self._integer = bool(integer)
         self._dtype = np.int16 if integer else np.float32
+        self._plan_cache = {}
         self.reset()
 
     def reset(self) -> None:
         self._pos = 0
         self._tail = np.empty((0, 2), dtype=self._dtype)
+
+    def _plan(self, n: int):
+        key = (n, self._pos)
+        cached = self._plan_cache.get(key)
+        if cached is not None:
+            return cached
+        pos0 = self._pos
+        n_guess = int((n * self._den - pos0) // self._step) + 2
+        if n_guess <= 0:
+            plan = (0, None, None, None, pos0)
+        else:
+            idx = np.arange(n_guess, dtype=np.int64)
+            pos = pos0 + idx * self._step
+            i0 = pos // self._den
+            rem = pos % self._den
+            valid = (i0 < n) & ((rem == 0) | (i0 + 1 < n))
+            invalid = np.flatnonzero(~valid)
+            n_valid = int(invalid[0]) if invalid.size else n_guess
+            if n_valid <= 0:
+                plan = (0, None, None, None, pos0)
+            else:
+                p_last = int(pos[n_valid - 1])
+                i0 = i0[:n_valid]
+                i1 = np.minimum(i0 + 1, n - 1)
+                rem_f = rem[:n_valid].astype(np.float64) / float(self._den)
+                if self._integer:
+                    frac = rem_f[:, None]
+                else:
+                    frac = rem_f.astype(np.float32)[:, None]
+                plan = (n_valid, i0, i1, frac, p_last + self._step)
+        if len(self._plan_cache) >= 64:
+            self._plan_cache.clear()
+        self._plan_cache[key] = plan
+        return plan
 
     def process(self, samples: np.ndarray) -> np.ndarray:
         if samples.ndim != 2 or samples.shape[1] != 2:
@@ -207,43 +248,24 @@ class _LinearResampler:
             buf = samples
         n = buf.shape[0]
 
-        # How many output slots could fit in this buffer.
-        n_guess = int((n * self._den - self._pos) // self._step) + 2
-        if n_guess <= 0:
-            self._tail = buf.copy()
-            return np.empty((0, 2), dtype=self._dtype)
-
-        idx = np.arange(n_guess, dtype=np.int64)
-        pos = self._pos + idx * self._step
-        i0 = pos // self._den
-        rem = pos % self._den
-        valid = (i0 < n) & ((rem == 0) | (i0 + 1 < n))
-        invalid = np.flatnonzero(~valid)
-        n_valid = int(invalid[0]) if invalid.size else n_guess
-
+        n_valid, i0, i1, frac, next_pos = self._plan(n)
         if n_valid <= 0:
             self._tail = buf.copy()
             return np.empty((0, 2), dtype=self._dtype)
 
-        p = pos[:n_valid]
-        i0 = i0[:n_valid]
-        rem = rem[:n_valid].astype(np.float64) / float(self._den)
-        i1 = np.minimum(i0 + 1, n - 1)
-
         if self._integer:
             a = buf[i0].astype(np.int32)
             b = buf[i1].astype(np.int32)
-            v = a + rem[:, None] * (b - a).astype(np.float64)
+            v = a + frac * (b - a).astype(np.float64)
             vi = np.where(v >= 0.0, v + 0.5, v - 0.5).astype(np.int32)
             np.clip(vi, -32768, 32767, out=vi)
             out = vi.astype(np.int16)
         else:
             a = buf[i0].astype(np.float32)
             b = buf[i1].astype(np.float32)
-            frac = rem.astype(np.float32)[:, None]
             out = (a + frac * (b - a)).astype(np.float32)
 
-        self._pos = int(p[-1]) + self._step
+        self._pos = next_pos
         drop = self._pos // self._den
         if drop > 0:
             if drop >= n:
@@ -492,11 +514,10 @@ class HapticDownsampler:
     def _make_payloads(self, blocks: np.ndarray) -> Iterable[bytes]:
         # blocks: (n_blocks, 480, 2) int16 -> (n_blocks, 32, 15, 2)
         n_blocks = blocks.shape[0]
-        grouped = blocks.reshape(n_blocks, HAPTIC_OUTPUT_FRAMES, 15, 2).astype(np.int32)
-        sums = grouped.sum(axis=2)
-        avg = _trunc_div(sums, 15)
-        np.clip(avg, -32768, 32767, out=avg)
-        s8 = np.clip(_trunc_div(avg, 256), -128, 127).astype(np.int8)
+        grouped = blocks.reshape(n_blocks, HAPTIC_OUTPUT_FRAMES, 15, 2)
+        sums = grouped.sum(axis=2, dtype=np.int32)
+        # trunc(trunc(s / 15) / 256) == trunc(s / 3840) for int32 sums.
+        s8 = np.clip(_trunc_div(sums, 3840), -128, 127).astype(np.int8)
         return [s8[i].tobytes() for i in range(n_blocks)]
 
     def feed(self, left, right) -> list[bytes]:

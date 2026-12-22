@@ -20,7 +20,6 @@ Per side (left/right game audio):
 import collections
 import math
 import numpy as np
-from scipy.ndimage import median_filter
 
 RATE = 48000
 HOP = 480            # 10 ms hop
@@ -28,18 +27,40 @@ NFFT = 1024
 BIN_HZ = RATE / NFFT
 
 
+def _median_filter_nearest(values, size):
+    """1-D sliding median with edge replication (odd window size)."""
+    arr = np.asarray(values)
+    if arr.size == 0:
+        return arr.copy()
+    k = int(size)
+    if k <= 1:
+        return arr.copy()
+    if k % 2 == 0:
+        k += 1
+    pad = k // 2
+    if arr.ndim != 1:
+        padded = np.pad(arr, pad, mode='edge')
+    else:
+        padded = np.empty(arr.size + k - 1, dtype=arr.dtype)
+        padded[:pad] = arr[0]
+        padded[pad:pad + arr.size] = arr
+        padded[pad + arr.size:] = arr[-1]
+    windows = np.lib.stride_tricks.sliding_window_view(padded, k)
+    return np.partition(windows, pad, axis=-1)[..., pad]
+
+
 # bands: (low Hz, high Hz, threshold dB, gain dB, release ms, carrier Hz)
 # floor_pct / floor_ms: how fast the sustain floor tracks; span_hz: broadband median width;
 # mask_floor: minimum share kept of an above-floor bin; onset: flux ratio for an accent; accent_db
-GRIP_PROFILE = dict(floor_pct=30, floor_ms=280, span_hz=260, mask_floor=.35, onset=2.2, accent_db=4,
-                    bands=[(500, 2000, -35, 8, 38, 65), (2000, 4200, -36, 7, 18, 115), (4200, 11000, -39, 8, 9, 165)])
+GRIP_PROFILE = dict(floor_pct=30, floor_ms=280, span_hz=260, mask_floor=.35, onset=2.0, accent_db=4,
+                    bands=[(120, 2000, -35, 9, 60, 65), (2000, 4200, -36, 7, 20, 115), (4200, 11000, -39, 8, 11, 165)])
 
 
 class AutoGain:
-    """Slow level steering: 8 s history, 97.5th percentile -> target; cuts 15x faster than it boosts."""
+    """Slow level steering: 5 s history, 93rd percentile -> target; cuts 10x faster than it boosts."""
 
-    def __init__(self, target_db=-14.0, max_boost=18.0, max_cut=12.0, rise_db_s=0.6):
-        maxlen = int(8 * RATE / HOP)
+    def __init__(self, target_db=-14.0, max_boost=18.0, max_cut=12.0, rise_db_s=1.2):
+        maxlen = int(5 * RATE / HOP)
         self.hist = collections.deque(maxlen=maxlen)
         self.gain_db = 0.0
         self.target = target_db; self.max_boost = max_boost; self.max_cut = max_cut; self.rise = rise_db_s
@@ -72,7 +93,7 @@ class AutoGain:
             return self._gain
         if self._dirty >= 8 or self._peak <= -90.0:
             view = self._buf[:self._count] if self._count < self._maxlen else self._buf
-            peak = float(np.percentile(view, 97.5))
+            peak = float(np.percentile(view, 93.0))
             if math.isfinite(peak):
                 self._peak = peak
             elif not math.isfinite(self._peak):
@@ -85,7 +106,7 @@ class AutoGain:
             return self._gain
         step = self.rise * HOP / RATE
         if want < self.gain_db:
-            self.gain_db = max(want, self.gain_db - 15 * step)
+            self.gain_db = max(want, self.gain_db - 10 * step)
         else:
             self.gain_db = min(want, self.gain_db + step)
         self._gain = 10 ** (self.gain_db / 20)
@@ -144,7 +165,7 @@ class SideAnalyzer:
         self.enhance = 0.0
         self.lock = 0
         self.span = max(1, int(round(prof['span_hz'] / BIN_HZ))) | 1
-        self.flux_lo = int(1500 / BIN_HZ); self.flux_hi = int(11000 / BIN_HZ)
+        self.flux_lo = int(100 / BIN_HZ); self.flux_hi = int(11000 / BIN_HZ)
         self._zero_spec = np.zeros(NFFT // 2 + 1, dtype=np.float64)
         self._zero_spec.setflags(write=False)
         self._enhance_decay = math.exp(-HOP / RATE / 0.025)
@@ -184,7 +205,7 @@ class SideAnalyzer:
                 self.prev_log.fill(0.0)
         else:
             if P is None:
-                P = median_filter(mag, size=self.span, mode='nearest')
+                P = _median_filter_nearest(mag, self.span)
             mask = P ** 2 / (H ** 2 + P ** 2 + 1e-12)
             mask = np.maximum(mask, self.p['mask_floor']) * (mag > H)  # keep only energy above the sustained floor
             perc = mag * mask
@@ -245,8 +266,10 @@ class BandMapper:
             if not math.isfinite(rms):
                 rms = 0.0
             level = 20.0 * math.log10(rms if rms > 1e-9 else 1e-9)
-            over = level - thr
-            target = 0.0 if over <= 0 else min(1.0, 10 ** ((over + gdb - 30) / 20))
+            x = level - thr + (gdb - 8.0)
+            k, span = 4.0, 32.0
+            o = max(x, 0.0) + k * math.log1p(math.exp(-abs(x) / k))
+            target = 0.0 if x < -20.0 else 1.0 - math.exp(-o / span)
             if not math.isfinite(target):
                 target = 0.0
             env = target if target > self.env[i] else max(target, self.env[i] * self.rel[i])
@@ -283,9 +306,12 @@ class HapticEngine:
         self.prev_amp_l = np.zeros(len(self.carriers)); self.prev_amp_r = np.zeros(len(self.carriers))
         self.agc = AutoGain()
         n = np.arange(HOP, dtype=np.float64)
-        self._frac = (n / HOP)[None, :]
+        u = np.linspace(0.0, 1.0, HOP, dtype=np.float64)
+        self._frac = (u * u * (3.0 - 2.0 * u))[None, :]
         self._phases_base = (2 * np.pi / RATE) * self.carriers[:, None] * n[None, :]
         self._dphase = 2 * np.pi * self.carriers * HOP / RATE
+        self.right_phase = np.linspace(
+            math.pi, 0.5 * math.pi, len(self.carriers))
         self._z_hop = np.zeros(HOP, dtype=np.float32); self._z_hop.setflags(write=False)
         self._zero_zeros = np.zeros(HOP, dtype=np.float64); self._zero_zeros.setflags(write=False)
         self._idle = False
@@ -333,8 +359,8 @@ class HapticEngine:
         ml, mr = self.sl_fft.step(left, pk_l), self.sr_fft.step(right, pk_r)
         lz, rz = (ml is self.sl_fft._zero_mag), (mr is self.sr_fft._zero_mag)
         span = self.gl.span
-        pl_ = ml if lz else median_filter(ml, size=span, mode='nearest')
-        pr_ = mr if rz else median_filter(mr, size=span, mode='nearest')
+        pl_ = ml if lz else _median_filter_nearest(ml, span)
+        pr_ = mr if rz else _median_filter_nearest(mr, span)
         sl, sr = self.gl.step(ml, pl_, is_zero=lz), self.gr.step(mr, pr_, is_zero=rz)
         slz, srz = (sl is self.gl._zero_spec), (sr is self.gr._zero_spec)
         al, ar = self.ml.step(sl, g, is_zero=slz), self.mr.step(sr, g, is_zero=srz)
@@ -353,9 +379,9 @@ class HapticEngine:
                 rr, ph = self._synth(ar, self.prev_amp_r)
             else:
                 rr = self.prev_amp_r[:, None] + (ar - self.prev_amp_r)[:, None] * self._frac
-            wr = np.sum(rr * np.sin(ph + np.pi), axis=0)          # right coil inverted (two hands, not one centred buzz)
+            wr = np.sum(rr * np.sin(ph + self.right_phase[:, None]), axis=0)
         self.phase = (self.phase + self._dphase) % (2 * np.pi)
         self.prev_amp_l, self.prev_amp_r = al, ar
-        out_l = self._z_hop if wl is self._zero_zeros else np.tanh(wl * 1.2).astype(np.float32)
-        out_r = self._z_hop if wr is self._zero_zeros else np.tanh(wr * 1.2).astype(np.float32)
+        out_l = self._z_hop if wl is self._zero_zeros else np.tanh(wl).astype(np.float32)
+        out_r = self._z_hop if wr is self._zero_zeros else np.tanh(wr).astype(np.float32)
         return out_l, out_r

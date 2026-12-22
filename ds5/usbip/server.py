@@ -908,9 +908,14 @@ class UsbipServer:
                 # A RET_SUBMIT is already being handed to the socket.  Wait
                 # until it has been sent so the caller can safely send
                 # RET_UNLINK(status=0) afterwards, preserving the ordering
-                # RET_SUBMIT -> RET_UNLINK.
+                # RET_SUBMIT -> RET_UNLINK.  Bound the wait so a stuck send
+                # can never hang the UNLINK path forever.
+                deadline = time.monotonic() + 5.0
                 while entry.state == "sending":
-                    self._pace_cv.wait()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or self._stop_event.is_set():
+                        return False
+                    self._pace_cv.wait(remaining)
                 if self._pace_entries.get(entry.token) is entry:
                     self._pace_entries.pop(entry.token, None)
                 if self._pace_by_key.get(key) == entry.token:
@@ -929,7 +934,7 @@ class UsbipServer:
                 due = self._pace_heap[0][0]
                 wait = due - time.monotonic()
                 if wait > 0:
-                    self._pace_cv.wait(min(wait, 0.005))
+                    self._pace_cv.wait(wait)
                     continue
                 item = heapq.heappop(self._pace_heap)
                 if len(item) < 5:

@@ -13,7 +13,7 @@ import threading
 import numpy as np
 
 from .event_proto import Event, Layer, Control, SessionClosed, LEASE_MS
-from .event_synth import HapticSynth, RATE
+from .event_synth import HapticSynth, HOP, RATE
 
 _DRAIN_BATCH = 32
 _MAX_DRAIN_ITEMS = 512
@@ -42,6 +42,9 @@ class HapticMixer:
         self._layers = 0
         self._sessions_cleared = 0
         self._dropped_events = 0
+        steps = np.arange(1, HOP + 1, dtype=np.float64)
+        self._attack_decay = np.exp(-steps / (_ATTACK_S * RATE))
+        self._release_decay = np.exp(-steps / (_RELEASE_S * RATE))
 
     @property
     def duck(self) -> float:
@@ -120,8 +123,11 @@ class HapticMixer:
         tau = _ATTACK_S if target < d0 else _RELEASE_S
         if target == d0:
             return np.full(n, d0, dtype=np.float32)
-        steps = np.arange(1, n + 1, dtype=np.float64)
-        decay = np.exp(-steps / (tau * RATE))
+        if n == HOP:
+            decay = self._attack_decay if target < d0 else self._release_decay
+        else:
+            steps = np.arange(1, n + 1, dtype=np.float64)
+            decay = np.exp(-steps / (tau * RATE))
         curve = target + (d0 - target) * decay
         d_end = float(curve[-1])
         if target >= 1.0 and 1.0 - d_end <= _SNAP_EPS:
@@ -169,7 +175,9 @@ class HapticMixer:
 
             layers_active = bool(self.synth.has_active_layers())
             voices_active = bool(self.synth.has_active_voices())
-            event_output = bool(np.any(el) or np.any(er))
+            event_output = False
+            if not voices_before and not voices_active and not layers_active:
+                event_output = bool(np.any(el) or np.any(er))
             # A nonzero event layer with no active layer may be the last block of a
             # voice; keep the event hold/release window alive for it.
             voice_active = voices_before or voices_active or (event_output and not layers_active)
@@ -194,14 +202,19 @@ class HapticMixer:
             curve = self._duck_curve(n, target)
             if curve.ndim == 1 and left.ndim > 1:
                 curve = curve.reshape((-1,) + (1,) * (left.ndim - 1))
-            mix_l = left * curve + el
-            mix_r = right * curve + er
-
-            out_l = np.tanh(mix_l / _CEIL) * _CEIL
-            out_r = np.tanh(mix_r / _CEIL) * _CEIL
-            out_l = np.nan_to_num(out_l, copy=False, nan=0.0, posinf=_CEIL, neginf=-_CEIL)
-            out_r = np.nan_to_num(out_r, copy=False, nan=0.0, posinf=_CEIL, neginf=-_CEIL)
-            return out_l.astype(np.float32, copy=False), out_r.astype(np.float32, copy=False)
+            mix_l = np.multiply(left, curve)
+            mix_r = np.multiply(right, curve)
+            np.add(mix_l, el, out=mix_l)
+            np.add(mix_r, er, out=mix_r)
+            np.divide(mix_l, _CEIL, out=mix_l)
+            np.divide(mix_r, _CEIL, out=mix_r)
+            np.tanh(mix_l, out=mix_l)
+            np.tanh(mix_r, out=mix_r)
+            np.multiply(mix_l, _CEIL, out=mix_l)
+            np.multiply(mix_r, _CEIL, out=mix_r)
+            np.nan_to_num(mix_l, copy=False, nan=0.0, posinf=_CEIL, neginf=-_CEIL)
+            np.nan_to_num(mix_r, copy=False, nan=0.0, posinf=_CEIL, neginf=-_CEIL)
+            return mix_l.astype(np.float32, copy=False), mix_r.astype(np.float32, copy=False)
 
     def status(self):
         with self._lock:

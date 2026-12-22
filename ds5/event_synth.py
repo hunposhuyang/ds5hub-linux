@@ -26,7 +26,6 @@ from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy import signal
 
 from .event_proto import (
     Event,
@@ -97,6 +96,7 @@ def _smooth_attack(t, attack):
 
 @lru_cache(maxsize=64)
 def _bandpass_sos(rate: int, lo: float, hi: float, order: int = 4):
+    from scipy import signal
     nyq = float(rate) / 2.0
     lo = max(10.0, min(float(lo), nyq * 0.80))
     hi = max(lo + 10.0, min(float(hi), nyq * 0.92))
@@ -106,6 +106,7 @@ def _bandpass_sos(rate: int, lo: float, hi: float, order: int = 4):
 
 @lru_cache(maxsize=32)
 def _lowpass_sos(rate: int, hz: float = _LOWPASS_HZ, order: int = _LAYER_LOWPASS_ORDER):
+    from scipy import signal
     nyq = float(rate) / 2.0
     hz = max(20.0, min(float(hz), nyq * 0.90))
     return signal.butter(int(order), hz, btype='low', fs=float(rate), output='sos')
@@ -579,6 +580,7 @@ def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
     stack[0] = common * a + private * b
     stack[1] = common * a - private * b
     bp = _bandpass_sos(int(rate), recipe.noise_lo, recipe.noise_hi, 4)
+    from scipy import signal
     noise = signal.sosfilt(bp, stack, axis=1)
 
     noise_env = np.exp(-t / max(float(recipe.noise_tau), 1e-4))
@@ -594,6 +596,7 @@ def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
 
     # Final band limit, comfortably below the audible range.
     lp = _lowpass_sos(int(rate), _LOWPASS_HZ, _TRANSIENT_LOWPASS_ORDER)
+    from scipy import signal
     out = signal.sosfilt(lp, both, axis=1)
 
     # Windowed DC removal: exact zero mean and zero endpoints.
@@ -983,6 +986,7 @@ class HapticSynth:
         side = math.sqrt(max(0.0, 1.0 - rho * rho))
         nl = a
         nr = rho * a + side * b
+        from scipy import signal
         yl, layer.zi_bp_l = signal.sosfilt(layer.sos_bp, nl, zi=layer.zi_bp_l)
         yr, layer.zi_bp_r = signal.sosfilt(layer.sos_bp, nr, zi=layer.zi_bp_r)
 
