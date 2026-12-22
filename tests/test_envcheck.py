@@ -1378,7 +1378,9 @@ class Ds5ctlLightweightTests(unittest.TestCase):
                 [str(ds5ctl), '--version'], env=env,
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn('ds5ctl 0.1.0', proc.stdout)
+            expected_version = (ROOT / 'VERSION').read_text(
+                encoding='utf-8').strip()
+            self.assertIn(f'ds5ctl {expected_version}', proc.stdout)
             proc = subprocess.run(
                 [str(ds5ctl), '-h'], env=env,
                 capture_output=True, text=True, timeout=30)
