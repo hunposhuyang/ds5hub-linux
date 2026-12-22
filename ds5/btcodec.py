@@ -554,6 +554,11 @@ class HapticDownsampler:
         self._resampler.reset()
         return self._make_payloads(padded[None, :, :])
 
+    def reset(self) -> None:
+        """Drop partial history after an idle gap before resuming streaming."""
+        self._resampler.reset()
+        self._ring = np.empty((0, 2), dtype=np.int16)
+
 
 class SpeakerReservoir:
     """48 kHz stereo speaker audio -> 200-byte Opus packets.
@@ -622,6 +627,13 @@ class SpeakerReservoir:
         count = max(0, int(count))
         return [self._encode_block(self._silence_frame.T.copy())
                 for _ in range(count)]
+
+    def reset(self) -> None:
+        """Drop partial history after an idle gap before resuming streaming."""
+        if self._closed:
+            return
+        self._resampler.reset()
+        self._ring = np.empty((0, 2), dtype=np.float32)
 
     def close(self) -> None:
         if self._closed:

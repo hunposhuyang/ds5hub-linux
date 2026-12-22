@@ -823,6 +823,8 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
             values = [0, 1000, 2000, 3000, 4000, 5000]
             for index, value in enumerate(values):
                 frames = np.zeros((512, 4), dtype=np.int16)
+                frames[:, 0] = value
+                frames[:, 1] = value
                 frames[:, 2] = value
                 frames[:, 3] = value
                 backend.on_iso_out(frames.tobytes())

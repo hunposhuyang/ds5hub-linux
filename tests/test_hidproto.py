@@ -275,6 +275,54 @@ class TestStreamReport(unittest.TestCase):
             builder.build(common47=self.common, haptics64=bytes(65))
 
 
+class TestHapticsOnlyReport(unittest.TestCase):
+    def test_layout_size_crc_and_mic_bit(self):
+        haptics = bytes((i * 7 + 3) & 0xFF for i in range(64))
+        builder = hp.StreamReport(latency=0x20, audio_seq=5)
+        report = builder.build_haptics_only(
+            haptics64=haptics, seq=3, mic=False)
+        self.assertEqual(len(report), 142)
+        self.assertEqual(
+            (hp.BT_HAPTICS_ONLY_ID, hp.BT_HAPTICS_ONLY_SIZE),
+            (0x32, 142))
+        self.assertEqual(report[0], 0x32)
+        self.assertEqual(report[1], 0x30)
+        self.assertEqual(report[2:4], b'\x91\x04')
+        self.assertEqual(report[4], 0x66)
+        self.assertEqual(report[5:7], b'\x20\x20')
+        self.assertEqual(report[7], 5)
+        self.assertEqual(report[8:10], b'\x92\x40')
+        self.assertEqual(bytes(report[10:74]), haptics)
+        self.assertEqual(bytes(report[74:138]), bytes(64))
+        self.assertEqual(bytes(report[138:142]), hp.crc32_for(0xA2, report))
+        self.assertEqual(bytes(report[138:142]), ref_crc32(0xA2, report))
+
+        mic = builder.build_haptics_only(
+            haptics64=haptics, seq=4, latency=0x40, mic=True)
+        self.assertEqual(mic[4], 0x67)
+        self.assertEqual(mic[5:7], b'\x40\x40')
+        self.assertEqual(mic[7], 6)
+        self.assertEqual(bytes(mic[138:142]), ref_crc32(0xA2, mic))
+
+    def test_shared_audio_counter_wrap(self):
+        builder = hp.StreamReport(latency=0x20, audio_seq=255)
+        hap1 = builder.build_haptics_only(haptics64=bytes(64), seq=15)
+        self.assertEqual((hap1[1], hap1[7]), (0xF0, 255))
+        full = builder.build(common47=bytes(47))
+        self.assertEqual((full[1], full[10]), (0x00, 0))
+        hap2 = builder.build_haptics_only(haptics64=bytes(64))
+        self.assertEqual((hap2[1], hap2[7]), (0x10, 1))
+
+    def test_invalid_inputs(self):
+        builder = hp.StreamReport()
+        with self.assertRaises(ValueError):
+            builder.build_haptics_only(haptics64=bytes(63))
+        with self.assertRaises(ValueError):
+            builder.build_haptics_only(haptics64=bytes(65))
+        with self.assertRaises(ValueError):
+            builder.build_haptics_only(haptics64=bytes(64), latency=256)
+
+
 class TestInputParsing(unittest.TestCase):
     def _make_usb(self):
         data = bytearray(64)

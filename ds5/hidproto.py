@@ -9,18 +9,22 @@ USB_OUTPUT_ID = 0x02
 BT_INPUT_ID = 0x31
 BT_OUTPUT_ID = 0x31
 BT_STREAM_ID = 0x36
+BT_AUDIO_CONTROL_ID = 0x32
+BT_HAPTICS_ONLY_ID = BT_AUDIO_CONTROL_ID
 
 USB_INPUT = USB_INPUT_ID
 USB_OUTPUT = USB_OUTPUT_ID
 BT_INPUT = BT_INPUT_ID
 BT_OUTPUT = BT_OUTPUT_ID
 BT_STREAM = BT_STREAM_ID
+BT_HAPTICS_ONLY = BT_HAPTICS_ONLY_ID
 
 USB_INPUT_SIZE = 64
 USB_OUTPUT_SIZE = 63
 BT_INPUT_SIZE = 78
 BT_OUTPUT_SIZE = 78
 BT_STREAM_SIZE = 398
+BT_HAPTICS_ONLY_SIZE = 142
 COMMON_SIZE = 47
 
 # CRC32 seeds (kernel hid-playstation and BT feature select).
@@ -257,6 +261,51 @@ class StreamReport:
             out[144:344] = raw_opus
 
         out[394:398] = crc32_for(CRC_SEED_OUTPUT, out)
+        return out
+
+    def build_haptics_only(self, haptics64, latency=_UNSET,
+                           audio_seq=_UNSET, seq=_UNSET, mic=False):
+        """Build a 142-byte BT 0x32 haptics-only report.
+
+        The compact audio-control block (0x91 len 4) and packet counter share
+        the same audio sequence as 0x36 stream reports, so switching between
+        full audio and haptics-only keeps the controller's audio counter
+        continuous.  Layout matches DS5Dongle v0.8's tested 0x32 packet.
+        """
+        raw_haptics = bytes(haptics64)
+        if len(raw_haptics) != 64:
+            raise ValueError('haptics64 must be 64 bytes')
+
+        lat = self.latency if latency is _UNSET else latency
+        lat = _u8(lat)
+
+        if audio_seq is _UNSET:
+            audio = _u8(self.audio_seq)
+            self.audio_seq = (audio + 1) & 0xFF
+        else:
+            audio = _u8(audio_seq)
+            self.audio_seq = (int(audio_seq) + 1) & 0xFF
+
+        if seq is _UNSET:
+            packet_seq = int(self.seq) & 0x0F
+            self.seq = (packet_seq + 1) & 0x0F
+        else:
+            packet_seq = int(seq) & 0x0F
+            self.seq = (packet_seq + 1) & 0x0F
+
+        out = bytearray(BT_HAPTICS_ONLY_SIZE)
+        out[0] = BT_HAPTICS_ONLY_ID
+        out[1] = packet_seq << 4
+        out[2] = 0x91
+        out[3] = 0x04
+        out[4] = 0x66 | (1 if mic else 0)
+        out[5] = lat
+        out[6] = lat
+        out[7] = audio
+        out[8] = 0x92
+        out[9] = 0x40
+        out[10:74] = raw_haptics
+        out[138:142] = crc32_for(CRC_SEED_OUTPUT, out)
         return out
 
     pack = build

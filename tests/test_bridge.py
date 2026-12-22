@@ -191,17 +191,34 @@ class BridgeTest(unittest.TestCase):
         usb_out[1:48] = common
         self.backend.on_hid_out(bytes(usb_out))
         self.backend.on_alt_setting(2, 1)
+        # Mic control (0x32) + unmute (0x31) are enough to enable capture;
+        # an idle mic must not keep the 0x36 audio stream alive.
+        time.sleep(0.08)
+        with self.bt.lock:
+            idle_streams = [w for w in self.bt.writes
+                            if len(w) == 398 and w[0] == 0x36]
+        self.assertEqual(idle_streams, [],
+                         'mic-only idle emitted 0x36 keepalive packets')
+
+        # Once real speaker/haptic data arrives, 0x36 carries the latest
+        # common state and the mic flag.
+        frames = np.zeros((480, 4), dtype=np.int16)
+        frames[:, 0] = 1000
+        frames[:, 1] = 1000
+        for _ in range(4):
+            self.backend.on_iso_out(frames.tobytes())
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             with self.bt.lock:
                 found = [w for w in self.bt.writes
                          if len(w) == 398 and w[0] == 0x36]
-            if len(found) >= 2 and bytes(found[-1][13:60]) == bytes(common):
+            if found and bytes(found[-1][13:60]) == bytes(common):
                 break
             time.sleep(0.01)
         with self.bt.lock:
-            streams = [w for w in self.bt.writes if len(w) == 398 and w[0] == 0x36]
-        self.assertGreaterEqual(len(streams), 2, 'no mic-only 0x36 stream packets')
+            streams = [w for w in self.bt.writes
+                       if len(w) == 398 and w[0] == 0x36]
+        self.assertTrue(streams, 'no active 0x36 stream packets')
         rep = streams[-1]
         self.assertEqual(rep[2:4], b'\x91\x07')
         self.assertTrue(rep[4] & 0x01, 'mic bit not set in 0x36 config block')
@@ -694,7 +711,8 @@ class BridgeLatencyTests(unittest.TestCase):
 
     def test_stream_loop_unexpected_exception_marks_unhealthy(self):
         backend = BridgeBackend(FakeBt())
-        backend.mic_enabled = True
+        with backend.lock:
+            backend.opus_pending.append(b'x' * 200)
 
         class BadStream:
             def build(self, **kwargs):
@@ -1232,6 +1250,11 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             t = threading.Thread(target=enable)
             t.start()
             self.assertTrue(entered.wait(1.0))
+            # Queue a stream packet while the mic control write is pending:
+            # the stream loop must block on ioctl_lock until the control
+            # report (and unmute) are written, then carry the new mic flag.
+            with backend.lock:
+                backend.opus_pending.append(b'x' * 200)
             # Old code wrote a stream packet carrying the new mic flag while
             # the control report was still pending; fixed code blocks the
             # stream loop on ioctl_lock until the control report is written.
@@ -1320,9 +1343,10 @@ class BridgeBackendRegressionTests(unittest.TestCase):
 
         bt = FailStreamBt()
         backend = BridgeBackend(bt)
+        with backend.lock:
+            backend.opus_pending.append(b'x' * 200)
         backend.start()
         try:
-            backend.on_alt_setting(2, 1)
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and not backend.stop.is_set():
                 time.sleep(0.005)
@@ -1638,6 +1662,380 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         self.assertEqual(len(reps), 1)
         self.assertEqual(bytes(reps[0][3:50]), common)
         self.assertEqual(backend.rx_usb_out, 1)
+
+
+class BridgeStreamPowerSaveTests(unittest.TestCase):
+    @staticmethod
+    def _frames(speaker=0, haptic=0, frames=480):
+        arr = np.zeros((frames, 4), dtype=np.int16)
+        if speaker:
+            t = np.arange(frames) / 48000.0
+            tone = (np.sin(2 * np.pi * 440 * t) * speaker).astype(np.int16)
+            arr[:, 0] = tone
+            arr[:, 1] = tone
+        if haptic:
+            t = np.arange(frames) / 48000.0
+            tone = (np.sin(2 * np.pi * 80 * t) * haptic).astype(np.int16)
+            arr[:, 2] = tone
+            arr[:, 3] = tone
+        return arr
+
+    @staticmethod
+    def _spy_codecs(backend):
+        class Spy:
+            def __init__(self, inner):
+                self.inner = inner
+                self.feeds = 0
+                self.resets = 0
+                self.closed = 0
+
+            def feed(self, left, right):
+                self.feeds += 1
+                return self.inner.feed(left, right)
+
+            def reset(self):
+                self.resets += 1
+                return self.inner.reset()
+
+            def close(self):
+                self.closed += 1
+                return self.inner.close()
+
+        reservoir = Spy(backend.reservoir)
+        downsampler = Spy(backend.downsampler)
+        backend.reservoir = reservoir
+        backend.downsampler = downsampler
+        return reservoir, downsampler
+
+    def test_silence_gate_idle_skips_codecs_and_resumes_on_signal(self):
+        backend = BridgeBackend(FakeBt())
+        self.addCleanup(backend.stop_all)
+        reservoir, downsampler = self._spy_codecs(backend)
+        backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+        feeds_before = (reservoir.feeds, downsampler.feeds)
+        self.assertGreaterEqual(feeds_before[0], 1)
+        self.assertGreaterEqual(feeds_before[1], 1)
+
+        # Simulate the 300 ms hangover expiring, then feed silence.
+        backend._audio_active_until = time.monotonic() - 1.0
+        backend._speaker_active_until = time.monotonic() - 1.0
+        backend.on_iso_out(self._frames().tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(backend.stream_idle_transitions, 1)
+        self.assertEqual(reservoir.resets, 1)
+        self.assertEqual(downsampler.resets, 1)
+        self.assertEqual(
+            (reservoir.feeds, downsampler.feeds), feeds_before)
+        with backend.lock:
+            self.assertEqual(list(backend.opus_pending), [])
+            self.assertEqual(list(backend.haptic_pending), [])
+
+        # Further silent blocks stay idle without resetting repeatedly.
+        backend.on_iso_out(self._frames().tobytes())
+        self.assertEqual(reservoir.resets, 1)
+        self.assertEqual(downsampler.resets, 1)
+
+        # The first non-silent block immediately wakes full streaming.
+        backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(reservoir.feeds, feeds_before[0] + 1)
+        self.assertEqual(downsampler.feeds, feeds_before[1] + 1)
+
+    def test_haptics_only_threshold_and_resume_to_full(self):
+        backend = BridgeBackend(FakeBt())
+        self.addCleanup(backend.stop_all)
+        reservoir, downsampler = self._spy_codecs(backend)
+        # Low-level samples at or below SILENCE_LEVEL do not count as active.
+        backend._stream_activity_started = True
+        backend._audio_active_until = time.monotonic() - 1.0
+        backend._speaker_active_until = time.monotonic() - 1.0
+        quiet = self._frames(speaker=2, haptic=2)
+        backend.on_iso_out(quiet.tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+
+        # Raw haptic peaks <= 255 cannot produce a non-zero S8 payload and
+        # must not keep the stream active.
+        low = self._frames(haptic=100)
+        backend.on_iso_out(low.tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+
+        # Haptic-only signal enters haptics-only mode without speaker window
+        # and skips the Opus reservoir entirely.
+        backend.on_iso_out(self._frames(haptic=4000).tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_HAPTICS)
+        self.assertEqual(reservoir.feeds, 0)
+        self.assertGreaterEqual(downsampler.feeds, 1)
+
+        # Speaker signal immediately restores full mode and feeds both codecs.
+        backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(reservoir.feeds, 1)
+        self.assertGreater(backend._speaker_active_until, time.monotonic())
+
+    def test_haptics_only_sends_142_byte_0x32_without_0x36(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        self.addCleanup(backend.stop_all)
+        reservoir, downsampler = self._spy_codecs(backend)
+        backend._stream_activity_started = True
+        backend._speaker_active_until = time.monotonic() - 1.0
+        backend._audio_active_until = time.monotonic() + 1.0
+        backend.start()
+        try:
+            time.sleep(0.02)
+            with bt.lock:
+                bt.writes.clear()
+            frames = self._frames(haptic=4000).tobytes()
+            for _ in range(20):
+                backend.on_iso_out(frames)
+                time.sleep(0.006)
+            deadline = time.monotonic() + 1.0
+            while (time.monotonic() < deadline
+                   and backend.stream_packets_haptics_only < 2):
+                time.sleep(0.005)
+            self.assertEqual(backend._stream_mode,
+                             bridge_mod.STREAM_MODE_HAPTICS)
+            self.assertGreaterEqual(
+                backend.stream_packets_haptics_only, 2)
+            self.assertEqual(backend.opus_discarded, 0)
+            self.assertEqual(backend.opus_count, 0)
+            self.assertEqual(reservoir.feeds, 0)
+            self.assertGreaterEqual(downsampler.feeds, 10)
+            with bt.lock:
+                writes = list(bt.writes)
+            haptics_only = [w for w in writes
+                            if len(w) == 142 and w[0] == 0x32]
+            full = [w for w in writes
+                    if len(w) == 398 and w[0] == 0x36]
+            self.assertGreaterEqual(len(haptics_only), 2)
+            self.assertEqual(full, [])
+            rep = haptics_only[-1]
+            self.assertEqual(rep[2:4], b'\x91\x04')
+            self.assertEqual(rep[4], 0x66)
+            self.assertEqual(
+                rep[5:7],
+                bytes([hidproto.STREAM_DEFAULT_LATENCY]) * 2)
+            self.assertEqual(rep[8:10], b'\x92\x40')
+            self.assertTrue(any(rep[10:74]),
+                            'haptics-only payload is all silence')
+            self.assertEqual(
+                bytes(rep[138:142]),
+                hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep))
+            seqs = [w[1] >> 4 for w in haptics_only]
+            self.assertEqual(
+                seqs[1:],
+                [((seqs[0] + offset) & 0x0F)
+                 for offset in range(1, len(seqs))])
+        finally:
+            backend.stop_all()
+
+    def test_mic_enabled_idle_is_gated_and_haptics_only_uses_mic_bit(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        self.addCleanup(backend.stop_all)
+        backend._stream_activity_started = True
+        backend._audio_active_until = time.monotonic() - 1.0
+        backend._speaker_active_until = time.monotonic() - 1.0
+        backend.start()
+        try:
+            time.sleep(0.02)
+            backend.on_alt_setting(2, 1)
+            time.sleep(0.02)
+            self.assertTrue(backend.mic_enabled)
+            backend.on_iso_out(self._frames().tobytes())
+            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+            time.sleep(0.03)
+            with bt.lock:
+                bt.writes.clear()
+            time.sleep(0.06)
+            with bt.lock:
+                quiet = list(bt.writes)
+            self.assertFalse(
+                [w for w in quiet if w and w[0] in (0x32, 0x36)],
+                'mic idle must not emit 0x36/0x32 audio stream packets')
+
+            backend._audio_active_until = time.monotonic() + 1.0
+            backend._speaker_active_until = time.monotonic() - 1.0
+            frames = self._frames(haptic=4000).tobytes()
+            for _ in range(20):
+                backend.on_iso_out(frames)
+                time.sleep(0.006)
+            deadline = time.monotonic() + 1.0
+            while (time.monotonic() < deadline
+                   and backend.stream_packets_haptics_only < 2):
+                time.sleep(0.005)
+            self.assertEqual(backend._stream_mode,
+                             bridge_mod.STREAM_MODE_HAPTICS)
+            with bt.lock:
+                writes = list(bt.writes)
+            haptics_only = [w for w in writes
+                            if len(w) == 142 and w[0] == 0x32
+                            and w[3] == 0x04]
+            self.assertGreaterEqual(len(haptics_only), 2)
+            self.assertTrue(all(w[4] == 0x67 for w in haptics_only),
+                            'haptics-only 0x32 must carry mic flag')
+            self.assertFalse(
+                [w for w in writes if len(w) == 398 and w[0] == 0x36])
+        finally:
+            backend.stop_all()
+
+    def test_haptics_only_write_failure_falls_back_to_0x36(self):
+        class RejectHapticsOnlyBt(FakeBt):
+            def __init__(self):
+                super().__init__()
+                self.rejected = 0
+
+            def write_report(self, data):
+                if (len(data) == 142 and data[0] == 0x32
+                        and data[3] == 0x04):
+                    with self.lock:
+                        self.rejected += 1
+                    raise OSError('0x32 haptics-only rejected')
+                return super().write_report(data)
+
+        bt = RejectHapticsOnlyBt()
+        backend = BridgeBackend(bt)
+        self.addCleanup(backend.stop_all)
+        backend._stream_activity_started = True
+        backend._speaker_active_until = time.monotonic() - 1.0
+        backend._audio_active_until = time.monotonic() + 1.0
+        backend.start()
+        try:
+            frames = self._frames(haptic=4000).tobytes()
+            for _ in range(12):
+                backend.on_iso_out(frames)
+                time.sleep(0.006)
+            deadline = time.monotonic() + 1.0
+            while (time.monotonic() < deadline
+                   and backend.stream_packets_full < 1):
+                time.sleep(0.005)
+            self.assertGreaterEqual(bt.rejected, 1)
+            self.assertEqual(backend.haptics_only_write_errors, 1)
+            self.assertFalse(backend._haptics_only_available)
+            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+            self.assertFalse(backend.stop.is_set(),
+                             '0x32 fallback must not kill the bridge')
+            self.assertGreaterEqual(backend.stream_packets_full, 1)
+            with bt.lock:
+                writes = list(bt.writes)
+            self.assertTrue(
+                any(len(w) == 398 and w[0] == 0x36 for w in writes))
+            self.assertFalse(
+                [w for w in writes
+                 if len(w) == 142 and w[0] == 0x32 and w[3] == 0x04])
+        finally:
+            backend.stop_all()
+
+    def test_stop_all_from_haptics_only_cleans_up(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        self.addCleanup(backend.stop_all)
+        backend._stream_activity_started = True
+        backend._speaker_active_until = time.monotonic() - 1.0
+        backend._audio_active_until = time.monotonic() + 1.0
+        backend.start()
+        frames = self._frames(haptic=4000).tobytes()
+        for _ in range(12):
+            backend.on_iso_out(frames)
+            time.sleep(0.006)
+        deadline = time.monotonic() + 1.0
+        while (time.monotonic() < deadline
+               and backend.stream_packets_haptics_only < 1):
+            time.sleep(0.005)
+        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_HAPTICS)
+        backend.stop_all()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and backend.threads:
+            time.sleep(0.005)
+        self.assertTrue(backend.stop.is_set())
+        self.assertEqual(backend.threads, [])
+        with bt.lock:
+            writes = list(bt.writes)
+        self.assertTrue(any(
+            len(w) == 142 and w[0] == 0x32 and w[3] == 0x01
+            and not (w[4] & 0x01) for w in writes),
+            'no mic-off control report on stop_all from haptics-only')
+        self.assertTrue(any(
+            len(w) == 78 and w[0] == 0x31
+            and bytes(w[13:24]) == bytes([0x05] + [0] * 10)
+            for w in writes), 'no trigger-off report on stop_all')
+
+    def test_idle_stops_wire_and_resumes_first_signal(self):
+        bt = FakeBt()
+        backend = BridgeBackend(bt)
+        self.addCleanup(backend.stop_all)
+        backend.start()
+        try:
+            time.sleep(0.02)
+            with bt.lock:
+                bt.writes.clear()
+            active = self._frames(speaker=8000, haptic=4000).tobytes()
+            for _ in range(4):
+                backend.on_iso_out(active)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with bt.lock:
+                    if any(len(w) == 398 and w[0] == 0x36
+                           for w in bt.writes):
+                        break
+                time.sleep(0.005)
+            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+            self.assertGreaterEqual(backend.stream_packets_full, 1)
+
+            # Expire both windows; a silent block transitions to idle and
+            # clears queued packets, after which the stream goes quiet.
+            backend._audio_active_until = time.monotonic() - 1.0
+            backend._speaker_active_until = time.monotonic() - 1.0
+            backend.on_iso_out(self._frames().tobytes())
+            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+            time.sleep(0.03)
+            with bt.lock:
+                bt.writes.clear()
+            time.sleep(0.06)
+            with bt.lock:
+                quiet = list(bt.writes)
+            self.assertFalse(
+                [w for w in quiet if w and w[0] in (0x32, 0x36)],
+                'audio stream kept transmitting while idle')
+
+            # First non-silent blocks resume full streaming.
+            for _ in range(4):
+                backend.on_iso_out(active)
+            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with bt.lock:
+                    if any(len(w) == 398 and w[0] == 0x36
+                           for w in bt.writes):
+                        break
+                time.sleep(0.005)
+            with bt.lock:
+                resumed = [w for w in bt.writes
+                           if len(w) == 398 and w[0] == 0x36]
+            self.assertTrue(resumed, 'stream did not resume after signal')
+        finally:
+            backend.stop_all()
+
+    def test_codec_reset_discards_partial_history(self):
+        from ds5.btcodec import HapticDownsampler, SpeakerReservoir
+        speaker = SpeakerReservoir()
+        haptic = HapticDownsampler()
+        try:
+            frame = self._frames(speaker=8000, haptic=4000, frames=480)
+            speaker.feed(frame[:, 0], frame[:, 1])
+            haptic.feed(frame[:, 2], frame[:, 3])
+            speaker.reset()
+            haptic.reset()
+            self.assertEqual(speaker._ring.shape[0], 0)
+            self.assertEqual(haptic._ring.shape[0], 0)
+            # After reset, one 10 ms block cannot yet produce a full packet.
+            self.assertEqual(
+                speaker.feed(frame[:, 0], frame[:, 1]), [])
+            self.assertEqual(
+                haptic.feed(frame[:, 2], frame[:, 3]), [])
+        finally:
+            speaker.close()
 
 
 if __name__ == '__main__':

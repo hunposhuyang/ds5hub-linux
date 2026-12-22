@@ -32,6 +32,9 @@ from .usbip import vhci
 from .usbip.server import DeviceBackend, UsbipServer
 
 STREAM_PERIOD = 480 / 45000.0
+STREAM_MODE_IDLE = 'idle'
+STREAM_MODE_HAPTICS = 'haptics'
+STREAM_MODE_FULL = 'full'
 FEATURE_CACHE = pathlib.Path(__file__).parent / 'usbip' / 'feature_cache.json'
 SYSFS_ROOT = pathlib.Path('/sys')
 HID_DEVICES_ROOT = SYSFS_ROOT / 'bus' / 'hid' / 'devices'
@@ -480,6 +483,16 @@ class BridgeBackend(DeviceBackend):
     HID_IN_QUEUE_MAX = 4
     MAX_PENDING_PACKETS = 3
     REAPER_POLL_INTERVAL = 0.05
+    # Silence gating: stop the 0x36 stream after 300 ms without any signal,
+    # and use the 142-byte 0x32 haptics-only report after 2 s without speaker
+    # audio while haptics remain active (matches DS5Dongle's tested timings).
+    AUDIO_SILENCE_HANGOVER = 0.300
+    SPEAKER_SILENCE_HANGOVER = 2.0
+    STREAM_SILENCE_LEVEL = 2
+    # HapticDownsampler truncates (sum of 15 samples) / 3840 to S8, so raw
+    # peaks <= 255 are mathematically guaranteed to produce an all-zero
+    # 64-byte haptic payload.
+    HAPTIC_SILENCE_LEVEL = 255
 
     def __init__(self, bt: HidDevice):
         self.bt = bt
@@ -545,6 +558,17 @@ class BridgeBackend(DeviceBackend):
         self.iso_in_packets = 0
         self._mic_times = deque(maxlen=400)
         self._iso_times = deque(maxlen=400)
+        self._stream_mode = STREAM_MODE_IDLE
+        self._stream_activity_started = False
+        self._audio_active_until = 0.0
+        self._speaker_active_until = 0.0
+        self._stream_generation = 0
+        self._haptics_only_available = True
+        self.haptics_only_write_errors = 0
+        self.stream_idle_transitions = 0
+        self.stream_packets_full = 0
+        self.stream_packets_haptics_only = 0
+        self.opus_discarded = 0
 
     def _guard_denoise_lifecycle(self, denoise):
         """Block lazy RNNoise recreation once the denoiser/backend is closed."""
@@ -788,6 +812,20 @@ class BridgeBackend(DeviceBackend):
         self.stop.set()
         log.warning('%s', msg)
 
+    def _reset_stream_codec(self, attr):
+        obj = getattr(self, attr, None)
+        reset = getattr(obj, 'reset', None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:
+                pass
+
+    def _reset_stream_codecs(self):
+        """Reset codec resampler/ring state after an idle gap."""
+        for attr in ('reservoir', 'downsampler'):
+            self._reset_stream_codec(attr)
+
     def on_iso_out(self, frames: bytes) -> None:
         try:
             arr = np.frombuffer(frames, dtype='<i2')
@@ -798,14 +836,88 @@ class BridgeBackend(DeviceBackend):
             gain = self._speaker_gain()
             left = self._scale_s16(arr[:, 0], gain)
             right = self._scale_s16(arr[:, 1], gain)
-            self.spk_peak = max(self.spk_peak * 0.995, float(
-                max(self._s16_peak(left), self._s16_peak(right))
-            ) / 32768.0)
-            self.hap_in_peak = max(self.hap_in_peak * 0.995, float(
-                max(self._s16_peak(arr[:, 2]), self._s16_peak(arr[:, 3]))
-            ) / 32768.0)
-            opus = self.reservoir.feed(left, right)
-            haptic = self.downsampler.feed(arr[:, 2], arr[:, 3])
+            hap_left = arr[:, 2]
+            hap_right = arr[:, 3]
+            speaker_peak = max(
+                self._s16_peak(left), self._s16_peak(right))
+            hap_peak = max(
+                self._s16_peak(hap_left), self._s16_peak(hap_right))
+            self.spk_peak = max(
+                self.spk_peak * 0.995, float(speaker_peak) / 32768.0)
+            self.hap_in_peak = max(
+                self.hap_in_peak * 0.995, float(hap_peak) / 32768.0)
+            speaker_active = (
+                speaker_peak > int(self.STREAM_SILENCE_LEVEL))
+            haptic_active = (
+                hap_peak > int(self.HAPTIC_SILENCE_LEVEL))
+            now = time.monotonic()
+            with self.lock:
+                # Preserve the legacy first-block path for startup/tests;
+                # subsequent silent blocks follow the hangover state machine.
+                first_block = not self._stream_activity_started
+                if first_block:
+                    self._stream_activity_started = True
+                if speaker_active:
+                    self._speaker_active_until = (
+                        now + float(self.SPEAKER_SILENCE_HANGOVER))
+                if speaker_active or haptic_active:
+                    self._audio_active_until = (
+                        now + float(self.AUDIO_SILENCE_HANGOVER))
+                audio_active = (first_block
+                                or now <= self._audio_active_until)
+                speaker_window = (first_block
+                                  or now <= self._speaker_active_until)
+                old_mode = self._stream_mode
+                became_idle = False
+                reset_reservoir = False
+                if audio_active:
+                    full_mode = (speaker_window
+                                 or not self._haptics_only_available)
+                    new_mode = (STREAM_MODE_FULL if full_mode
+                                else STREAM_MODE_HAPTICS)
+                    if new_mode != old_mode:
+                        if (new_mode == STREAM_MODE_FULL
+                                and old_mode == STREAM_MODE_HAPTICS):
+                            # Do not emit stale Opus silence from the
+                            # haptics-only period as the first full packet.
+                            if self.opus_pending:
+                                self.opus_discarded += len(
+                                    self.opus_pending)
+                            self.opus_pending.clear()
+                        elif (new_mode == STREAM_MODE_HAPTICS
+                              and old_mode != STREAM_MODE_HAPTICS):
+                            if self.opus_pending:
+                                self.opus_discarded += len(
+                                    self.opus_pending)
+                            self.opus_pending.clear()
+                        if (new_mode == STREAM_MODE_HAPTICS
+                                or old_mode == STREAM_MODE_HAPTICS):
+                            reset_reservoir = True
+                        self._stream_mode = new_mode
+                        self._stream_generation += 1
+                else:
+                    if old_mode != STREAM_MODE_IDLE:
+                        became_idle = True
+                        if self.opus_pending:
+                            self.opus_discarded += len(self.opus_pending)
+                        self.opus_pending.clear()
+                        self.haptic_pending.clear()
+                        self.stream_idle_transitions += 1
+                        self._stream_mode = STREAM_MODE_IDLE
+                        self._stream_generation += 1
+                feed_opus = (audio_active
+                             and self._stream_mode != STREAM_MODE_HAPTICS)
+            if not audio_active:
+                if became_idle:
+                    self._reset_stream_codecs()
+                return
+            if reset_reservoir:
+                # Haptics-only mode skips Opus encoding entirely; reset the
+                # speaker reservoir at the mode boundary so a later resume
+                # starts from a clean, phase-aligned block.
+                self._reset_stream_codec('reservoir')
+            opus = self.reservoir.feed(left, right) if feed_opus else []
+            haptic = self.downsampler.feed(hap_left, hap_right)
         except Exception as exc:
             self._record_loop_error('iso out', exc, 'iso_out_errors')
             return
@@ -1059,18 +1171,32 @@ class BridgeBackend(DeviceBackend):
         while not self.stop.is_set():
             try:
                 with self.lock:
-                    opus = (self.opus_pending.popleft()
-                            if self.opus_pending else None)
-                    haptic = (self.haptic_pending.popleft()
-                              if self.haptic_pending else None)
-                    mic = self.mic_enabled
-                if opus is None and haptic is None and not mic:
+                    mode = self._stream_mode
+                    gen = self._stream_generation
+                    haptics_only = (
+                        mode == STREAM_MODE_HAPTICS
+                        and self._haptics_only_available)
+                    if haptics_only:
+                        if self.opus_pending:
+                            self.opus_discarded += len(self.opus_pending)
+                            self.opus_pending.clear()
+                        opus = None
+                        haptic = (self.haptic_pending.popleft()
+                                  if self.haptic_pending else None)
+                    else:
+                        opus = (self.opus_pending.popleft()
+                                if self.opus_pending else None)
+                        haptic = (self.haptic_pending.popleft()
+                                  if self.haptic_pending else None)
+                if opus is None and haptic is None:
                     time.sleep(0.001)
                     next_at = time.monotonic()
                     continue
                 delay = next_at - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
+                idle = False
+                send_haptics_only = False
                 with self.ioctl_lock:
                     if self.stop.is_set():
                         return
@@ -1080,16 +1206,65 @@ class BridgeBackend(DeviceBackend):
                     with self.lock:
                         common = bytes(self.common47)
                         mic = self.mic_enabled
-                        if opus is None and haptic is None and not mic:
+                        mode_now = self._stream_mode
+                        gen_now = self._stream_generation
+                        haptics_ok = (
+                            mode_now == STREAM_MODE_HAPTICS
+                            and self._haptics_only_available)
+                        if gen_now != gen:
+                            # A mode transition happened while we waited to
+                            # serialize the write. Drop/convert stale packets
+                            # instead of emitting 0x36 after idle/haptics-only.
+                            if mode_now == STREAM_MODE_IDLE:
+                                opus = None
+                                haptic = None
+                            elif haptics_ok and opus is not None:
+                                self.opus_discarded += 1
+                                opus = None
+                        send_haptics_only = bool(
+                            haptics_ok and haptic is not None
+                            and opus is None)
+                        if opus is None and haptic is None:
                             idle = True
                         else:
                             idle = False
                             seq = self._next_seq_locked()
                     if not idle:
-                        rep = self.stream.build(
-                            common47=common, haptics64=haptic,
-                            opus200=opus, seq=seq, mic=mic)
-                        ok = self._write_bt_locked(rep)
+                        if send_haptics_only:
+                            rep = self.stream.build_haptics_only(
+                                haptics64=haptic, seq=seq, mic=mic)
+                            try:
+                                written = self.bt.write_report(rep)
+                                if (written is not None
+                                        and written != len(rep)):
+                                    raise OSError(
+                                        f'short hidraw write '
+                                        f'{written}/{len(rep)}')
+                                ok = True
+                            except (OSError, AttributeError,
+                                    TypeError, ValueError) as exc:
+                                # Firmware/link rejected 0x32 haptics-only:
+                                # fall back to the legacy 0x36 layout once and
+                                # keep 0x32 disabled for this backend.
+                                self.haptics_only_write_errors += 1
+                                log.warning(
+                                    '0x32 haptics-only write failed, '
+                                    'falling back to 0x36: %s', exc)
+                                with self.lock:
+                                    self._haptics_only_available = False
+                                    self._stream_mode = STREAM_MODE_FULL
+                                    self._stream_generation += 1
+                                    seq = self._next_seq_locked()
+                                fallback = self.stream.build(
+                                    common47=common, haptics64=haptic,
+                                    opus200=None, seq=seq, mic=mic)
+                                ok = self._write_bt_locked(fallback)
+                                send_haptics_only = False
+                        else:
+                            rep = self.stream.build(
+                                common47=common, haptics64=haptic,
+                                opus200=opus, seq=seq, mic=mic)
+                            ok = self._write_bt_locked(rep)
                 if idle:
                     continue
                 if not ok:
@@ -1100,6 +1275,10 @@ class BridgeBackend(DeviceBackend):
                     self.opus_count += 1
                 if haptic is not None:
                     self.haptic_count += 1
+                if send_haptics_only:
+                    self.stream_packets_haptics_only += 1
+                else:
+                    self.stream_packets_full += 1
                 now = time.monotonic()
                 next_at += STREAM_PERIOD
                 if next_at < now:

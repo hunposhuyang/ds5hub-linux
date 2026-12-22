@@ -12,7 +12,7 @@ from . import hidproto
 from .btcodec import OpusDecoder
 
 MIC_REPORT_TYPE = 2
-MIC_CTL_REPORT = 0x32
+MIC_CTL_REPORT = hidproto.BT_AUDIO_CONTROL_ID
 MIC_CTL_SIZE = 142
 MIC_PAYLOAD = 71
 MIC_FRAME = 480
