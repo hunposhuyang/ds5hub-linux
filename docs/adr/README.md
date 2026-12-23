@@ -25,11 +25,15 @@
 ## 基线测量
 
 `tools/baseline_measure.py` 提供离线、可复现的当前基线数据（DSP 性能、事件延迟、
-蓝牙降采样频响/失真、缓冲延迟模型）。ADR 与路线图 Issue 中引用的“现状数据”应注明
-来自该脚本的哪一次输出，并在改造前后用同一命令对比。
+蓝牙降采样频响/失真、确定性蓝牙流、缓冲延迟模型）。其中 `stream` 段使用 fake
+clock/codec/writer 驱动 `BtStreamPipeline` 的 `FULL`/`HAPTICS`/`IDLE` 场景，记录
+0x36/0x32 报文摘要、模式转移、队列/codec 调用与计数，并记录当前 `libopus` 的
+`opus_version`；`info.wall_time_ms` 仅为信息字段，不参与确定性对比。ADR 与路线图
+Issue 中引用的“现状数据”应注明来自该脚本的哪一次输出，并在改造前后用同一命令对比。
 
 ```sh
 ./.venv/bin/python3 tools/baseline_measure.py --json build/baseline.json
+./.venv/bin/python3 tools/baseline_measure.py --section stream
 ```
 
 ## 关联路线图

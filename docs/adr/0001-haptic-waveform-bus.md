@@ -24,8 +24,9 @@
 
 - USB 描述符来自真实 DualSense：UAC1 4 声道 48 kHz 16-bit，声道 0/1 扬声器、
   2/3 左右触觉（`ds5/usbip/ds5_descriptors.json`）。
-- 蓝牙流：`ds5/hidproto.py` `StreamReport`，`0x36` 398 B / `0x32` 142 B，
-  64 B = 32 帧双声道 3 kHz 8-bit。
+- 蓝牙流：`ds5/hidproto.py` 流报告 builder（`stream_report` /
+  `haptics_only_report`），`0x36` 398 B / `0x32` 142 B，64 B = 32 帧双声道
+  3 kHz 8-bit。
 - 引擎输出：`ds5/engine.py` `_write_audio` 只写 4 声道的触觉两路；`ds5/dsp.py`
   输出 3 载波；`ds5/haptic_mixer.py` 只混合事件合成层。
 - 基线数据由 `tools/baseline_measure.py` 的 `dsp`/`mixer`/`downsample` 段生成，需在

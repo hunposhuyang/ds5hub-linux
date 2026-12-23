@@ -2,6 +2,24 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.1] - 2026-12-24
+
+### 变更
+
+- 蓝牙流事件状态、编解码、门控与 0x32 回退决策收拢进 `BtStreamPipeline`（`ds5/btstream.py`，ADR-0005），`BridgeBackend` 保留 transport 层；行为保持逐字节不变，已知问题 #11/#12/#13 仍作为 known-current 保留。
+- `ds5/hidproto.py` 流报告构建改为纯函数 `stream_report()`/`haptics_only_report()`，显式接收序号、`common47`、`mic`、`latency` 与音频载荷，生产路径不再维护内部计数器。
+- 蓝牙流测试与工具迁移到 `BtStreamPipeline` 公开 interface（`observe_block`/`reserve`/`prepare_write`/`render`/`on_write_failure` 等），`restore()`/`enqueue_opus()`/`enqueue_haptic()` 仅作为确定性测试/工具 seam。
+
+### 构建与测试
+
+- 新增确定性蓝牙流 golden 测试 23 项（`tests/test_bt_stream_golden.py`）、pipeline 公开接口测试（`tests/test_btstream.py`）与真实 Opus encoder 复用测试（`tests/test_btcodec.py`）。
+- `tools/baseline_measure.py` 增加确定性 `stream` 段并记录 `opus_version()`；该段覆盖 0x36/0x32 报文摘要、模式转移、队列/codec 调用与计数，仅墙钟时间为信息字段。
+- 完整测试 1151 项通过、4 项跳过。
+
+### 文档
+
+- 新增 `GLOSSARY.md` 与 `docs/adr/0005-bt-stream-pipeline-boundary.md`；同步 `docs/adr/0004-bt-downsample-quantization.md` 与路线图 `/3840` 修正，更新 ADR 基线测量说明与流报告引用；已知问题 #11/#12/#13 保留为后续修复。
+
 ## [0.3.0] - 2026-12-23
 
 ### 新增

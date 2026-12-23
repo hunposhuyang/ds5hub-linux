@@ -7,11 +7,12 @@
 
 ## 背景与问题
 
-0x32/0x36 蓝牙流的状态和规则当前分散在 `ds5/bridge.py`（约 20 个字段、`on_iso_out`、
-`_stream_loop`、`_write_bt_locked`）、`ds5/btcodec.py`（`SpeakerReservoir`、
-`HapticDownsampler`）与 `ds5/hidproto.py`（`StreamReport` 内部 `audio_seq`/`seq`）。
+改造前 0x32/0x36 蓝牙流的状态和规则分散在 `ds5/bridge.py`（约 20 个字段、
+`on_iso_out`、`_stream_loop`、`_write_bt_locked`）、`ds5/btcodec.py`
+（`SpeakerReservoir`、`HapticDownsampler`）与 `ds5/hidproto.py`（旧
+`StreamReport` 内部维护 `audio_seq`/`seq`）。
 `HAPTIC_SILENCE_LEVEL=255` 硬编码了旧 `HapticDownsampler` 的 `/3840` 截断公式；
-测试依赖 `_stream_mode`、`_audio_active_until` 等私有字段；ADR-0004 还计划替换
+旧测试依赖 `_stream_mode`、`_audio_active_until` 等私有字段；ADR-0004 还计划替换
 downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需要显式记录。
 
 ## 决策
@@ -29,8 +30,10 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
   `opus_pending`/`haptic_pending` 队列与 drop-oldest、节拍计划、codec 编排
   （`SpeakerReservoir`/`HapticDownsampler`）、`_haptics_only_available` 降级标志与
   0x32 回退决策、流计数与 stream 指标。
-- `StreamReport` 改为纯函数 builder，显式接收 `seq`/`audio_seq`/`common47`/`mic`/
-  `latency`；生产路径不再维护内部计数器，测试与工具同步迁移。
+- `ds5/hidproto.py` 流报告构建改为纯函数：`stream_report`（0x36，398 B）与
+  `haptics_only_report`（0x32，142 B），按各自报文显式接收 `seq`/`audio_seq`/
+  `common47`/`mic`/`latency` 与 `haptics64`/`opus200` 载荷；生产路径不再维护
+  内部计数器，测试与工具同步迁移。
 - 静音门控阈值属于 pipeline 策略，不属于 codec interface；codec 只保留
   `feed`/`reset`/`close`。speaker 门控比较乘过 UAC 增益后的峰值，haptic 门控比较
   原始峰值；`SpeakerReservoir` 不参与门控。
@@ -46,13 +49,16 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
   分配 → 0x32 写入 → 回退决策与序号重分配 → 0x36 写入”的完整临界区；两次写入共享
   第一次的 `common`/`mic` 快照。
 - `backend.lock` / `pipeline.lock` 不跨越蓝牙写入；codec 编码在 pipeline 状态锁外；
-  `finalize` 只比较已存储的 mode/generation，不按 `now` 重新做窗口过期。
-- 发送采用 `reserve`/`finalize` 两阶段，保留“sleep 前取包、drop-oldest、写前刷新与
-  陈旧包转换”的现有语义；pipeline 只接收 `now` 参数，不调用 sleep/Condition；
-  driver 线程与节拍等待留在 backend。
-- 写结果由 backend 以显式结果（成功/短写/异常）返回；pipeline 决定回退并产出 0x36
-  规格，backend 在同一 `ioctl_lock` 事务内执行。0x32 与 mic 控制 0x32 使用显式类型
-  区分，不按报文内容猜测。错误计数、短写判定与 `debug` 记录保持现有语义。
+  设计中的 `finalize` 在实现中为 `prepare_write`，只比较已存储的 mode/generation，
+  不按 `now` 重新做窗口过期。
+- 发送采用 `reserve`/`prepare_write` 两阶段（对应设计稿的 `reserve`/`finalize`），
+  保留“sleep 前取包、drop-oldest、写前刷新与陈旧包转换”的现有语义；`render` 生成
+  线报文并推进 8-bit `audio_seq`，`on_write_failure` 仅处理 0x32 写失败回退；
+  pipeline 只接收 `now` 参数，不调用 sleep/Condition；driver 线程与节拍等待留在
+  backend。
+- 写结果由 backend 以显式结果（`ok`/`short`/`error`）返回；pipeline 决定回退并产出
+  0x36 规格，backend 在同一 `ioctl_lock` 事务内执行。0x32 与 mic 控制 0x32 使用显式
+  类型区分，不按报文内容猜测。错误计数、短写判定与 `debug` 记录保持现有语义。
 
 ### 行为保持与迁移
 
@@ -74,6 +80,28 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
   2. 一次性抽出 `BtStreamPipeline`（mode/窗口/队列/codec/`audio_seq`/降级标志一起搬）；
   3. 迁移 tests/tools 到公开 interface，保留真实线程的线序/并发集成测试；
   4. 更新文档与 ADR。
+
+## 实现状态与迁移结果
+
+- 迁移第 0–3 步已完成，第 4 步随本版本文档同步完成：`BtStreamPipeline` 位于
+  `ds5/btstream.py`，`BridgeBackend` 保留 transport 层，`stream_step()` 提供不依赖
+  线程的确定性单步驱动；流报告纯函数在 `ds5/hidproto.py`；测试与工具已迁移到公开
+  interface，保留真实线程的线序/并发集成测试。
+- 公开 interface：`observe_block`/`reserve`/`prepare_write`/`render`/
+  `on_write_failure`/`record_send`/`record_stream_error`/`record_iso_out_error`/
+  `record_iso_out_drop`/`record_bt_write_error`/`clear`/`metrics`/`snapshot`/
+  `close`。`restore()`/`enqueue_opus()`/`enqueue_haptic()` 是确定性测试/工具
+  seam，生产路径不使用；生产入队由 `observe_block` 驱动 codec 完成。
+- 验证：新增确定性蓝牙流 golden 23 项（`tests/test_bt_stream_golden.py`）、
+  pipeline 公开接口测试（`tests/test_btstream.py`）与真实 Opus encoder 复用测试
+  （`tests/test_btcodec.py`）；完整测试 1151 项通过、4 项跳过。
+- 基线：`tools/baseline_measure.py --section stream` 使用 fake clock/codec/writer
+  驱动 `FULL`/`HAPTICS`/`IDLE` 场景，输出确定性 `reports`（0x36 398 B、0x32
+  142 B）、`mode_transitions`（`idle->full->haptics->idle`）、`queue_counts`、
+  `codecs`、`counters` 与 `opus_version`（本机记录为 `libopus 1.6.1`）；仅
+  `info.wall_time_ms` 为信息字段，不参与对比。
+- #11/#12/#13 行为由 golden 锁定，仍为 known-current，未在本轮修复；ADR 状态保持
+  Proposed，等待评审。
 
 ## 候选方案（未采用）
 
@@ -103,13 +131,17 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
 ## 风险与未验证项
 
 - 回退事务与锁层级复杂，需并发测试才能真正证明无死锁/错序。
-- `StreamReport` 纯函数化牵动多个测试与 `tools/ds5_benchmark.py`，迁移范围较大。
+- 流报告纯函数化（`stream_report`/`haptics_only_report`）牵动多个测试与
+  `tools/ds5_benchmark.py`，迁移范围较大；已完成迁移。
 - golden 受 libopus 版本/浮点差异影响，需记录版本并区分 fake codec 与真实编码层。
 - #13 竞态在纯重构中保留，需显式标注避免被误认为已修复。
 
 ## 参考
 
-- `ds5/bridge.py`、`ds5/btcodec.py`、`ds5/hidproto.py`、`ds5/btmic.py`
+- `ds5/bridge.py`、`ds5/btstream.py`、`ds5/btcodec.py`、`ds5/hidproto.py`、
+  `ds5/btmic.py`
+- `tests/test_bt_stream_golden.py`、`tests/test_btstream.py`、`tests/test_btcodec.py`、
+  `tests/test_baseline_measure.py`
 - `tests/test_bridge.py`、`tests/test_hidproto.py`、`tests/test_latency_scenarios.py`、
   `tests/test_performance_boundaries.py`、`tests/test_behavior_boundaries.py`
 - `tools/baseline_measure.py`、`tools/ds5_benchmark.py`

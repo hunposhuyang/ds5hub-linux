@@ -67,9 +67,9 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
 
 ## 迁移与回退
 
-先作为独立模块与测试实现；在 `BtStreamPipeline` 的 codec 注入点通过配置开关选择
-新旧 downsampler（见 ADR-0005），默认短暂保持旧实现，实机验证通过后切换默认并保留
-开关回退；旧 golden 输出保留用于对比。
+先作为独立模块与测试实现；`BtStreamPipeline` 已提供 `downsampler` 构造注入点，后续
+通过配置开关在其中选择新旧 downsampler（见 ADR-0005），默认短暂保持旧实现，实机
+验证通过后切换默认并保留开关回退；旧 golden 输出保留用于对比。
 
 ## 风险与未验证项
 
@@ -80,7 +80,8 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
 
 ## 参考
 
-- `ds5/btcodec.py` `HapticDownsampler`、`ds5/hidproto.py` `StreamReport`
+- `ds5/btcodec.py` `HapticDownsampler`、`ds5/btstream.py` `BtStreamPipeline`、
+  `ds5/hidproto.py` `stream_report`/`haptics_only_report`
 - `tools/baseline_measure.py`
 - `docs/adr/0005-bt-stream-pipeline-boundary.md`
 - 社区协议资料：DualSense BT `0x32`/`0x36` 触觉 3 kHz 8-bit 立体声 32 帧
