@@ -30,6 +30,18 @@ DS5Hub Linux 自身源码以 MIT 许可证发布，版权行与全文见根目�
   Opus 参数、USB/IP 与 DualSense 描述符等），**未复制其源代码**。
 - 上游许可见其仓库 `LICENSE`。
 
+### DualShock Calibration GUI / dualshock-tools（MIT，仅协议与思路参考）
+
+- 项目：DualShock Calibration GUI — https://github.com/dualshock-tools/dualshock-tools.github.io
+- 版权：Copyright (c) 2024 the_al
+- 许可：MIT；许可证全文见 `LICENSES/dualshock-tools-MIT.txt`。
+- 使用方式：`ds5/calibrate.py` 的 DualSense / DualSense Edge USB 特征报告校准协议、
+  NVS 写入保护流程、微调索引与安全门槛参考了该项目及其公开网页工具
+  [GamepadTester.cn PS 手柄校准](https://www.gamepadtester.cn/ps-controller-calibration/)
+  的行为与阈值；本项目以 Python 独立实现，并附带离线协议测试。
+- 校准功能仅适用于原装 DualSense / DualSense Edge 的 USB 有线连接；永久保存会覆盖
+  手柄原有校准数据，请在确认临时效果并满足电量等安全条件后再保存。
+
 ### PS5Haptics MIT 许可证全文
 
 ```text

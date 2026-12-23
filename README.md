@@ -10,7 +10,9 @@ Linux 下的 DualSense / DualSense Edge 控制面板与工具集：将蓝牙手�
 - **握把触觉**：监听系统默认输出的音频并合成握把振动；另提供本机事件触觉接口（`127.0.0.1:27832`，JSON 行协议，应用运行期间启用），与音频触觉叠加。
 - **扬声器 / 耳机**：切换手柄内置扬声器或 3.5 mm 耳机通路，调节音量与前置增益（0–7 硬件档位）。系统输出选为 DualSense 时手柄扬声器发声，选其他输出时静音。
 - **麦克风降噪**：高通 → 可选 RNNoise → 频谱降噪 → 噪声门。USB 直连时提供虚拟麦克风 `ds5-mic-dn`；蓝牙桥接时虚拟 USB 麦克风直接输出降噪后的音频。
-- **界面与诊断**：总览、扬声器、麦克风、配置页；检测依赖、驱动与权限并支持一键配置；可选托盘图标（关闭最小化到托盘，默认关闭）。
+- **界面与诊断**：总览、触觉、调试、扬声器、麦克风、配置页；检测依赖、驱动与权限并支持一键配置；可选托盘图标（关闭最小化到托盘，默认关闭）。
+- **触觉体验**：播放自己的游戏/音乐即可感受系统音频驱动的握把触觉，提供强度增益、低频力度、细节/纹理三个可测调节；另提供合成事件试听（明确标注为合成示意，仅用于调试事件协议，并非真实录音）。
+- **DS5 调试中心与摇杆校准**：实时输入测试（摇杆/扳机/按键/触摸板/IMU）、输出状态只读解码、链路遥测、原始报告录制与诊断包导出；USB 有线直连 DualSense / DualSense Edge 支持摇杆中心/外圈校准与 12 项微调（临时生效可撤销、写入保护检查、电量 ≥30% 才可永久保存、校准记录）。
 
 ## 环境要求
 
@@ -66,6 +68,7 @@ tools/install-source.sh   # 检测依赖、安装启动器/桌面入口（指向
 - 蓝牙配对由系统蓝牙设置完成，本应用不负责配对。
 - 手柄扬声器/耳机跟随系统输出：在系统设置中选择 DualSense 输出后发声，选其他输出时静音；界面「总览 → 切换输出」用于从 DualSense/虚拟麦克风默认输出切回其他输出。握把触觉由当前默认输出正在播放的音频生成。
 - 设置保存在 `~/.config/ds5hub-linux/config.json`（遵循 `XDG_CONFIG_HOME`）；从旧版 `dualsense-linux` 升级时会自动复制旧配置，旧启动器、桌面入口、图标与系统权限文件会在安装或重新配置系统权限时清理。
+- 摇杆校准与微调仅支持 **USB 有线直连**的原装 DualSense / DualSense Edge（蓝牙与蓝牙桥接虚拟设备不可用）。校准先写入内存临时生效，确认效果后再永久保存；永久保存会覆盖手柄原有校准数据（电量需 ≥30%，写入时不要拔线；DualSense Edge 保存后需拔掉 USB 等 10 秒再连接）。本机校准记录保存在 `~/.config/ds5hub-linux/calibration_history.json`。
 
 ## 开发
 
@@ -88,6 +91,7 @@ bash tools/build_release.sh     # 在 Ubuntu 22.04 基线一键构建 AppImage�
 
 - [PS5Haptics](https://github.com/QINYAN123/PS5Haptics)：Copyright (c) 2026 轻言black (GitHub: QINYAN123)，MIT 许可。`ds5/dsp.py` 派生自其 `haptic_dsp.py`，感谢其音频触觉 DSP 工作。
 - [DS5-USBIP](https://github.com/rhoquinn8217/DS5-USBIP)：Copyright (C) 2026 Ciprian Teodor Misaila，fork additions Copyright (C) 2026 rhoquinn8217，GPL-3.0-or-later。本项目仅参考其协议、参数与思路（如 `0x36` 音频流、45 kHz reservoir、Opus 参数、USB/IP 与 DualSense 描述符等），未复制源代码。
+- [DualShock Calibration GUI / dualshock-tools](https://github.com/dualshock-tools/dualshock-tools.github.io)：Copyright (c) 2024 the_al，MIT 许可；摇杆校准协议、写入保护与微调流程参考该项目及 [GamepadTester.cn](https://www.gamepadtester.cn/ps-controller-calibration/) 的公开实现行为，许可证见 `LICENSES/dualshock-tools-MIT.txt`。
 
 ## 路线图
 
