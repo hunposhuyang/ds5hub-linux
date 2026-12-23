@@ -304,10 +304,10 @@ class _BlockingReadBt(_FakeBt):
         return None
 
 
-def _new_bridge_backend(testcase: unittest.TestCase, bt=None) -> BridgeBackend:
+def _new_bridge_backend(testcase: unittest.TestCase, bt=None, **kwargs) -> BridgeBackend:
     bt = bt if bt is not None else _FakeBt()
     try:
-        backend = BridgeBackend(bt)
+        backend = BridgeBackend(bt, **kwargs)
     except RuntimeError as exc:
         if 'libopus' in str(exc).lower():
             testcase.skipTest(str(exc))
@@ -1186,16 +1186,14 @@ class QueueBufferBoundaryTests(unittest.TestCase):
         for frame in frames:
             backend.submit_iso_out(frame)
         self.assertEqual(len(backend.iso_out_queue), limit)
-        self.assertEqual(backend.iso_out_drops, 3)
+        self.assertEqual(
+            backend.pipeline.metrics()['iso_out_drops'], 3)
         self.assertEqual(list(backend.iso_out_queue), frames[3:])
         # Draining preserves FIFO order of the surviving items.
         popped = [backend.iso_out_queue.popleft() for _ in range(limit)]
         self.assertEqual(popped, frames[3:])
 
     def test_bridge_backend_downstream_pending_queues_and_limits(self):
-        backend = _new_bridge_backend(self)
-        original_reservoir = backend.reservoir
-
         class FakeReservoir:
             def feed(self, left, right):
                 return [bytes([0x40, i]) + bytes(198) for i in range(10)]
@@ -1204,43 +1202,48 @@ class QueueBufferBoundaryTests(unittest.TestCase):
             def feed(self, left, right):
                 return [bytes([0x80, i]) + bytes(62) for i in range(10)]
 
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
-        self.addCleanup(original_reservoir.close)
+        backend = _new_bridge_backend(
+            self, reservoir=FakeReservoir(), downsampler=FakeDownsampler())
         frames = np.full((48, 4), 1000, dtype=np.int16).tobytes()
         backend.on_iso_out(frames)
-        limit = backend.MAX_PENDING_PACKETS
+        snapshot = backend.pipeline.snapshot()
+        metrics = backend.pipeline.metrics()
+        limit = backend.pipeline.MAX_PENDING_PACKETS
         self.assertEqual(limit, 3)
-        self.assertEqual(len(backend.opus_pending), limit)
-        self.assertEqual(len(backend.haptic_pending), limit)
-        self.assertEqual(backend.opus_drops, 10 - limit)
-        self.assertEqual(backend.haptic_drops, 10 - limit)
+        self.assertEqual(len(snapshot['opus_pending']), limit)
+        self.assertEqual(len(snapshot['haptic_pending']), limit)
+        self.assertEqual(metrics['opus_drops'], 10 - limit)
+        self.assertEqual(metrics['haptic_drops'], 10 - limit)
         self.assertEqual(
-            list(backend.opus_pending),
+            snapshot['opus_pending'],
             [bytes([0x40, i]) + bytes(198) for i in range(10 - limit, 10)])
         self.assertEqual(
-            list(backend.haptic_pending),
+            snapshot['haptic_pending'],
             [bytes([0x80, i]) + bytes(62) for i in range(10 - limit, 10)])
-        self.assertTrue(math.isfinite(backend.spk_peak))
-        self.assertTrue(math.isfinite(backend.hap_in_peak))
-        self.assertLessEqual(backend.spk_peak, 1.0)
-        self.assertLessEqual(backend.hap_in_peak, 1.0)
+        self.assertTrue(math.isfinite(snapshot['spk_peak']))
+        self.assertTrue(math.isfinite(snapshot['hap_in_peak']))
+        self.assertLessEqual(snapshot['spk_peak'], 1.0)
+        self.assertLessEqual(snapshot['hap_in_peak'], 1.0)
 
     def test_bridge_backend_on_iso_out_abnormal_lengths(self):
         backend = _new_bridge_backend(self)
         backend.on_iso_out(b'')
         backend.on_iso_out(b'\x00\x00')
         backend.on_iso_out(b'\x00\x00\x00\x00')
-        self.assertEqual(backend.iso_out_errors, 0)
-        self.assertEqual(len(backend.opus_pending), 0)
-        self.assertEqual(len(backend.haptic_pending), 0)
+        metrics = backend.pipeline.metrics()
+        snapshot = backend.pipeline.snapshot()
+        self.assertEqual(metrics['iso_out_errors'], 0)
+        self.assertEqual(len(snapshot['opus_pending']), 0)
+        self.assertEqual(len(snapshot['haptic_pending']), 0)
         # 10 bytes = 5 int16 = one truncated 4-int16 frame; trailing sample is
         # dropped without error.
         backend.on_iso_out(bytes(10))
-        self.assertEqual(backend.iso_out_errors, 0)
+        self.assertEqual(
+            backend.pipeline.metrics()['iso_out_errors'], 0)
         # Odd byte counts cannot be viewed as int16 and are recorded as errors.
         backend.on_iso_out(b'\x00\x01\x02')
-        self.assertEqual(backend.iso_out_errors, 1)
+        self.assertEqual(
+            backend.pipeline.metrics()['iso_out_errors'], 1)
         self.assertTrue(backend.stop.is_set())
         self.assertIsNotNone(backend.error)
         self.assertIn('iso out', backend.error)
@@ -2042,9 +2045,6 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             reservoir.close()
 
     def test_on_iso_out_queue_pressure_budget(self):
-        backend = _new_bridge_backend(self)
-        original_reservoir = backend.reservoir
-        self.addCleanup(original_reservoir.close)
         opus_packets = [bytes([0x40, i]) + bytes(198) for i in range(2)]
         haptic_packets = [bytes([0x80, i]) + bytes(62) for i in range(2)]
 
@@ -2056,8 +2056,8 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             def feed(self, left, right):
                 return haptic_packets
 
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
+        backend = _new_bridge_backend(
+            self, reservoir=FakeReservoir(), downsampler=FakeDownsampler())
         frames = np.full((48, 4), 500, dtype=np.int16).tobytes()
         calls = 500
         start = time.perf_counter()
@@ -2065,16 +2065,18 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             backend.on_iso_out(frames)
         elapsed = time.perf_counter() - start
         generated = calls * 2
-        limit = backend.MAX_PENDING_PACKETS
-        self.assertEqual(len(backend.opus_pending), limit)
-        self.assertEqual(len(backend.haptic_pending), limit)
-        self.assertEqual(backend.opus_drops, generated - limit)
-        self.assertEqual(backend.haptic_drops, generated - limit)
-        self.assertTrue(math.isfinite(backend.spk_peak))
-        self.assertTrue(math.isfinite(backend.hap_in_peak))
+        snapshot = backend.pipeline.snapshot()
+        metrics = backend.pipeline.metrics()
+        limit = backend.pipeline.MAX_PENDING_PACKETS
+        self.assertEqual(len(snapshot['opus_pending']), limit)
+        self.assertEqual(len(snapshot['haptic_pending']), limit)
+        self.assertEqual(metrics['opus_drops'], generated - limit)
+        self.assertEqual(metrics['haptic_drops'], generated - limit)
+        self.assertTrue(math.isfinite(snapshot['spk_peak']))
+        self.assertTrue(math.isfinite(snapshot['hap_in_peak']))
         _emit_metric('on_iso_out_queue_pressure', elapsed_s=elapsed,
                      calls=calls, max_pending=limit,
-                     drops=backend.opus_drops)
+                     drops=metrics['opus_drops'])
         self.assertLessEqual(elapsed, _limit(2.0, 0.8))
 
 
@@ -2343,9 +2345,9 @@ class LifecycleConcurrencyTests(unittest.TestCase):
                 backend.iso_out_queue.append(b'x' * 16)
             for _ in range(backend.HID_IN_QUEUE_MAX):
                 backend.hid_in_queue.append(b'y' * 64)
-            for _ in range(backend.MAX_PENDING_PACKETS):
-                backend.opus_pending.append(b'o' * 200)
-                backend.haptic_pending.append(b'h' * 64)
+        for _ in range(backend.MAX_PENDING_PACKETS):
+            backend.pipeline.enqueue_opus(b'o' * 200)
+            backend.pipeline.enqueue_haptic(b'h' * 64)
         t0 = time.monotonic()
         try:
             backend.stop_all()
@@ -2356,8 +2358,9 @@ class LifecycleConcurrencyTests(unittest.TestCase):
                                 for thread in backend.threads))
             self.assertFalse(backend._resources_closed)
             self.assertFalse(backend.iso_out_queue)
-            self.assertFalse(backend.opus_pending)
-            self.assertFalse(backend.haptic_pending)
+            state = backend.pipeline.snapshot()
+            self.assertFalse(state['opus_pending'])
+            self.assertFalse(state['haptic_pending'])
             self.assertFalse(backend.hid_in_queue)
         finally:
             bt.release.set()

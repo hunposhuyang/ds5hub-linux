@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 
 from ds5 import bridge as bridge_module  # noqa: E402
 from ds5.bridge import Bridge, BridgeBackend  # noqa: E402
+from ds5.btcodec import SpeakerReservoir  # noqa: E402
 from ds5.usbip import vhci as vhci_module  # noqa: E402
 
 
@@ -1153,7 +1154,8 @@ class BridgeHealthTests(unittest.TestCase):
         backend = BridgeBackend(FakeBtDev())
         backend._record_loop_error('stream', RuntimeError('boom'),
                                    'stream_errors')
-        self.assertEqual(backend.stream_errors, 1)
+        self.assertEqual(
+            backend.pipeline.metrics()['stream_errors'], 1)
         self.assertTrue(backend.stop.is_set())
         self.assertIn('stream', backend.error or '')
         self.assertIn('boom', backend.error or '')
@@ -1182,7 +1184,8 @@ class BridgeDeferredCleanupTests(unittest.TestCase):
                 self.event.set()
 
         bt = BlockingBt()
-        backend = BridgeBackend(bt)
+        speaker = SpeakerReservoir()
+        backend = BridgeBackend(bt, reservoir=speaker)
         backend.THREAD_JOIN_TIMEOUT = 0.05
         tracker = SignalingResource()
         decoder = SignalingResource()
@@ -1212,7 +1215,7 @@ class BridgeDeferredCleanupTests(unittest.TestCase):
             self.assertEqual(tracker.closed, 1)
             self.assertEqual(decoder.closed, 1)
             self.assertTrue(backend._resources_closed)
-            self.assertTrue(backend.reservoir._closed)
+            self.assertTrue(speaker._closed)
             self.assertEqual(backend.threads, [])
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and backend._reaper is not None:

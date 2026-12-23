@@ -194,6 +194,39 @@ class TestBtCodec(unittest.TestCase):
         self.assertEqual(len(zero_payloads), 9)
         self.assertTrue(all(p == bytes(64) for p in zero_payloads))
 
+    def test_speaker_reservoir_feed_reset_feed_reuses_real_opus_encoder(self):
+        # ADR-0005 safety net: reset() drops resampler/ring history only; the
+        # live Opus encoder instance must survive feed -> reset -> feed.
+        encoder = bc.OpusEncoder()
+        reservoir = bc.SpeakerReservoir(encoder=encoder)
+        decoder = bc.OpusDecoder()
+        left = _tone(1000.0, 512 / 48000.0, amp=0.4)
+        right = _tone(1000.0, 512 / 48000.0, amp=0.3, phase=0.2)
+        try:
+            first = reservoir.feed(left, right)
+            self.assertEqual(len(first), 1)
+            self.assertIs(reservoir._encoder, encoder)
+            self.assertFalse(encoder._closed)
+
+            reservoir.reset()
+            self.assertIs(reservoir._encoder, encoder)
+            self.assertFalse(encoder._closed)
+
+            second = reservoir.feed(left, right)
+            self.assertEqual(len(second), 1)
+            self.assertIs(reservoir._encoder, encoder)
+            self.assertFalse(encoder._closed)
+            self.assertEqual(len(second[0]), bc.OPUS_PAYLOAD_BYTES)
+
+            out = decoder.decode(second[0])
+            self.assertEqual(out.shape, (2, bc.OPUS_FRAME_SAMPLES))
+            self.assertTrue(np.all(np.isfinite(out)))
+            self.assertGreater(float(np.max(np.abs(out))), 0.0)
+        finally:
+            reservoir.close()
+            decoder.close()
+            encoder.close()
+
     def test_speaker_reservoir_cadence_and_roundtrip_snr(self):
         left = _tone(1000.0, 1.0, amp=0.5)
         right = _tone(1000.0, 1.0, amp=0.4, phase=0.3)

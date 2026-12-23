@@ -17,8 +17,22 @@ if str(ROOT) not in sys.path:
 from ds5 import bridge as bridge_mod  # noqa: E402
 from ds5 import hidproto  # noqa: E402
 from ds5.bridge import BridgeBackend, MIC_INPUT_GAIN  # noqa: E402
+from ds5.btcodec import HapticDownsampler, SpeakerReservoir  # noqa: E402
+from ds5.btstream import BtStreamPipeline  # noqa: E402
 from ds5.usbip import protocol as proto  # noqa: E402
 from ds5.usbip.server import UsbipServer  # noqa: E402
+
+
+def _metrics(backend):
+    return backend.pipeline.metrics()
+
+
+def _snapshot(backend):
+    return backend.pipeline.snapshot()
+
+
+def _restore(backend, **fields):
+    backend.pipeline.restore(**fields)
 
 FEATS = {
     0x05: bytes.fromhex('05feff0000f2ff91226bddaf2251dd85225fdd1c021c020f0000000000000000000000000000000000000000'),
@@ -291,15 +305,16 @@ class BridgeTest(unittest.TestCase):
                                    np.array(right, copy=True)))
                 return []
 
-        backend = BridgeBackend(self.bt)
+        reservoir = CaptureReservoir()
+        backend = BridgeBackend(self.bt, reservoir=reservoir)
+        self.addCleanup(backend.close)
         backend._speaker_gain = varying_gain
-        backend.reservoir = CaptureReservoir()
         frames = np.zeros((8, 4), np.int16)
         frames[:, 0] = 10000
         frames[:, 1] = 10000
         backend.on_iso_out(frames.tobytes())
         self.assertEqual(len(calls), 1)
-        left, right = backend.reservoir.calls[-1]
+        left, right = reservoir.calls[-1]
         self.assertEqual(int(np.max(np.abs(left))), 10000)
         self.assertEqual(int(np.max(np.abs(right))), 10000)
 
@@ -312,29 +327,31 @@ class BridgeTest(unittest.TestCase):
                 self.calls.append((np.array(left, copy=True), np.array(right, copy=True)))
                 return []
 
-        self.backend.reservoir = CaptureReservoir()
+        reservoir = CaptureReservoir()
+        backend = BridgeBackend(self.bt, reservoir=reservoir)
+        self.addCleanup(backend.close)
         frames = np.zeros((480, 4), np.int16)
         frames[:, 0] = 10000
         frames[:, 1] = -10000
         frames[:, 2] = 500
         frames[:, 3] = -500
 
-        self.backend.on_iso_out(frames.tobytes())
-        left, right = self.backend.reservoir.calls[-1]
+        backend.on_iso_out(frames.tobytes())
+        left, right = reservoir.calls[-1]
         self.assertEqual(int(np.max(np.abs(left))), 10000)
 
-        self.backend.on_audio_control(2, 1, 0, 1)  # mute
-        self.assertEqual(self.backend.get_audio_control(2, 1, 0), 1)
-        self.backend.on_iso_out(frames.tobytes())
-        left, right = self.backend.reservoir.calls[-1]
+        backend.on_audio_control(2, 1, 0, 1)  # mute
+        self.assertEqual(backend.get_audio_control(2, 1, 0), 1)
+        backend.on_iso_out(frames.tobytes())
+        left, right = reservoir.calls[-1]
         self.assertEqual(int(np.max(np.abs(left))), 0)
         self.assertEqual(int(np.max(np.abs(right))), 0)
 
-        self.backend.on_audio_control(2, 1, 0, 0)
-        self.backend.on_audio_control(2, 2, 0, -2560)  # -10 dB Q8.8
-        self.assertEqual(self.backend.get_audio_control(2, 2, 0), -2560)
-        self.backend.on_iso_out(frames.tobytes())
-        left, right = self.backend.reservoir.calls[-1]
+        backend.on_audio_control(2, 1, 0, 0)
+        backend.on_audio_control(2, 2, 0, -2560)  # -10 dB Q8.8
+        self.assertEqual(backend.get_audio_control(2, 2, 0), -2560)
+        backend.on_iso_out(frames.tobytes())
+        left, right = reservoir.calls[-1]
         peak = int(np.max(np.abs(left)))
         self.assertGreater(peak, 2500)
         self.assertLess(peak, 4000)
@@ -363,11 +380,13 @@ class BridgeTest(unittest.TestCase):
                             f'ISO OUT frame {i} was not processed')
         deadline = time.time() + 3
         while time.time() < deadline:
-            if self.backend.opus_count >= 5 and self.backend.haptic_count >= 5:
+            metrics = _metrics(self.backend)
+            if metrics['opus_count'] >= 5 and metrics['haptic_count'] >= 5:
                 break
             time.sleep(0.02)
-        self.assertGreaterEqual(self.backend.opus_count, 5)
-        self.assertGreaterEqual(self.backend.haptic_count, 5)
+        metrics = _metrics(self.backend)
+        self.assertGreaterEqual(metrics['opus_count'], 5)
+        self.assertGreaterEqual(metrics['haptic_count'], 5)
         with self.bt.lock:
             streams = [w for w in self.bt.writes if len(w) == 398 and w[0] == 0x36]
         self.assertTrue(streams)
@@ -504,7 +523,7 @@ class BridgeLatencyTests(unittest.TestCase):
             self.assertTrue(backend.entered.wait(1.0))
             for frame in frames[1:]:
                 backend.submit_iso_out(frame)
-            self.assertEqual(backend.iso_out_drops, 2)
+            self.assertEqual(_metrics(backend)['iso_out_drops'], 2)
             self.assertEqual(len(backend.iso_out_queue), limit)
             backend.release.set()
             deadline = time.monotonic() + 1.0
@@ -578,8 +597,6 @@ class BridgeLatencyTests(unittest.TestCase):
             backend.stop_all()
 
     def test_downstream_queues_are_bounded_and_count_drops(self):
-        backend = BridgeBackend(FakeBt())
-
         class FakeReservoir:
             def feed(self, left, right):
                 return [bytes([0x40, i]) + bytes(198) for i in range(10)]
@@ -588,21 +605,23 @@ class BridgeLatencyTests(unittest.TestCase):
             def feed(self, left, right):
                 return [bytes([0x80, i]) + bytes(62) for i in range(10)]
 
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
+        backend = BridgeBackend(
+            FakeBt(), reservoir=FakeReservoir(),
+            downsampler=FakeDownsampler())
         frames = np.full((48, 4), 1000, dtype=np.int16)
         backend.on_iso_out(frames.tobytes())
         limit = backend.MAX_PENDING_PACKETS
+        state = _snapshot(backend)
         self.assertLessEqual(limit, 3)
-        self.assertEqual(len(backend.opus_pending), limit)
-        self.assertEqual(len(backend.haptic_pending), limit)
-        self.assertEqual(backend.opus_drops, 10 - limit)
-        self.assertEqual(backend.haptic_drops, 10 - limit)
+        self.assertEqual(len(state['opus_pending']), limit)
+        self.assertEqual(len(state['haptic_pending']), limit)
+        self.assertEqual(state['opus_drops'], 10 - limit)
+        self.assertEqual(state['haptic_drops'], 10 - limit)
         self.assertEqual(
-            list(backend.opus_pending),
+            state['opus_pending'],
             [bytes([0x40, i]) + bytes(198) for i in range(10 - limit, 10)])
         self.assertEqual(
-            list(backend.haptic_pending),
+            state['haptic_pending'],
             [bytes([0x80, i]) + bytes(62) for i in range(10 - limit, 10)])
 
     def test_stream_loop_realigns_after_blocking_write(self):
@@ -640,9 +659,8 @@ class BridgeLatencyTests(unittest.TestCase):
 
         bt = TimedBt()
         backend = BridgeBackend(bt)
-        with backend.lock:
-            for i in range(3):
-                backend.opus_pending.append(bytes([i]) * 200)
+        for i in range(3):
+            backend.pipeline.enqueue_opus(bytes([i]) * 200)
         with mock.patch.object(bridge_mod, 'time', TimeProxy()):
             backend.start()
             try:
@@ -656,16 +674,14 @@ class BridgeLatencyTests(unittest.TestCase):
                 backend.stop_all()
 
     def test_on_iso_out_feed_error_marks_unhealthy_and_counts(self):
-        backend = BridgeBackend(FakeBt())
-
         class BadReservoir:
             def feed(self, left, right):
                 raise RuntimeError('reservoir boom')
 
-        backend.reservoir = BadReservoir()
+        backend = BridgeBackend(FakeBt(), reservoir=BadReservoir())
         frames = np.zeros((4, 4), np.int16)
         backend.on_iso_out(frames.tobytes())
-        self.assertEqual(backend.iso_out_errors, 1)
+        self.assertEqual(_metrics(backend)['iso_out_errors'], 1)
         self.assertTrue(backend.stop.is_set())
         self.assertIn('reservoir boom', backend.error or '')
         backend.stop_all()
@@ -679,7 +695,7 @@ class BridgeLatencyTests(unittest.TestCase):
             while time.monotonic() < deadline and not backend.stop.is_set():
                 time.sleep(0.005)
             self.assertTrue(backend.stop.is_set())
-            self.assertGreaterEqual(backend.iso_out_errors, 1)
+            self.assertGreaterEqual(_metrics(backend)['iso_out_errors'], 1)
             self.assertTrue(backend.error)
         finally:
             backend.stop_all()
@@ -710,22 +726,20 @@ class BridgeLatencyTests(unittest.TestCase):
             backend.stop_all()
 
     def test_stream_loop_unexpected_exception_marks_unhealthy(self):
-        backend = BridgeBackend(FakeBt())
-        with backend.lock:
-            backend.opus_pending.append(b'x' * 200)
-
         class BadStream:
             def build(self, **kwargs):
                 raise RuntimeError('stream boom')
 
-        backend.stream = BadStream()
+        pipeline = BtStreamPipeline(stream_builder=BadStream().build)
+        backend = BridgeBackend(FakeBt(), pipeline=pipeline)
+        backend.pipeline.enqueue_opus(b'x' * 200)
         backend.start()
         try:
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and not backend.stop.is_set():
                 time.sleep(0.005)
             self.assertTrue(backend.stop.is_set())
-            self.assertGreaterEqual(backend.stream_errors, 1)
+            self.assertGreaterEqual(_metrics(backend)['stream_errors'], 1)
             self.assertIn('stream boom', backend.error or '')
         finally:
             backend.stop_all()
@@ -1074,9 +1088,8 @@ class BridgeMicTest(unittest.TestCase):
         usb_out = bytearray(63)
         usb_out[0] = 0x02
         backend.on_hid_out(bytes(usb_out))
-        with backend.lock:
-            backend.opus_pending.append(b'x' * 200)
-            backend.haptic_pending.append(b'y' * 64)
+        backend.pipeline.enqueue_opus(b'x' * 200)
+        backend.pipeline.enqueue_haptic(b'y' * 64)
         backend.stop_all()
         backend.stop_all()  # idempotent / safe
         with bt.lock:
@@ -1089,9 +1102,9 @@ class BridgeMicTest(unittest.TestCase):
         self.assertEqual(bytes(trigger_off[-1][13:24]), bytes([0x05] + [0] * 10))
         self.assertEqual(bytes(trigger_off[-1][24:35]), bytes([0x05] + [0] * 10))
         self.assertFalse(backend.mic_enabled)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [])
-            self.assertEqual(list(backend.haptic_pending), [])
+        state = _snapshot(backend)
+        self.assertEqual(state['opus_pending'], [])
+        self.assertEqual(state['haptic_pending'], [])
 
     def test_rx_error_sets_error_and_stop(self):
         bt = FakeBt()
@@ -1253,8 +1266,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             # Queue a stream packet while the mic control write is pending:
             # the stream loop must block on ioctl_lock until the control
             # report (and unmute) are written, then carry the new mic flag.
-            with backend.lock:
-                backend.opus_pending.append(b'x' * 200)
+            backend.pipeline.enqueue_opus(b'x' * 200)
             # Old code wrote a stream packet carrying the new mic flag while
             # the control report was still pending; fixed code blocks the
             # stream loop on ioctl_lock until the control report is written.
@@ -1320,7 +1332,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
                 bt = RaisingBt(exc)
                 backend = BridgeBackend(bt)
                 self.assertFalse(backend._bt_write(b'\x31' * 78))
-                self.assertEqual(backend.bt_write_errors, 1)
+                self.assertEqual(_metrics(backend)['bt_write_errors'], 1)
                 self.assertIn(label, backend.bt_write_error or '')
                 self.assertIn(label, backend.error or '')
 
@@ -1330,7 +1342,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         dev.fd = None
         backend = BridgeBackend(dev)
         self.assertFalse(backend._bt_write(b'\x31' * 78))
-        self.assertEqual(backend.bt_write_errors, 1)
+        self.assertEqual(_metrics(backend)['bt_write_errors'], 1)
         self.assertIn('TypeError', backend.bt_write_error or '')
         self.assertIn('TypeError', backend.error or '')
 
@@ -1343,16 +1355,16 @@ class BridgeBackendRegressionTests(unittest.TestCase):
 
         bt = FailStreamBt()
         backend = BridgeBackend(bt)
-        with backend.lock:
-            backend.opus_pending.append(b'x' * 200)
+        backend.pipeline.enqueue_opus(b'x' * 200)
         backend.start()
         try:
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and not backend.stop.is_set():
                 time.sleep(0.005)
             self.assertTrue(backend.stop.is_set())
-            self.assertGreaterEqual(backend.stream_errors, 1)
-            self.assertGreaterEqual(backend.bt_write_errors, 1)
+            metrics = _metrics(backend)
+            self.assertGreaterEqual(metrics['stream_errors'], 1)
+            self.assertGreaterEqual(metrics['bt_write_errors'], 1)
             self.assertIn('BT write gone', backend.bt_write_error or '')
             self.assertIn('BT write gone', backend.error or '')
         finally:
@@ -1366,7 +1378,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         usb_out = bytes([hidproto.USB_OUTPUT_ID]) + bytes(62)
         bad.on_hid_out(usb_out)
         self.assertTrue(bad.stop.is_set())
-        self.assertEqual(bad.bt_write_errors, 1)
+        self.assertEqual(_metrics(bad)['bt_write_errors'], 1)
         self.assertIn('link down', bad.error or '')
 
     def test_mic_status_exposes_stream_state_without_changing_active(self):
@@ -1404,15 +1416,14 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             def close(self):
                 self.closed += 1
 
-        backend = BridgeBackend(FakeBt())
         reservoir = Resource()
         denoise = Resource()
         downsampler = Resource()
         mic = Resource()
         mic.reset = lambda: None
-        backend.reservoir = reservoir
+        backend = BridgeBackend(
+            FakeBt(), reservoir=reservoir, downsampler=downsampler)
         backend.mic_denoise = denoise
-        backend.downsampler = downsampler
         backend.mic = mic
         backend.stop_all()
         backend.stop_all()
@@ -1422,18 +1433,20 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         self.assertEqual(downsampler.closed, 1)
         self.assertEqual(mic.closed, 1)
 
-        real = BridgeBackend(FakeBt())
+        from ds5.btcodec import SpeakerReservoir
+        speaker = SpeakerReservoir()
+        real = BridgeBackend(FakeBt(), reservoir=speaker)
         real.set_mic_controls(False, 0.5, -80.0, True)
         denoise_obj = real.mic_denoise
         rnnoise_obj = getattr(denoise_obj, '_rnnoise', None)
         self.assertIsNotNone(rnnoise_obj)
         real.stop_all()
-        self.assertTrue(real.reservoir._closed)
+        self.assertTrue(speaker._closed)
         self.assertIsNone(rnnoise_obj._state)
         self.assertFalse(rnnoise_obj.available)
         with self.assertRaises(RuntimeError):
-            real.reservoir.feed(np.zeros(4, dtype=np.float32),
-                                np.zeros(4, dtype=np.float32))
+            speaker.feed(np.zeros(4, dtype=np.float32),
+                         np.zeros(4, dtype=np.float32))
 
     def test_stop_all_defers_native_close_while_thread_alive(self):
         class BlockingBt(FakeBt):
@@ -1454,8 +1467,10 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             def close(self):
                 self.closed += 1
 
+        from ds5.btcodec import SpeakerReservoir
         bt = BlockingBt()
-        backend = BridgeBackend(bt)
+        speaker = SpeakerReservoir()
+        backend = BridgeBackend(bt, reservoir=speaker)
         backend.THREAD_JOIN_TIMEOUT = 0.05
         decoder = FakeDecoder()
         backend.mic._decoder = decoder
@@ -1467,7 +1482,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             self.assertEqual(decoder.closed, 0)
             self.assertIs(backend.mic._decoder, decoder)
             self.assertFalse(backend._resources_closed)
-            self.assertFalse(getattr(backend.reservoir, '_closed', False))
+            self.assertFalse(speaker._closed)
             bt.release.set()
             deadline = time.monotonic() + 2.0
             while (time.monotonic() < deadline
@@ -1477,7 +1492,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             self.assertEqual(backend.threads, [])
             self.assertEqual(decoder.closed, 1)
             self.assertTrue(backend._resources_closed)
-            self.assertTrue(backend.reservoir._closed)
+            self.assertTrue(speaker._closed)
             backend.stop_all()
             backend.close()
             self.assertEqual(decoder.closed, 1)
@@ -1497,8 +1512,10 @@ class BridgeBackendRegressionTests(unittest.TestCase):
                 self.release.wait(2.0)
                 return None
 
+        from ds5.btcodec import SpeakerReservoir
         bt = BlockingBt()
-        backend = BridgeBackend(bt)
+        speaker = SpeakerReservoir()
+        backend = BridgeBackend(bt, reservoir=speaker)
         backend.THREAD_JOIN_TIMEOUT = 0.05
         denoise = _SignalingResource()
         decoder = _SignalingResource()
@@ -1514,7 +1531,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             self.assertEqual(denoise.closed, 0)
             self.assertEqual(decoder.closed, 0)
             self.assertFalse(backend._resources_closed)
-            self.assertFalse(backend.reservoir._closed)
+            self.assertFalse(speaker._closed)
             reaper = backend._reaper
             self.assertIsNotNone(reaper)
             self.assertTrue(reaper.daemon)
@@ -1530,7 +1547,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             self.assertEqual(denoise.closed, 1)
             self.assertEqual(decoder.closed, 1)
             self.assertTrue(backend._resources_closed)
-            self.assertTrue(backend.reservoir._closed)
+            self.assertTrue(speaker._closed)
             self.assertEqual(backend.threads, [])
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and backend._reaper is not None:
@@ -1601,7 +1618,9 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         self.assertIsNone(denoise._rnnoise)
 
     def test_repeated_stop_all_and_close_are_idempotent_for_real_resources(self):
-        backend = BridgeBackend(FakeBt())
+        from ds5.btcodec import SpeakerReservoir
+        speaker = SpeakerReservoir()
+        backend = BridgeBackend(FakeBt(), reservoir=speaker)
         backend.set_mic_controls(True, 0.6, -30.0, True)
         denoise = backend.mic_denoise
         rnnoise_obj = getattr(denoise, '_rnnoise', None)
@@ -1614,7 +1633,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         self.assertTrue(backend._resources_closed)
         self.assertIsNone(backend.mic._decoder)
         self.assertEqual(decoder.closed, 1)
-        self.assertTrue(backend.reservoir._closed)
+        self.assertTrue(speaker._closed)
         self.assertIsNone(denoise._rnnoise)
         if rnnoise_obj is not None:
             self.assertIsNone(getattr(rnnoise_obj, '_state', None))
@@ -1623,7 +1642,7 @@ class BridgeBackendRegressionTests(unittest.TestCase):
         backend.mic.reset()
         backend.mic.close()
         denoise.close()
-        backend.reservoir.close()
+        speaker.close()
         self.assertEqual(decoder.closed, 1)
         self.assertIsNone(backend.mic._decoder)
         with mock.patch('ds5.mic.RNNoiseDenoise',
@@ -1632,10 +1651,10 @@ class BridgeBackendRegressionTests(unittest.TestCase):
             denoise.set_rnnoise_enabled(True)
             ctor.assert_not_called()
         self.assertIsNone(denoise._rnnoise)
-        self.assertTrue(backend.reservoir._closed)
+        self.assertTrue(speaker._closed)
         with self.assertRaises(RuntimeError):
-            backend.reservoir.feed(np.zeros(4, dtype=np.float32),
-                                   np.zeros(4, dtype=np.float32))
+            speaker.feed(np.zeros(4, dtype=np.float32),
+                         np.zeros(4, dtype=np.float32))
 
     def test_on_hid_out_short_wrong_id_and_invalid_types_are_safe(self):
         bt = FakeBt()
@@ -1680,56 +1699,57 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             arr[:, 3] = tone
         return arr
 
-    @staticmethod
-    def _spy_codecs(backend):
-        class Spy:
-            def __init__(self, inner):
-                self.inner = inner
-                self.feeds = 0
-                self.resets = 0
-                self.closed = 0
+    class _Spy:
+        def __init__(self, inner):
+            self.inner = inner
+            self.feeds = 0
+            self.resets = 0
+            self.closed = 0
 
-            def feed(self, left, right):
-                self.feeds += 1
-                return self.inner.feed(left, right)
+        def feed(self, left, right):
+            self.feeds += 1
+            return self.inner.feed(left, right)
 
-            def reset(self):
-                self.resets += 1
-                return self.inner.reset()
+        def reset(self):
+            self.resets += 1
+            return self.inner.reset()
 
-            def close(self):
-                self.closed += 1
-                return self.inner.close()
+        def close(self):
+            self.closed += 1
+            return self.inner.close()
 
-        reservoir = Spy(backend.reservoir)
-        downsampler = Spy(backend.downsampler)
-        backend.reservoir = reservoir
-        backend.downsampler = downsampler
-        return reservoir, downsampler
+    def _new_spy_backend(self, bt=None):
+        reservoir = self._Spy(SpeakerReservoir())
+        downsampler = self._Spy(HapticDownsampler())
+        pipeline = BtStreamPipeline(
+            reservoir=reservoir, downsampler=downsampler)
+        backend = BridgeBackend(
+            bt if bt is not None else FakeBt(), pipeline=pipeline)
+        self.addCleanup(backend.stop_all)
+        return backend, reservoir, downsampler
 
     def test_silence_gate_idle_skips_codecs_and_resumes_on_signal(self):
-        backend = BridgeBackend(FakeBt())
-        self.addCleanup(backend.stop_all)
-        reservoir, downsampler = self._spy_codecs(backend)
+        backend, reservoir, downsampler = self._new_spy_backend()
         backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_FULL)
         feeds_before = (reservoir.feeds, downsampler.feeds)
         self.assertGreaterEqual(feeds_before[0], 1)
         self.assertGreaterEqual(feeds_before[1], 1)
 
         # Simulate the 300 ms hangover expiring, then feed silence.
-        backend._audio_active_until = time.monotonic() - 1.0
-        backend._speaker_active_until = time.monotonic() - 1.0
+        _restore(backend, audio_active_until=time.monotonic() - 1.0,
+                 speaker_active_until=time.monotonic() - 1.0)
         backend.on_iso_out(self._frames().tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
-        self.assertEqual(backend.stream_idle_transitions, 1)
+        metrics = _metrics(backend)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(metrics['stream_idle_transitions'], 1)
         self.assertEqual(reservoir.resets, 1)
         self.assertEqual(downsampler.resets, 1)
         self.assertEqual(
             (reservoir.feeds, downsampler.feeds), feeds_before)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [])
-            self.assertEqual(list(backend.haptic_pending), [])
+        self.assertEqual(_snapshot(backend)['opus_pending'], [])
+        self.assertEqual(_snapshot(backend)['haptic_pending'], [])
 
         # Further silent blocks stay idle without resetting repeatedly.
         backend.on_iso_out(self._frames().tobytes())
@@ -1738,49 +1758,51 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
 
         # The first non-silent block immediately wakes full streaming.
         backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_FULL)
         self.assertEqual(reservoir.feeds, feeds_before[0] + 1)
         self.assertEqual(downsampler.feeds, feeds_before[1] + 1)
 
     def test_haptics_only_threshold_and_resume_to_full(self):
-        backend = BridgeBackend(FakeBt())
-        self.addCleanup(backend.stop_all)
-        reservoir, downsampler = self._spy_codecs(backend)
+        backend, reservoir, downsampler = self._new_spy_backend()
         # Low-level samples at or below SILENCE_LEVEL do not count as active.
-        backend._stream_activity_started = True
-        backend._audio_active_until = time.monotonic() - 1.0
-        backend._speaker_active_until = time.monotonic() - 1.0
+        _restore(backend, activity_started=True,
+                 audio_active_until=time.monotonic() - 1.0,
+                 speaker_active_until=time.monotonic() - 1.0)
         quiet = self._frames(speaker=2, haptic=2)
         backend.on_iso_out(quiet.tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_IDLE)
 
         # Raw haptic peaks <= 255 cannot produce a non-zero S8 payload and
         # must not keep the stream active.
         low = self._frames(haptic=100)
         backend.on_iso_out(low.tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_IDLE)
 
         # Haptic-only signal enters haptics-only mode without speaker window
         # and skips the Opus reservoir entirely.
         backend.on_iso_out(self._frames(haptic=4000).tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_HAPTICS)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_HAPTICS)
         self.assertEqual(reservoir.feeds, 0)
         self.assertGreaterEqual(downsampler.feeds, 1)
 
         # Speaker signal immediately restores full mode and feeds both codecs.
         backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_FULL)
         self.assertEqual(reservoir.feeds, 1)
-        self.assertGreater(backend._speaker_active_until, time.monotonic())
+        self.assertGreater(_snapshot(backend)['speaker_active_until'],
+                           time.monotonic())
 
     def test_haptics_only_sends_142_byte_0x32_without_0x36(self):
         bt = FakeBt()
-        backend = BridgeBackend(bt)
-        self.addCleanup(backend.stop_all)
-        reservoir, downsampler = self._spy_codecs(backend)
-        backend._stream_activity_started = True
-        backend._speaker_active_until = time.monotonic() - 1.0
-        backend._audio_active_until = time.monotonic() + 1.0
+        backend, reservoir, downsampler = self._new_spy_backend(bt)
+        _restore(backend, activity_started=True,
+                 speaker_active_until=time.monotonic() - 1.0,
+                 audio_active_until=time.monotonic() + 1.0)
         backend.start()
         try:
             time.sleep(0.02)
@@ -1792,14 +1814,15 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                 time.sleep(0.006)
             deadline = time.monotonic() + 1.0
             while (time.monotonic() < deadline
-                   and backend.stream_packets_haptics_only < 2):
+                   and _metrics(backend)['stream_packets_haptics_only'] < 2):
                 time.sleep(0.005)
-            self.assertEqual(backend._stream_mode,
+            metrics = _metrics(backend)
+            self.assertEqual(metrics['mode'],
                              bridge_mod.STREAM_MODE_HAPTICS)
             self.assertGreaterEqual(
-                backend.stream_packets_haptics_only, 2)
-            self.assertEqual(backend.opus_discarded, 0)
-            self.assertEqual(backend.opus_count, 0)
+                metrics['stream_packets_haptics_only'], 2)
+            self.assertEqual(metrics['opus_discarded'], 0)
+            self.assertEqual(metrics['opus_count'], 0)
             self.assertEqual(reservoir.feeds, 0)
             self.assertGreaterEqual(downsampler.feeds, 10)
             with bt.lock:
@@ -1834,9 +1857,9 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
         bt = FakeBt()
         backend = BridgeBackend(bt)
         self.addCleanup(backend.stop_all)
-        backend._stream_activity_started = True
-        backend._audio_active_until = time.monotonic() - 1.0
-        backend._speaker_active_until = time.monotonic() - 1.0
+        _restore(backend, activity_started=True,
+                 audio_active_until=time.monotonic() - 1.0,
+                 speaker_active_until=time.monotonic() - 1.0)
         backend.start()
         try:
             time.sleep(0.02)
@@ -1844,7 +1867,8 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             time.sleep(0.02)
             self.assertTrue(backend.mic_enabled)
             backend.on_iso_out(self._frames().tobytes())
-            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+            self.assertEqual(_metrics(backend)['mode'],
+                             bridge_mod.STREAM_MODE_IDLE)
             time.sleep(0.03)
             with bt.lock:
                 bt.writes.clear()
@@ -1855,17 +1879,17 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                 [w for w in quiet if w and w[0] in (0x32, 0x36)],
                 'mic idle must not emit 0x36/0x32 audio stream packets')
 
-            backend._audio_active_until = time.monotonic() + 1.0
-            backend._speaker_active_until = time.monotonic() - 1.0
+            _restore(backend, audio_active_until=time.monotonic() + 1.0,
+                     speaker_active_until=time.monotonic() - 1.0)
             frames = self._frames(haptic=4000).tobytes()
             for _ in range(20):
                 backend.on_iso_out(frames)
                 time.sleep(0.006)
             deadline = time.monotonic() + 1.0
             while (time.monotonic() < deadline
-                   and backend.stream_packets_haptics_only < 2):
+                   and _metrics(backend)['stream_packets_haptics_only'] < 2):
                 time.sleep(0.005)
-            self.assertEqual(backend._stream_mode,
+            self.assertEqual(_metrics(backend)['mode'],
                              bridge_mod.STREAM_MODE_HAPTICS)
             with bt.lock:
                 writes = list(bt.writes)
@@ -1897,9 +1921,9 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
         bt = RejectHapticsOnlyBt()
         backend = BridgeBackend(bt)
         self.addCleanup(backend.stop_all)
-        backend._stream_activity_started = True
-        backend._speaker_active_until = time.monotonic() - 1.0
-        backend._audio_active_until = time.monotonic() + 1.0
+        _restore(backend, activity_started=True,
+                 speaker_active_until=time.monotonic() - 1.0,
+                 audio_active_until=time.monotonic() + 1.0)
         backend.start()
         try:
             frames = self._frames(haptic=4000).tobytes()
@@ -1908,15 +1932,16 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                 time.sleep(0.006)
             deadline = time.monotonic() + 1.0
             while (time.monotonic() < deadline
-                   and backend.stream_packets_full < 1):
+                   and _metrics(backend)['stream_packets_full'] < 1):
                 time.sleep(0.005)
             self.assertGreaterEqual(bt.rejected, 1)
-            self.assertEqual(backend.haptics_only_write_errors, 1)
-            self.assertFalse(backend._haptics_only_available)
-            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+            metrics = _metrics(backend)
+            self.assertEqual(metrics['haptics_only_write_errors'], 1)
+            self.assertFalse(metrics['haptics_only_available'])
+            self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
             self.assertFalse(backend.stop.is_set(),
                              '0x32 fallback must not kill the bridge')
-            self.assertGreaterEqual(backend.stream_packets_full, 1)
+            self.assertGreaterEqual(metrics['stream_packets_full'], 1)
             with bt.lock:
                 writes = list(bt.writes)
             self.assertTrue(
@@ -1931,9 +1956,9 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
         bt = FakeBt()
         backend = BridgeBackend(bt)
         self.addCleanup(backend.stop_all)
-        backend._stream_activity_started = True
-        backend._speaker_active_until = time.monotonic() - 1.0
-        backend._audio_active_until = time.monotonic() + 1.0
+        _restore(backend, activity_started=True,
+                 speaker_active_until=time.monotonic() - 1.0,
+                 audio_active_until=time.monotonic() + 1.0)
         backend.start()
         frames = self._frames(haptic=4000).tobytes()
         for _ in range(12):
@@ -1941,9 +1966,10 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             time.sleep(0.006)
         deadline = time.monotonic() + 1.0
         while (time.monotonic() < deadline
-               and backend.stream_packets_haptics_only < 1):
+               and _metrics(backend)['stream_packets_haptics_only'] < 1):
             time.sleep(0.005)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_HAPTICS)
+        self.assertEqual(_metrics(backend)['mode'],
+                         bridge_mod.STREAM_MODE_HAPTICS)
         backend.stop_all()
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and backend.threads:
@@ -1980,15 +2006,17 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                            for w in bt.writes):
                         break
                 time.sleep(0.005)
-            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-            self.assertGreaterEqual(backend.stream_packets_full, 1)
+            self.assertEqual(_metrics(backend)['mode'],
+                             bridge_mod.STREAM_MODE_FULL)
+            self.assertGreaterEqual(_metrics(backend)['stream_packets_full'], 1)
 
             # Expire both windows; a silent block transitions to idle and
             # clears queued packets, after which the stream goes quiet.
-            backend._audio_active_until = time.monotonic() - 1.0
-            backend._speaker_active_until = time.monotonic() - 1.0
+            _restore(backend, audio_active_until=time.monotonic() - 1.0,
+                     speaker_active_until=time.monotonic() - 1.0)
             backend.on_iso_out(self._frames().tobytes())
-            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
+            self.assertEqual(_metrics(backend)['mode'],
+                             bridge_mod.STREAM_MODE_IDLE)
             time.sleep(0.03)
             with bt.lock:
                 bt.writes.clear()
@@ -2002,7 +2030,8 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             # First non-silent blocks resume full streaming.
             for _ in range(4):
                 backend.on_iso_out(active)
-            self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
+            self.assertEqual(_metrics(backend)['mode'],
+                             bridge_mod.STREAM_MODE_FULL)
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
                 with bt.lock:

@@ -32,7 +32,8 @@ if str(ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from ds5 import __version__, hidproto  # noqa: E402
-from ds5.bridge import STREAM_PERIOD, BridgeBackend  # noqa: E402
+from ds5.bridge import BridgeBackend  # noqa: E402
+from ds5.btstream import STREAM_PERIOD, BtStreamPipeline  # noqa: E402
 from ds5.btcodec import (  # noqa: E402
     HAPTIC_BLOCK_SAMPLES_45K,
     HAPTIC_OUTPUT_FRAMES,
@@ -422,38 +423,37 @@ def measure_stream():
     started = time.perf_counter()
     clock = _BaselineClock(1000.0)
     bt = _BaselineBt()
-    backend = BridgeBackend(bt, clock=clock, sleep=clock.sleep)
-    old_reservoir = backend.reservoir
-    backend.reservoir = _BaselineReservoir()
-    backend.downsampler = _BaselineDownsampler()
-    close_fn = getattr(old_reservoir, 'close', None)
-    if callable(close_fn):
-        close_fn()
+    reservoir = _BaselineReservoir()
+    downsampler = _BaselineDownsampler()
+    pipeline = BtStreamPipeline(
+        reservoir=reservoir, downsampler=downsampler)
+    backend = BridgeBackend(
+        bt, clock=clock, sleep=clock.sleep, pipeline=pipeline)
 
-    modes = [backend._stream_mode]
+    modes = [pipeline.metrics()['mode']]
     queue_counts = []
 
     def record_mode():
-        mode = backend._stream_mode
+        mode = pipeline.metrics()['mode']
         if mode != modes[-1]:
             modes.append(mode)
 
     def record_queue(event):
-        with backend.lock:
-            queue_counts.append({
-                'event': event,
-                'mode': backend._stream_mode,
-                'opus_pending': len(backend.opus_pending),
-                'haptic_pending': len(backend.haptic_pending),
-                'opus_drops': int(backend.opus_drops),
-                'haptic_drops': int(backend.haptic_drops),
-                'opus_discarded': int(backend.opus_discarded),
-            })
+        snapshot = pipeline.snapshot()
+        queue_counts.append({
+            'event': event,
+            'mode': snapshot['mode'],
+            'opus_pending': len(snapshot['opus_pending']),
+            'haptic_pending': len(snapshot['haptic_pending']),
+            'opus_drops': int(snapshot['opus_drops']),
+            'haptic_drops': int(snapshot['haptic_drops']),
+            'opus_discarded': int(snapshot['opus_discarded']),
+        })
 
     backend.on_iso_out(_stream_frames(speaker=8000, haptic=4000))
     record_mode()
     record_queue('active_block')
-    next_at, _keep = backend._stream_step(1000.0)
+    next_at, _keep = backend.stream_step(1000.0)
     record_mode()
     record_queue('full_send')
 
@@ -461,7 +461,7 @@ def measure_stream():
     backend.on_iso_out(_stream_frames(haptic=4000))
     record_mode()
     record_queue('haptic_block')
-    next_at, _keep = backend._stream_step(next_at)
+    next_at, _keep = backend.stream_step(next_at)
     record_mode()
     record_queue('haptics_only_send')
 
@@ -469,35 +469,35 @@ def measure_stream():
     backend.on_iso_out(_stream_frames())
     record_mode()
     record_queue('silent_block_to_idle')
-    next_at, _keep = backend._stream_step(next_at)
+    next_at, _keep = backend.stream_step(next_at)
     record_mode()
     record_queue('idle_step')
 
-    with backend.lock:
-        counters = {
-            'opus_count': int(backend.opus_count),
-            'haptic_count': int(backend.haptic_count),
-            'opus_discarded': int(backend.opus_discarded),
-            'opus_drops': int(backend.opus_drops),
-            'haptic_drops': int(backend.haptic_drops),
-            'stream_packets_full': int(backend.stream_packets_full),
-            'stream_packets_haptics_only': int(
-                backend.stream_packets_haptics_only),
-            'stream_idle_transitions': int(
-                backend.stream_idle_transitions),
-            'stream_errors': int(backend.stream_errors),
-            'bt_write_errors': int(backend.bt_write_errors),
-            'haptics_only_write_errors': int(
-                backend.haptics_only_write_errors),
-            'haptics_only_available': bool(backend._haptics_only_available),
-            'seq': int(backend.seq),
-            'audio_seq': int(backend._stream_audio_seq),
-        }
+    snapshot = pipeline.snapshot()
+    counters = {
+        'opus_count': int(snapshot['opus_count']),
+        'haptic_count': int(snapshot['haptic_count']),
+        'opus_discarded': int(snapshot['opus_discarded']),
+        'opus_drops': int(snapshot['opus_drops']),
+        'haptic_drops': int(snapshot['haptic_drops']),
+        'stream_packets_full': int(snapshot['stream_packets_full']),
+        'stream_packets_haptics_only': int(
+            snapshot['stream_packets_haptics_only']),
+        'stream_idle_transitions': int(snapshot['stream_idle_transitions']),
+        'stream_errors': int(snapshot['stream_errors']),
+        'bt_write_errors': int(snapshot['bt_write_errors']),
+        'haptics_only_write_errors': int(
+            snapshot['haptics_only_write_errors']),
+        'haptics_only_available': bool(
+            snapshot['haptics_only_available']),
+        'seq': int(backend.seq),
+        'audio_seq': int(snapshot['audio_seq']),
+    }
     codecs = {
-        'reservoir_feed_calls': int(backend.reservoir.feed_calls),
-        'reservoir_reset_calls': int(backend.reservoir.reset_calls),
-        'downsampler_feed_calls': int(backend.downsampler.feed_calls),
-        'downsampler_reset_calls': int(backend.downsampler.reset_calls),
+        'reservoir_feed_calls': int(reservoir.feed_calls),
+        'reservoir_reset_calls': int(reservoir.reset_calls),
+        'downsampler_feed_calls': int(downsampler.feed_calls),
+        'downsampler_reset_calls': int(downsampler.reset_calls),
     }
     reports = [_stream_report_summary(raw) for raw in bt.writes]
     elapsed_ms = (time.perf_counter() - started) * 1000.0

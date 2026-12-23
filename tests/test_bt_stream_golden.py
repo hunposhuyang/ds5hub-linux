@@ -1,10 +1,11 @@
 """Deterministic golden tests for the Bluetooth stream state machine.
 
 These tests use an injected fake clock/sleep hook, fake BT writer, fake debug
-recorder and scripted codecs, and drive ``BridgeBackend._stream_step`` directly
-without worker threads or real time.  They freeze the current wire/counter
-behavior (including known-current issues #11/#12/#13) ahead of the
-BtStreamPipeline extraction (ADR-0005 steps 0-1).
+recorder and scripted codecs (constructor-injected through
+``BtStreamPipeline``), and drive ``BridgeBackend.stream_step`` / the public
+pipeline interface without worker threads or real time.  They freeze the
+current wire/counter behavior (including known-current issues #11/#12/#13)
+across the BtStreamPipeline extraction (ADR-0005 steps 2-3).
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from ds5 import bridge as bridge_mod  # noqa: E402
 from ds5 import hidproto  # noqa: E402
 from ds5.bridge import BridgeBackend  # noqa: E402
 from ds5.btmic import mic_control_report  # noqa: E402
+from ds5.btstream import BtStreamPipeline  # noqa: E402
 
 
 class FakeClock:
@@ -147,172 +149,193 @@ def frames(speaker=0, haptic=0, count=4):
 
 
 class StreamGoldenBase(unittest.TestCase):
-    def make_backend(self, clock=None, events=None):
+    def make_backend(self, clock=None, events=None, reservoir=None,
+                     downsampler=None, stream_builder=None,
+                     haptics_only_builder=None):
         clock = clock or FakeClock()
         events = events if events is not None else []
         bt = FakeBt(events)
         debug = FakeDebug(events)
-        backend = BridgeBackend(bt, clock=clock, sleep=clock.sleep)
-        old_reservoir = backend.reservoir
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
-        close_fn = getattr(old_reservoir, 'close', None)
-        if callable(close_fn):
-            close_fn()
+        reservoir = reservoir or FakeReservoir()
+        downsampler = downsampler or FakeDownsampler()
+        pipeline = BtStreamPipeline(
+            reservoir=reservoir, downsampler=downsampler,
+            stream_builder=stream_builder,
+            haptics_only_builder=haptics_only_builder)
+        backend = BridgeBackend(
+            bt, clock=clock, sleep=clock.sleep, pipeline=pipeline)
+        if not hasattr(self, '_stream_codecs'):
+            self._stream_codecs = {}
+        self._stream_codecs[id(backend)] = (reservoir, downsampler)
         backend.debug = debug
         self.addCleanup(backend.close)
         return backend, clock, bt, debug
+
+    def codecs(self, backend):
+        return self._stream_codecs[id(backend)]
+
+    def state(self, backend):
+        return backend.pipeline.snapshot()
+
+    def metrics(self, backend):
+        return backend.pipeline.metrics()
+
+    def restore(self, backend, **fields):
+        backend.pipeline.restore(**fields)
 
 
 class StreamModeGoldenTests(StreamGoldenBase):
     def test_silent_first_block_enters_full_and_feeds_codecs(self):
         backend, _clock, _bt, _debug = self.make_backend()
+        reservoir, downsampler = self.codecs(backend)
         backend.on_iso_out(frames())
-        self.assertTrue(backend._stream_activity_started)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend._stream_generation, 1)
-        self.assertEqual(backend.reservoir.feed_calls, 1)
-        self.assertEqual(backend.downsampler.feed_calls, 1)
+        state = self.state(backend)
+        self.assertTrue(state['activity_started'])
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(state['generation'], 1)
+        self.assertEqual(reservoir.feed_calls, 1)
+        self.assertEqual(downsampler.feed_calls, 1)
         # Silent first block forces FULL without opening either signal window.
-        self.assertEqual(backend._audio_active_until, 0.0)
-        self.assertEqual(backend._speaker_active_until, 0.0)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [_opus_payload(0)])
-            self.assertEqual(list(backend.haptic_pending),
-                             [_haptic_payload(0)])
+        self.assertEqual(state['audio_active_until'], 0.0)
+        self.assertEqual(state['speaker_active_until'], 0.0)
+        self.assertEqual(state['opus_pending'], [_opus_payload(0)])
+        self.assertEqual(state['haptic_pending'], [_haptic_payload(0)])
 
         # The next silent block expires immediately and transitions to IDLE.
         backend.on_iso_out(frames())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
-        self.assertEqual(backend.stream_idle_transitions, 1)
-        self.assertEqual(backend._stream_generation, 2)
-        self.assertEqual(backend.opus_discarded, 1)
-        self.assertEqual(backend.reservoir.reset_calls, 1)
-        self.assertEqual(backend.downsampler.reset_calls, 1)
-        self.assertEqual(backend.reservoir.feed_calls, 1)
-        self.assertEqual(backend.downsampler.feed_calls, 1)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [])
-            self.assertEqual(list(backend.haptic_pending), [])
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(state['stream_idle_transitions'], 1)
+        self.assertEqual(state['generation'], 2)
+        self.assertEqual(state['opus_discarded'], 1)
+        self.assertEqual(reservoir.reset_calls, 1)
+        self.assertEqual(downsampler.reset_calls, 1)
+        self.assertEqual(reservoir.feed_calls, 1)
+        self.assertEqual(downsampler.feed_calls, 1)
+        self.assertEqual(state['opus_pending'], [])
+        self.assertEqual(state['haptic_pending'], [])
 
     def test_empty_first_frame_does_not_start_or_consume_sequence(self):
         backend, _clock, bt, debug = self.make_backend()
+        reservoir, downsampler = self.codecs(backend)
         backend.on_iso_out(b'')
         backend.on_iso_out(b'\x00\x00')
         backend.on_iso_out(np.zeros((0, 4), dtype=np.int16).tobytes())
-        self.assertFalse(backend._stream_activity_started)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
-        self.assertEqual(backend._stream_generation, 0)
-        self.assertEqual(backend.reservoir.feed_calls, 0)
-        self.assertEqual(backend.downsampler.feed_calls, 0)
+        state = self.state(backend)
+        self.assertFalse(state['activity_started'])
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(state['generation'], 0)
+        self.assertEqual(reservoir.feed_calls, 0)
+        self.assertEqual(downsampler.feed_calls, 0)
         self.assertEqual(backend.seq, 0)
-        self.assertEqual(backend._stream_audio_seq, 0)
+        self.assertEqual(state['audio_seq'], 0)
         self.assertEqual(bt.attempts, [])
         self.assertEqual(debug.records, [])
 
     def test_window_expiry_full_to_idle_clears_queues_and_resets_codecs(self):
         backend, clock, _bt, _debug = self.make_backend()
+        reservoir, downsampler = self.codecs(backend)
         clock.now = 1000.0
         backend.on_iso_out(frames(speaker=8000, haptic=4000))
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertAlmostEqual(backend._audio_active_until, 1000.3)
-        self.assertAlmostEqual(backend._speaker_active_until, 1002.0)
-        with backend.lock:
-            self.assertEqual(len(backend.opus_pending), 1)
-            self.assertEqual(len(backend.haptic_pending), 1)
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertAlmostEqual(state['audio_active_until'], 1000.3)
+        self.assertAlmostEqual(state['speaker_active_until'], 1002.0)
+        self.assertEqual(len(state['opus_pending']), 1)
+        self.assertEqual(len(state['haptic_pending']), 1)
 
         # Just past the 300 ms audio window while both peaks are silent.
         clock.now = 1000.301
         backend.on_iso_out(frames())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
-        self.assertEqual(backend.stream_idle_transitions, 1)
-        self.assertEqual(backend._stream_generation, 2)
-        self.assertEqual(backend.opus_discarded, 1)
-        self.assertEqual(backend.reservoir.reset_calls, 1)
-        self.assertEqual(backend.downsampler.reset_calls, 1)
-        self.assertEqual(backend.reservoir.feed_calls, 1)
-        self.assertEqual(backend.downsampler.feed_calls, 1)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [])
-            self.assertEqual(list(backend.haptic_pending), [])
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(state['stream_idle_transitions'], 1)
+        self.assertEqual(state['generation'], 2)
+        self.assertEqual(state['opus_discarded'], 1)
+        self.assertEqual(reservoir.reset_calls, 1)
+        self.assertEqual(downsampler.reset_calls, 1)
+        self.assertEqual(reservoir.feed_calls, 1)
+        self.assertEqual(downsampler.feed_calls, 1)
+        self.assertEqual(state['opus_pending'], [])
+        self.assertEqual(state['haptic_pending'], [])
 
         # Additional silent blocks stay IDLE without resetting repeatedly.
         clock.now = 1001.0
         backend.on_iso_out(frames())
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_IDLE)
-        self.assertEqual(backend.stream_idle_transitions, 1)
-        self.assertEqual(backend.reservoir.reset_calls, 1)
-        self.assertEqual(backend.downsampler.reset_calls, 1)
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(state['stream_idle_transitions'], 1)
+        self.assertEqual(reservoir.reset_calls, 1)
+        self.assertEqual(downsampler.reset_calls, 1)
 
     def test_full_haptics_full_pending_policy_and_codec_feed(self):
         backend, clock, _bt, _debug = self.make_backend()
+        reservoir, downsampler = self.codecs(backend)
         clock.now = 1000.0
         backend.on_iso_out(frames(speaker=8000, haptic=4000))
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend._stream_generation, 1)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [_opus_payload(0)])
-            self.assertEqual(list(backend.haptic_pending),
-                             [_haptic_payload(0)])
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(state['generation'], 1)
+        self.assertEqual(state['opus_pending'], [_opus_payload(0)])
+        self.assertEqual(state['haptic_pending'], [_haptic_payload(0)])
 
         # Speaker window expires (2 s) while haptic keeps the audio window
         # alive -> HAPTICS.  opus_pending is discarded; haptic_pending remains.
         clock.now = 1002.1
         backend.on_iso_out(frames(haptic=4000))
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_HAPTICS)
-        self.assertEqual(backend._stream_generation, 2)
-        self.assertEqual(backend.opus_discarded, 1)
-        self.assertEqual(backend.reservoir.feed_calls, 1)
-        self.assertEqual(backend.reservoir.reset_calls, 1)
-        self.assertEqual(backend.downsampler.feed_calls, 2)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [])
-            self.assertEqual(
-                list(backend.haptic_pending),
-                [_haptic_payload(0), _haptic_payload(1)])
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_HAPTICS)
+        self.assertEqual(state['generation'], 2)
+        self.assertEqual(state['opus_discarded'], 1)
+        self.assertEqual(reservoir.feed_calls, 1)
+        self.assertEqual(reservoir.reset_calls, 1)
+        self.assertEqual(downsampler.feed_calls, 2)
+        self.assertEqual(state['opus_pending'], [])
+        self.assertEqual(
+            state['haptic_pending'],
+            [_haptic_payload(0), _haptic_payload(1)])
 
         # Seed a stray Opus packet while in HAPTICS to characterize the
         # HAPTICS -> FULL discard branch.
         stale_opus = b'\x40\xff' + bytes(198)
-        with backend.lock:
-            backend.opus_pending.append(stale_opus)
+        backend.pipeline.enqueue_opus(stale_opus)
 
         # Speaker signal returns -> FULL; stale Opus is discarded, pending
         # haptics survive, and both codecs are fed again.
         clock.now = 1002.2
         backend.on_iso_out(frames(speaker=8000, haptic=4000))
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend._stream_generation, 3)
-        self.assertEqual(backend.opus_discarded, 2)
-        self.assertEqual(backend.reservoir.feed_calls, 2)
-        self.assertEqual(backend.reservoir.reset_calls, 2)
-        self.assertEqual(backend.downsampler.feed_calls, 3)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending),
-                             [_opus_payload(1)])
-            self.assertEqual(
-                list(backend.haptic_pending),
-                [_haptic_payload(0), _haptic_payload(1),
-                 _haptic_payload(2)])
+        state = self.state(backend)
+        self.assertEqual(state['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(state['generation'], 3)
+        self.assertEqual(state['opus_discarded'], 2)
+        self.assertEqual(reservoir.feed_calls, 2)
+        self.assertEqual(reservoir.reset_calls, 2)
+        self.assertEqual(downsampler.feed_calls, 3)
+        self.assertEqual(state['opus_pending'], [_opus_payload(1)])
+        self.assertEqual(
+            state['haptic_pending'],
+            [_haptic_payload(0), _haptic_payload(1), _haptic_payload(2)])
 
     def test_pending_queues_drop_oldest_and_count_drops(self):
-        backend, clock, _bt, _debug = self.make_backend()
-        backend.reservoir = FakeReservoir(
-            lambda idx: [_opus_payload(idx * 10 + j) for j in range(5)])
-        backend.downsampler = FakeDownsampler(
-            lambda idx: [_haptic_payload(idx * 10 + j) for j in range(5)])
+        backend, clock, _bt, _debug = self.make_backend(
+            reservoir=FakeReservoir(
+                lambda idx: [_opus_payload(idx * 10 + j)
+                             for j in range(5)]),
+            downsampler=FakeDownsampler(
+                lambda idx: [_haptic_payload(idx * 10 + j)
+                             for j in range(5)]))
         backend.on_iso_out(frames(speaker=8000, haptic=4000))
         limit = backend.MAX_PENDING_PACKETS
+        state = self.state(backend)
         self.assertEqual(limit, 3)
-        self.assertEqual(backend.opus_drops, 2)
-        self.assertEqual(backend.haptic_drops, 2)
-        with backend.lock:
-            self.assertEqual(
-                list(backend.opus_pending),
-                [_opus_payload(j) for j in range(5 - limit, 5)])
-            self.assertEqual(
-                list(backend.haptic_pending),
-                [_haptic_payload(j) for j in range(5 - limit, 5)])
+        self.assertEqual(state['opus_drops'], 2)
+        self.assertEqual(state['haptic_drops'], 2)
+        self.assertEqual(
+            state['opus_pending'],
+            [_opus_payload(j) for j in range(5 - limit, 5)])
+        self.assertEqual(
+            state['haptic_pending'],
+            [_haptic_payload(j) for j in range(5 - limit, 5)])
 
 
 class StreamSendGoldenTests(StreamGoldenBase):
@@ -320,15 +343,13 @@ class StreamSendGoldenTests(StreamGoldenBase):
         backend, clock, bt, debug = self.make_backend()
         clock.now = 1000.0
         haptic = bytes((i * 7 + 3) & 0xFF for i in range(64))
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-            backend._stream_generation = 1
-            backend.haptic_pending.append(haptic)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=1, haptic_pending=[haptic])
         backend.seq = 0
-        backend._stream_audio_seq = 0
+        backend.pipeline.restore(audio_seq=0)
 
-        next_at, keep = backend._stream_step(1000.0)
+        next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
         self.assertAlmostEqual(next_at, 1000.0 + bridge_mod.STREAM_PERIOD)
         self.assertEqual(len(bt.writes), 1)
@@ -348,12 +369,13 @@ class StreamSendGoldenTests(StreamGoldenBase):
         self.assertEqual(rep[74:138], bytes(64))
         self.assertEqual(rep[138:142],
                          hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep))
+        metrics = self.metrics(backend)
         self.assertEqual(backend.seq, 1)
-        self.assertEqual(backend._stream_audio_seq, 1)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.opus_count, 0)
-        self.assertEqual(backend.stream_packets_haptics_only, 1)
-        self.assertEqual(backend.stream_packets_full, 0)
+        self.assertEqual(metrics['audio_seq'], 1)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 0)
         self.assertEqual(debug.records,
                          [(bytes(rep), 'bridge-bt')])
         self.assertEqual(debug.errors, 0)
@@ -361,8 +383,8 @@ class StreamSendGoldenTests(StreamGoldenBase):
         # Next packet carries mic flag and advances both sequences.
         with backend.lock:
             backend.mic_enabled = True
-            backend.haptic_pending.append(_haptic_payload(4))
-        next_at2, keep2 = backend._stream_step(next_at)
+        backend.pipeline.enqueue_haptic(_haptic_payload(4))
+        next_at2, keep2 = backend.stream_step(next_at)
         self.assertTrue(keep2)
         self.assertAlmostEqual(clock.sleeps[0], bridge_mod.STREAM_PERIOD)
         rep2 = bt.writes[1]
@@ -371,7 +393,7 @@ class StreamSendGoldenTests(StreamGoldenBase):
         self.assertAlmostEqual(
             next_at2, next_at + bridge_mod.STREAM_PERIOD)
         self.assertEqual(backend.seq, 2)
-        self.assertEqual(backend._stream_audio_seq, 2)
+        self.assertEqual(self.metrics(backend)['audio_seq'], 2)
 
     def test_full_0x36_layout_wrap_mic_latency_and_common(self):
         backend, clock, bt, debug = self.make_backend()
@@ -381,16 +403,13 @@ class StreamSendGoldenTests(StreamGoldenBase):
         backend.mic_enabled = True
         haptic = bytes((i * 5 + 7) & 0xFF for i in range(64))
         opus = bytes((i * 3) & 0xFF for i in range(200))
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(opus)
-            backend.haptic_pending.append(haptic)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, audio_seq=255,
+            opus_pending=[opus], haptic_pending=[haptic])
         backend.seq = 15
-        backend._stream_audio_seq = 255
 
-        next_at, keep = backend._stream_step(50.005)
+        next_at, keep = backend.stream_step(50.005)
         self.assertTrue(keep)
         self.assertEqual(len(clock.sleeps), 1)
         self.assertAlmostEqual(clock.sleeps[0], 0.005)
@@ -418,44 +437,44 @@ class StreamSendGoldenTests(StreamGoldenBase):
         self.assertEqual(rep[344:394], bytes(50))
         self.assertEqual(rep[394:398],
                          hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep))
+        metrics = self.metrics(backend)
         self.assertEqual(backend.seq, 0)
-        self.assertEqual(backend._stream_audio_seq, 0)
-        self.assertEqual(backend.opus_count, 1)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.stream_packets_full, 1)
-        self.assertEqual(backend.stream_packets_haptics_only, 0)
+        self.assertEqual(metrics['audio_seq'], 0)
+        self.assertEqual(metrics['opus_count'], 1)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 1)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 0)
         self.assertEqual(debug.records, [(bytes(rep), 'bridge-bt')])
 
         # Next full packet wraps both seq and audio_seq back to 0.
-        with backend.lock:
-            backend.opus_pending.append(_opus_payload(1))
-            backend.haptic_pending.append(_haptic_payload(1))
-        next_at2, keep2 = backend._stream_step(next_at)
+        backend.pipeline.enqueue_opus(_opus_payload(1))
+        backend.pipeline.enqueue_haptic(_haptic_payload(1))
+        next_at2, keep2 = backend.stream_step(next_at)
         self.assertTrue(keep2)
         rep2 = bt.writes[1]
         self.assertEqual((rep2[1], rep2[10]), (0x00, 0))
         self.assertEqual(rep2[78:142], _haptic_payload(1))
         self.assertEqual(rep2[144:344], _opus_payload(1))
-        self.assertEqual((backend.seq, backend._stream_audio_seq), (1, 1))
+        self.assertEqual((backend.seq, self.metrics(backend)['audio_seq']),
+                         (1, 1))
         self.assertAlmostEqual(
             next_at2, 50.005 + 2 * bridge_mod.STREAM_PERIOD)
         self.assertEqual(len(clock.sleeps), 2)
         self.assertAlmostEqual(clock.sleeps[1], bridge_mod.STREAM_PERIOD)
-        self.assertEqual(backend.opus_count, 2)
-        self.assertEqual(backend.haptic_count, 2)
-        self.assertEqual(backend.stream_packets_full, 2)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['opus_count'], 2)
+        self.assertEqual(metrics['haptic_count'], 2)
+        self.assertEqual(metrics['stream_packets_full'], 2)
 
     def test_mic_control_interleaves_before_stream_at_write_point(self):
         backend, clock, bt, debug = self.make_backend()
         clock.now = 100.0
         backend.seq = 0
-        backend._stream_audio_seq = 0
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(_opus_payload(1))
-            backend.haptic_pending.append(_haptic_payload(1))
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, audio_seq=0,
+            opus_pending=[_opus_payload(1)],
+            haptic_pending=[_haptic_payload(1)])
         fired = []
 
         def on_sleep(delay):
@@ -466,7 +485,7 @@ class StreamSendGoldenTests(StreamGoldenBase):
                 backend.set_mic(True)
 
         clock.on_sleep = on_sleep
-        next_at, keep = backend._stream_step(100.010)
+        next_at, keep = backend.stream_step(100.010)
         self.assertTrue(keep)
         self.assertEqual(len(bt.attempts), 3)
         self.assertEqual([raw[1] >> 4 for raw in bt.attempts], [0, 1, 2])
@@ -477,7 +496,10 @@ class StreamSendGoldenTests(StreamGoldenBase):
         self.assertEqual(len(unmute), 78)
         self.assertEqual((unmute[0], unmute[1], unmute[4]),
                          (0x31, 0x10, 0x03))
-        self.assertEqual(bytes(unmute), bytes(backend._unmute_mic_report(1)))
+        self.assertEqual(bytes(unmute), bytes(hidproto.bt_output(
+            1, valid_flag1=(hidproto.VALID_FLAG1_MIC_MUTE_LED
+                            | hidproto.VALID_FLAG1_POWER_SAVE_CONTROL),
+            mute_button_led=0, power_save_control=0)))
         self.assertEqual(len(stream), 398)
         self.assertEqual((stream[0], stream[1], stream[4], stream[10]),
                          (0x36, 0x20, 0xFF, 0))
@@ -485,9 +507,10 @@ class StreamSendGoldenTests(StreamGoldenBase):
         self.assertEqual(stream[78:142], _haptic_payload(1))
         self.assertEqual(stream[144:344], _opus_payload(1))
         self.assertTrue(backend.mic_enabled)
+        metrics = self.metrics(backend)
         self.assertEqual(backend.seq, 3)
-        self.assertEqual(backend._stream_audio_seq, 1)
-        self.assertEqual(backend.stream_packets_full, 1)
+        self.assertEqual(metrics['audio_seq'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 1)
         self.assertEqual([source for _raw, source in debug.records],
                          ['bridge-bt', 'bridge-bt', 'bridge-bt'])
         self.assertEqual([raw for raw, _source in debug.records],
@@ -502,12 +525,10 @@ class StreamSendGoldenTests(StreamGoldenBase):
         usb_out = bytearray(63)
         usb_out[0] = hidproto.USB_OUTPUT_ID
         usb_out[1:48] = common
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(_opus_payload(2))
-            backend.haptic_pending.append(_haptic_payload(2))
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, opus_pending=[_opus_payload(2)],
+            haptic_pending=[_haptic_payload(2)])
         fired = []
 
         def on_sleep(delay):
@@ -516,7 +537,7 @@ class StreamSendGoldenTests(StreamGoldenBase):
                 backend.on_hid_out(bytes(usb_out))
 
         clock.on_sleep = on_sleep
-        next_at, keep = backend._stream_step(200.005)
+        next_at, keep = backend.stream_step(200.005)
         self.assertTrue(keep)
         self.assertEqual(len(bt.attempts), 2)
         out31, stream = bt.attempts
@@ -530,9 +551,10 @@ class StreamSendGoldenTests(StreamGoldenBase):
         self.assertEqual(stream[1] >> 4, 1)
         self.assertEqual(stream[13:60], common)
         self.assertEqual(backend.rx_usb_out, 1)
+        metrics = self.metrics(backend)
         self.assertEqual(backend.seq, 2)
-        self.assertEqual(backend._stream_audio_seq, 1)
-        self.assertEqual(backend.stream_packets_full, 1)
+        self.assertEqual(metrics['audio_seq'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 1)
         self.assertEqual([raw for raw, _source in debug.records],
                          bt.writes)
         self.assertEqual([source for _raw, source in debug.records],
@@ -543,36 +565,32 @@ class StreamSendGoldenTests(StreamGoldenBase):
         backend, clock, bt, debug = self.make_backend()
         clock.now = 100.0
         backend.seq = 5
-        backend._stream_audio_seq = 7
-        with backend.lock:
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
+        backend.pipeline.restore(
+            audio_seq=7, mode=bridge_mod.STREAM_MODE_FULL, generation=1)
 
-        next_at, keep = backend._stream_step(100.0)
+        next_at, keep = backend.stream_step(100.0)
         self.assertTrue(keep)
         self.assertAlmostEqual(next_at, 100.001)
         self.assertEqual(clock.sleeps, [0.001])
         self.assertEqual(bt.attempts, [])
         self.assertEqual(debug.records, [])
-        self.assertEqual((backend.seq, backend._stream_audio_seq), (5, 7))
-        self.assertEqual(backend.opus_count, 0)
-        self.assertEqual(backend.haptic_count, 0)
-        self.assertEqual(backend.stream_packets_full, 0)
+        metrics = self.metrics(backend)
+        self.assertEqual((backend.seq, metrics['audio_seq']), (5, 7))
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['haptic_count'], 0)
+        self.assertEqual(metrics['stream_packets_full'], 0)
 
         # Packet was popped while waiting, then the mode transitioned to IDLE
         # before the write point: packet is dropped without seq allocation.
         backend2, clock2, bt2, debug2 = self.make_backend()
         clock2.now = 300.0
         backend2.seq = 4
-        backend2._stream_audio_seq = 2
-        with backend2.lock:
-            backend2._stream_activity_started = True
-            backend2._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend2._stream_generation = 1
-            backend2._audio_active_until = 0.0
-            backend2._speaker_active_until = 0.0
-            backend2.opus_pending.append(_opus_payload(0))
-            backend2.haptic_pending.append(_haptic_payload(0))
+        backend2.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, audio_seq=2,
+            audio_active_until=0.0, speaker_active_until=0.0,
+            opus_pending=[_opus_payload(0)],
+            haptic_pending=[_haptic_payload(0)])
         fired = []
 
         def on_sleep(delay):
@@ -581,21 +599,22 @@ class StreamSendGoldenTests(StreamGoldenBase):
                 backend2.on_iso_out(frames())
 
         clock2.on_sleep = on_sleep
-        next_at2, keep2 = backend2._stream_step(300.010)
+        next_at2, keep2 = backend2.stream_step(300.010)
         self.assertTrue(keep2)
         self.assertAlmostEqual(next_at2, 300.010)
         self.assertEqual(bt2.attempts, [])
         self.assertEqual(debug2.records, [])
-        self.assertEqual((backend2.seq, backend2._stream_audio_seq), (4, 2))
-        self.assertEqual(backend2._stream_mode, bridge_mod.STREAM_MODE_IDLE)
-        self.assertEqual(backend2.stream_idle_transitions, 1)
+        metrics2 = self.metrics(backend2)
+        self.assertEqual((backend2.seq, metrics2['audio_seq']), (4, 2))
+        self.assertEqual(metrics2['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(metrics2['stream_idle_transitions'], 1)
         # Popped stale packets are dropped without opus_discarded accounting.
-        self.assertEqual(backend2.opus_discarded, 0)
-        self.assertEqual(backend2.opus_count, 0)
-        self.assertEqual(backend2.haptic_count, 0)
-        with backend2.lock:
-            self.assertEqual(list(backend2.opus_pending), [])
-            self.assertEqual(list(backend2.haptic_pending), [])
+        self.assertEqual(metrics2['opus_discarded'], 0)
+        self.assertEqual(metrics2['opus_count'], 0)
+        self.assertEqual(metrics2['haptic_count'], 0)
+        state2 = self.state(backend2)
+        self.assertEqual(state2['opus_pending'], [])
+        self.assertEqual(state2['haptic_pending'], [])
 
     def test_canonical_wire_bytes_digest_golden(self):
         backend, clock, bt, _debug = self.make_backend()
@@ -605,20 +624,17 @@ class StreamSendGoldenTests(StreamGoldenBase):
         haptic = bytes((i * 5 + 7) & 0xFF for i in range(64))
         haptic2 = bytes((i * 7) & 0xFF for i in range(64))
         backend.common47[:] = common
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(opus)
-            backend.haptic_pending.append(haptic)
-        _next_at, keep = backend._stream_step(1000.0)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, opus_pending=[opus], haptic_pending=[haptic])
+        _next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
-        with backend.lock:
-            backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-            backend._stream_generation += 1
-            backend.haptic_pending.append(haptic2)
+        backend.pipeline.restore(
+            mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=self.metrics(backend)['generation'] + 1)
+        backend.pipeline.enqueue_haptic(haptic2)
         clock.now = 1000.0 + bridge_mod.STREAM_PERIOD
-        _next_at, keep = backend._stream_step(
+        _next_at, keep = backend.stream_step(
             1000.0 + bridge_mod.STREAM_PERIOD)
         self.assertTrue(keep)
         self.assertEqual(len(bt.attempts), 2)
@@ -634,67 +650,64 @@ class StreamSendGoldenTests(StreamGoldenBase):
     def test_next_at_realigns_after_clock_jump(self):
         backend, clock, bt, _debug = self.make_backend()
         clock.now = 100.0
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(_opus_payload(0))
-        next_at, keep = backend._stream_step(100.0)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, opus_pending=[_opus_payload(0)])
+        next_at, keep = backend.stream_step(100.0)
         self.assertTrue(keep)
         self.assertAlmostEqual(next_at, 100.0 + bridge_mod.STREAM_PERIOD)
         self.assertEqual(clock.sleeps, [])
 
         clock.now = 200.0
-        with backend.lock:
-            backend.opus_pending.append(_opus_payload(1))
-        next_at2, keep2 = backend._stream_step(next_at)
+        backend.pipeline.enqueue_opus(_opus_payload(1))
+        next_at2, keep2 = backend.stream_step(next_at)
         self.assertTrue(keep2)
         self.assertEqual(clock.sleeps, [])
         self.assertAlmostEqual(next_at2, 200.0 + bridge_mod.STREAM_PERIOD)
         self.assertEqual(len(bt.writes), 2)
         self.assertEqual([raw[1] >> 4 for raw in bt.writes], [0, 1])
         self.assertEqual([raw[10] for raw in bt.writes], [0, 1])
-        self.assertEqual(backend.opus_count, 2)
-        self.assertEqual(backend.stream_packets_full, 2)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['opus_count'], 2)
+        self.assertEqual(metrics['stream_packets_full'], 2)
 
     def test_opus_pending_discarded_in_haptics_only_step(self):
         backend, clock, bt, _debug = self.make_backend()
         clock.now = 1000.0
         haptic = _haptic_payload(9)
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-            backend._stream_generation = 1
-            backend.opus_pending.extend([_opus_payload(1), _opus_payload(2)])
-            backend.haptic_pending.append(haptic)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=1,
+            opus_pending=[_opus_payload(1), _opus_payload(2)],
+            haptic_pending=[haptic])
         backend.seq = 2
-        backend._stream_audio_seq = 5
+        backend.pipeline.restore(audio_seq=5)
 
-        next_at, keep = backend._stream_step(1000.0)
+        next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
-        self.assertEqual(backend.opus_discarded, 2)
-        with backend.lock:
-            self.assertEqual(list(backend.opus_pending), [])
-            self.assertEqual(list(backend.haptic_pending), [])
-        self.assertEqual(backend.opus_count, 0)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.stream_packets_haptics_only, 1)
-        self.assertEqual((backend.seq, backend._stream_audio_seq), (3, 6))
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['opus_discarded'], 2)
+        state = self.state(backend)
+        self.assertEqual(state['opus_pending'], [])
+        self.assertEqual(state['haptic_pending'], [])
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 1)
+        self.assertEqual((backend.seq, metrics['audio_seq']), (3, 6))
         self.assertEqual(len(bt.writes), 1)
         self.assertEqual((bt.writes[0][1] >> 4, bt.writes[0][7]), (2, 5))
         self.assertEqual(bt.writes[0][10:74], haptic)
 
     def test_stale_full_packet_converted_to_0x32_during_wait(self):
         backend, clock, bt, debug = self.make_backend()
+        reservoir, downsampler = self.codecs(backend)
         clock.now = 1000.0
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend._audio_active_until = 1000.3
-            backend._speaker_active_until = 1002.0
-            backend.opus_pending.append(_opus_payload(3))
-            backend.haptic_pending.append(_haptic_payload(3))
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, audio_active_until=1000.3,
+            speaker_active_until=1002.0,
+            opus_pending=[_opus_payload(3)],
+            haptic_pending=[_haptic_payload(3)])
         fired = []
 
         def on_sleep(delay):
@@ -704,26 +717,26 @@ class StreamSendGoldenTests(StreamGoldenBase):
                 backend.on_iso_out(frames(haptic=4000))
 
         clock.on_sleep = on_sleep
-        next_at, keep = backend._stream_step(1000.010)
+        next_at, keep = backend.stream_step(1000.010)
         self.assertTrue(keep)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_HAPTICS)
-        self.assertEqual(backend._stream_generation, 2)
-        self.assertEqual(backend.opus_discarded, 1)
-        self.assertEqual(backend.reservoir.feed_calls, 0)
-        self.assertEqual(backend.downsampler.feed_calls, 1)
-        self.assertEqual(backend.reservoir.reset_calls, 1)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_HAPTICS)
+        self.assertEqual(metrics['generation'], 2)
+        self.assertEqual(metrics['opus_discarded'], 1)
+        self.assertEqual(reservoir.feed_calls, 0)
+        self.assertEqual(downsampler.feed_calls, 1)
+        self.assertEqual(reservoir.reset_calls, 1)
         self.assertEqual(len(bt.writes), 1)
         rep = bt.writes[0]
         self.assertEqual((len(rep), rep[0], rep[1] >> 4), (142, 0x32, 0))
         # The locally popped old haptic is sent, while the newly fed one
         # remains queued.
         self.assertEqual(rep[10:74], _haptic_payload(3))
-        with backend.lock:
-            self.assertEqual(list(backend.haptic_pending),
-                             [_haptic_payload(0)])
-        self.assertEqual(backend.opus_count, 0)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.stream_packets_haptics_only, 1)
+        self.assertEqual(
+            self.state(backend)['haptic_pending'], [_haptic_payload(0)])
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 1)
         self.assertEqual(debug.records, [(bytes(rep), 'bridge-bt')])
         self.assertAlmostEqual(next_at, 1002.110 + bridge_mod.STREAM_PERIOD)
 
@@ -738,13 +751,10 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         haptic = bytes((i * 9 + 1) & 0xFF for i in range(64))
         common = bytes((i + 5) & 0xFF for i in range(47))
         backend.common47[:] = common
-        backend._stream_activity_started = True
-        backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-        backend._stream_generation = 1
-        backend._stream_audio_seq = 10
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=1, audio_seq=10, haptic_pending=[haptic])
         backend.seq = 3
-        with backend.lock:
-            backend.haptic_pending.append(haptic)
 
         def fail_rule(raw):
             if (len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04):
@@ -752,7 +762,7 @@ class StreamFailureGoldenTests(StreamGoldenBase):
             return None
 
         bt.fail_rule = fail_rule
-        next_at, keep = backend._stream_step(1000.0)
+        next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
         self.assertFalse(backend.stop.is_set())
         self.assertEqual(len(bt.attempts), 2)
@@ -766,17 +776,18 @@ class StreamFailureGoldenTests(StreamGoldenBase):
             common47=common, latency=hidproto.STREAM_DEFAULT_LATENCY,
             audio_seq=11, haptics64=haptic, opus200=None, seq=4, mic=False)))
         self.assertEqual(bt.writes, [fallback])
+        metrics = self.metrics(backend)
         self.assertEqual(backend.seq, 5)
-        self.assertEqual(backend._stream_audio_seq, 12)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend._stream_generation, 2)
-        self.assertFalse(backend._haptics_only_available)
-        self.assertEqual(backend.haptics_only_write_errors, 1)
-        self.assertEqual(backend.stream_packets_full, 1)
-        self.assertEqual(backend.stream_packets_haptics_only, 0)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.opus_count, 0)
-        self.assertEqual(backend.stream_errors, 0)
+        self.assertEqual(metrics['audio_seq'], 12)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(metrics['generation'], 2)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 1)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 0)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['stream_errors'], 0)
         self.assertEqual(debug.errors, 1)
         self.assertEqual(debug.records, [(bytes(fallback), 'bridge-bt')])
         self.assertEqual(
@@ -791,11 +802,9 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         backend, clock, bt, debug = self.make_backend()
         clock.now = 1000.0
         haptic = bytes(range(64))
-        backend._stream_activity_started = True
-        backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-        backend._stream_generation = 1
-        with backend.lock:
-            backend.haptic_pending.append(haptic)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=1, haptic_pending=[haptic])
 
         def fail_rule(raw):
             if (len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04):
@@ -803,7 +812,7 @@ class StreamFailureGoldenTests(StreamGoldenBase):
             return None
 
         bt.fail_rule = fail_rule
-        _next_at, keep = backend._stream_step(1000.0)
+        _next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
         self.assertEqual(len(bt.attempts), 2)
         self.assertEqual(bt.writes, [bt.attempts[1]])
@@ -811,27 +820,27 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertEqual(len(bt.attempts[1]), 398)
         self.assertEqual((bt.attempts[1][1] >> 4, bt.attempts[1][10]),
                          (1, 1))
-        self.assertEqual(backend.haptics_only_write_errors, 1)
-        self.assertFalse(backend._haptics_only_available)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend.stream_packets_full, 1)
-        self.assertEqual(backend.haptic_count, 1)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(metrics['stream_packets_full'], 1)
+        self.assertEqual(metrics['haptic_count'], 1)
         self.assertEqual(debug.errors, 1)
         self.assertEqual(debug.records, [(bt.attempts[1], 'bridge-bt')])
-        self.assertEqual(backend.bt_write_errors, 0)
+        self.assertEqual(metrics['bt_write_errors'], 0)
 
     def test_0x32_failure_permanent_degrade_issue12(self):
         # Issue #12 known-current characterization: after one 0x32 failure,
         # haptics-only stays disabled for the rest of this backend's life;
         # haptic-only audio keeps feeding the Opus reservoir and uses 0x36.
         backend, clock, bt, debug = self.make_backend()
+        reservoir, downsampler = self.codecs(backend)
         clock.now = 1000.0
-        backend._stream_activity_started = True
-        backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-        backend._stream_generation = 1
-        backend._audio_active_until = 1000.3
-        with backend.lock:
-            backend.haptic_pending.append(_haptic_payload(0))
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=1, audio_active_until=1000.3,
+            haptic_pending=[_haptic_payload(0)])
 
         def fail_rule(raw):
             if (len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04):
@@ -839,32 +848,35 @@ class StreamFailureGoldenTests(StreamGoldenBase):
             return None
 
         bt.fail_rule = fail_rule
-        _next_at, keep = backend._stream_step(1000.0)
+        _next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
-        self.assertFalse(backend._haptics_only_available)
-        self.assertEqual(backend.haptics_only_write_errors, 1)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend.stream_packets_full, 1)
+        metrics = self.metrics(backend)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(metrics['stream_packets_full'], 1)
 
         # Further haptic activity no longer selects HAPTICS and feeds Opus.
         clock.now = 1001.0
         backend.on_iso_out(frames(haptic=4000))
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend._stream_generation, 2)
-        self.assertFalse(backend._haptics_only_available)
-        self.assertEqual(backend.reservoir.feed_calls, 1)
-        self.assertEqual(backend.downsampler.feed_calls, 1)
-        with backend.lock:
-            self.assertEqual(len(backend.opus_pending), 1)
-            self.assertEqual(len(backend.haptic_pending), 1)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(metrics['generation'], 2)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(reservoir.feed_calls, 1)
+        self.assertEqual(downsampler.feed_calls, 1)
+        state = self.state(backend)
+        self.assertEqual(len(state['opus_pending']), 1)
+        self.assertEqual(len(state['haptic_pending']), 1)
 
-        _next_at2, keep2 = backend._stream_step(1001.0)
+        _next_at2, keep2 = backend.stream_step(1001.0)
         self.assertTrue(keep2)
-        self.assertEqual(backend.stream_packets_full, 2)
-        self.assertEqual(backend.stream_packets_haptics_only, 0)
-        self.assertEqual(backend.haptics_only_write_errors, 1)
-        self.assertEqual(backend.opus_count, 1)
-        self.assertEqual(backend.haptic_count, 2)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['stream_packets_full'], 2)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 0)
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['opus_count'], 1)
+        self.assertEqual(metrics['haptic_count'], 2)
         haptics_only_attempts = [
             raw for raw in bt.attempts
             if len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04]
@@ -874,9 +886,10 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         # Even far later / after more haptic blocks there is no recovery.
         clock.now = 2000.0
         backend.on_iso_out(frames(haptic=4000))
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertFalse(backend._haptics_only_available)
-        self.assertEqual(backend.haptics_only_write_errors, 1)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
 
     def test_0x32_blocked_write_mode_switch_to_idle_issue13(self):
         # Issue #13 known-current characterization: while the 0x32 write is
@@ -887,13 +900,10 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         haptic = bytes((i * 11 + 2) & 0xFF for i in range(64))
         common = bytes((i + 9) & 0xFF for i in range(47))
         backend.common47[:] = common
-        backend._stream_activity_started = True
-        backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-        backend._stream_generation = 1
-        backend._audio_active_until = 1000.3
-        backend._speaker_active_until = 999.0
-        with backend.lock:
-            backend.haptic_pending.append(haptic)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=1, audio_active_until=1000.3,
+            speaker_active_until=999.0, haptic_pending=[haptic])
         clock.now = 1000.5
 
         race = []
@@ -913,7 +923,7 @@ class StreamFailureGoldenTests(StreamGoldenBase):
 
         bt.on_write = on_write
         bt.fail_rule = fail_rule
-        next_at, keep = backend._stream_step(1000.0)
+        next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
         self.assertEqual(race, [True])
         self.assertFalse(backend.stop.is_set())
@@ -927,58 +937,56 @@ class StreamFailureGoldenTests(StreamGoldenBase):
             common47=common, latency=hidproto.STREAM_DEFAULT_LATENCY,
             audio_seq=1, haptics64=haptic, opus200=None, seq=1, mic=False)))
         # on_iso_out did transition to IDLE, but the fallback forced FULL.
-        self.assertEqual(backend.stream_idle_transitions, 1)
-        self.assertEqual(backend._stream_mode, bridge_mod.STREAM_MODE_FULL)
-        self.assertEqual(backend._stream_generation, 3)
-        self.assertFalse(backend._haptics_only_available)
-        self.assertEqual(backend.haptics_only_write_errors, 1)
-        self.assertEqual(backend.stream_packets_full, 1)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.opus_count, 0)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['stream_idle_transitions'], 1)
+        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+        self.assertEqual(metrics['generation'], 3)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 1)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['opus_count'], 0)
         self.assertEqual(bt.writes, [fallback])
         self.assertEqual(debug.errors, 1)
         self.assertEqual(debug.records, [(bytes(fallback), 'bridge-bt')])
         self.assertAlmostEqual(next_at, 1000.5 + bridge_mod.STREAM_PERIOD)
 
     def test_stream_errors_builder_exception_and_write_failure_stop(self):
-        backend, clock, bt, debug = self.make_backend()
-        clock.now = 1000.0
-
         class BadStream:
             def build(self, **kwargs):
                 raise RuntimeError('stream boom')
 
-        backend.stream = BadStream()
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(_opus_payload(0))
-        next_at, keep = backend._stream_step(1000.0)
+        backend, clock, bt, debug = self.make_backend(
+            stream_builder=BadStream().build)
+        clock.now = 1000.0
+
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, opus_pending=[_opus_payload(0)])
+        next_at, keep = backend.stream_step(1000.0)
         self.assertFalse(keep)
         self.assertTrue(backend.stop.is_set())
-        self.assertEqual(backend.stream_errors, 1)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['stream_errors'], 1)
         self.assertEqual(backend.error, 'stream: RuntimeError: stream boom')
         self.assertEqual(bt.attempts, [])
         self.assertEqual(debug.errors, 0)
         self.assertEqual(debug.records, [])
         self.assertEqual(backend.seq, 1)
-        self.assertEqual(backend.opus_count, 0)
-        self.assertEqual(backend.haptic_count, 0)
-        self.assertEqual(backend.stream_packets_full, 0)
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['haptic_count'], 0)
+        self.assertEqual(metrics['stream_packets_full'], 0)
         self.assertEqual(next_at, 1000.0)
 
         # 0x36 write failure: _write_bt_locked records the BT error/debug
         # failure, then the stream step counts stream_errors and stops.
         backend2, clock2, bt2, debug2 = self.make_backend()
         clock2.now = 1000.0
-        with backend2.lock:
-            backend2._stream_activity_started = True
-            backend2._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend2._stream_generation = 1
-            backend2.opus_pending.append(_opus_payload(0))
-            backend2.haptic_pending.append(_haptic_payload(0))
-        backend2._stream_audio_seq = 5
+        backend2.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, audio_seq=5,
+            opus_pending=[_opus_payload(0)],
+            haptic_pending=[_haptic_payload(0)])
 
         def fail_rule(raw):
             if raw[0] == 0x36:
@@ -986,11 +994,12 @@ class StreamFailureGoldenTests(StreamGoldenBase):
             return None
 
         bt2.fail_rule = fail_rule
-        _next_at2, keep2 = backend2._stream_step(1000.0)
+        _next_at2, keep2 = backend2.stream_step(1000.0)
         self.assertFalse(keep2)
         self.assertTrue(backend2.stop.is_set())
-        self.assertEqual(backend2.stream_errors, 1)
-        self.assertEqual(backend2.bt_write_errors, 1)
+        metrics2 = self.metrics(backend2)
+        self.assertEqual(metrics2['stream_errors'], 1)
+        self.assertEqual(metrics2['bt_write_errors'], 1)
         self.assertEqual(backend2.bt_write_error,
                          'BT write failed: OSError: link down')
         self.assertEqual(backend2.error,
@@ -1002,13 +1011,13 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertEqual(bt2.events,
                          [('bt.write', bt2.attempts[0]), ('debug.error',)])
         self.assertEqual(backend2.seq, 1)
-        self.assertEqual(backend2._stream_audio_seq, 6)
-        self.assertEqual(backend2.opus_count, 0)
-        self.assertEqual(backend2.haptic_count, 0)
-        self.assertEqual(backend2.stream_packets_full, 0)
-        with backend2.lock:
-            self.assertEqual(list(backend2.opus_pending), [])
-            self.assertEqual(list(backend2.haptic_pending), [])
+        self.assertEqual(metrics2['audio_seq'], 6)
+        self.assertEqual(metrics2['opus_count'], 0)
+        self.assertEqual(metrics2['haptic_count'], 0)
+        self.assertEqual(metrics2['stream_packets_full'], 0)
+        state2 = self.state(backend2)
+        self.assertEqual(state2['opus_pending'], [])
+        self.assertEqual(state2['haptic_pending'], [])
 
         # on_hid_out 0x31 write failure keeps the same debug/error ordering.
         backend3, _clock3, bt3, debug3 = self.make_backend()
@@ -1019,7 +1028,7 @@ class StreamFailureGoldenTests(StreamGoldenBase):
                                      if raw[0] == 0x31 else None)
         backend3.on_hid_out(bytes(usb_out))
         self.assertTrue(backend3.stop.is_set())
-        self.assertEqual(backend3.bt_write_errors, 1)
+        self.assertEqual(self.metrics(backend3)['bt_write_errors'], 1)
         self.assertEqual(debug3.errors, 1)
         self.assertEqual(debug3.records, [])
         self.assertEqual(len(bt3.attempts), 1)
@@ -1034,89 +1043,94 @@ class StreamCounterAndCleanupGoldenTests(StreamGoldenBase):
     def test_counters_grow_exactly_across_full_haptics_and_idle(self):
         backend, clock, bt, _debug = self.make_backend()
         clock.now = 1000.0
-        with backend.lock:
-            backend._stream_activity_started = True
-            backend._stream_mode = bridge_mod.STREAM_MODE_FULL
-            backend._stream_generation = 1
-            backend.opus_pending.append(_opus_payload(0))
-            backend.haptic_pending.append(_haptic_payload(0))
-        next_at, keep = backend._stream_step(1000.0)
+        backend.pipeline.restore(
+            activity_started=True, mode=bridge_mod.STREAM_MODE_FULL,
+            generation=1, opus_pending=[_opus_payload(0)],
+            haptic_pending=[_haptic_payload(0)])
+        next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
+        metrics = self.metrics(backend)
         self.assertEqual(
-            (backend.opus_count, backend.haptic_count,
-             backend.stream_packets_full, backend.stream_packets_haptics_only,
-             backend.seq, backend._stream_audio_seq),
+            (metrics['opus_count'], metrics['haptic_count'],
+             metrics['stream_packets_full'],
+             metrics['stream_packets_haptics_only'],
+             backend.seq, metrics['audio_seq']),
             (1, 1, 1, 0, 1, 1))
 
         # Haptic-only packet while still in FULL mode: no opus_count bump.
-        with backend.lock:
-            backend.haptic_pending.append(_haptic_payload(1))
-        next_at, keep = backend._stream_step(next_at)
+        backend.pipeline.enqueue_haptic(_haptic_payload(1))
+        next_at, keep = backend.stream_step(next_at)
         self.assertTrue(keep)
+        metrics = self.metrics(backend)
         self.assertEqual(
-            (backend.opus_count, backend.haptic_count,
-             backend.stream_packets_full, backend.stream_packets_haptics_only,
-             backend.seq, backend._stream_audio_seq),
+            (metrics['opus_count'], metrics['haptic_count'],
+             metrics['stream_packets_full'],
+             metrics['stream_packets_haptics_only'],
+             backend.seq, metrics['audio_seq']),
             (1, 2, 2, 0, 2, 2))
 
         # Switch to HAPTICS: 0x32 path bumps only haptic counters.
-        with backend.lock:
-            backend._stream_mode = bridge_mod.STREAM_MODE_HAPTICS
-            backend._stream_generation += 1
-            backend.haptic_pending.append(_haptic_payload(2))
-        next_at, keep = backend._stream_step(next_at)
+        backend.pipeline.restore(
+            mode=bridge_mod.STREAM_MODE_HAPTICS,
+            generation=metrics['generation'] + 1)
+        backend.pipeline.enqueue_haptic(_haptic_payload(2))
+        next_at, keep = backend.stream_step(next_at)
         self.assertTrue(keep)
+        metrics = self.metrics(backend)
         self.assertEqual(
-            (backend.opus_count, backend.haptic_count,
-             backend.stream_packets_full, backend.stream_packets_haptics_only,
-             backend.seq, backend._stream_audio_seq),
+            (metrics['opus_count'], metrics['haptic_count'],
+             metrics['stream_packets_full'],
+             metrics['stream_packets_haptics_only'],
+             backend.seq, metrics['audio_seq']),
             (1, 3, 2, 1, 3, 3))
         self.assertEqual(len(bt.writes), 3)
         self.assertEqual([len(w) for w in bt.writes], [398, 398, 142])
 
         # IDLE / empty queue sends nothing and leaves all counters alone.
-        with backend.lock:
-            backend._stream_mode = bridge_mod.STREAM_MODE_IDLE
-            backend._stream_generation += 1
-        _next_at, keep = backend._stream_step(next_at)
+        backend.pipeline.restore(
+            mode=bridge_mod.STREAM_MODE_IDLE,
+            generation=metrics['generation'] + 1)
+        _next_at, keep = backend.stream_step(next_at)
         self.assertTrue(keep)
+        metrics = self.metrics(backend)
         self.assertEqual(
-            (backend.opus_count, backend.haptic_count,
-             backend.stream_packets_full, backend.stream_packets_haptics_only,
-             backend.seq, backend._stream_audio_seq),
+            (metrics['opus_count'], metrics['haptic_count'],
+             metrics['stream_packets_full'],
+             metrics['stream_packets_haptics_only'],
+             backend.seq, metrics['audio_seq']),
             (1, 3, 2, 1, 3, 3))
         self.assertEqual(len(bt.writes), 3)
 
     def test_close_is_idempotent_and_releases_resources(self):
-        backend, _clock, _bt, _debug = self.make_backend()
+        reservoir = FakeReservoir()
+        downsampler = FakeDownsampler()
+        backend, _clock, _bt, _debug = self.make_backend(
+            reservoir=reservoir, downsampler=downsampler)
         backend.mic = FakeMic()
         backend.mic_denoise = FakeReservoir()
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
         backend.close()
         self.assertTrue(backend._resources_closed)
         self.assertEqual(backend.mic.close_calls, 1)
         self.assertEqual(backend.mic_denoise.close_calls, 1)
-        self.assertEqual(backend.reservoir.close_calls, 1)
-        self.assertEqual(backend.downsampler.close_calls, 1)
+        self.assertEqual(reservoir.close_calls, 1)
+        self.assertEqual(downsampler.close_calls, 1)
         backend.close()
         self.assertEqual(backend.mic.close_calls, 1)
         self.assertEqual(backend.mic_denoise.close_calls, 1)
-        self.assertEqual(backend.reservoir.close_calls, 1)
-        self.assertEqual(backend.downsampler.close_calls, 1)
+        self.assertEqual(reservoir.close_calls, 1)
+        self.assertEqual(downsampler.close_calls, 1)
 
     def test_stop_all_clears_state_writes_off_reports_and_finishes_close(self):
         clock = FakeClock(100.0)
         events = []
         bt = FakeBt(events)
         debug = FakeDebug(events)
-        backend = BridgeBackend(bt, clock=clock, sleep=clock.sleep)
-        old_reservoir = backend.reservoir
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
-        close_fn = getattr(old_reservoir, 'close', None)
-        if callable(close_fn):
-            close_fn()
+        reservoir = FakeReservoir()
+        downsampler = FakeDownsampler()
+        pipeline = BtStreamPipeline(
+            reservoir=reservoir, downsampler=downsampler)
+        backend = BridgeBackend(
+            bt, clock=clock, sleep=clock.sleep, pipeline=pipeline)
         backend.debug = debug
         backend.mic = FakeMic()
         backend.mic_denoise = FakeReservoir()
@@ -1125,8 +1139,8 @@ class StreamCounterAndCleanupGoldenTests(StreamGoldenBase):
         backend.seq = 2
         backend.mic_enabled = True
         backend.iso_out_queue.append(b'iso')
-        backend.opus_pending.append(_opus_payload(0))
-        backend.haptic_pending.append(_haptic_payload(0))
+        backend.pipeline.enqueue_opus(_opus_payload(0))
+        backend.pipeline.enqueue_haptic(_haptic_payload(0))
         backend.hid_in = b'hid'
         backend.hid_in_queue.append(b'queued')
 
@@ -1136,12 +1150,13 @@ class StreamCounterAndCleanupGoldenTests(StreamGoldenBase):
         self.assertIsNone(backend.hid_in)
         self.assertEqual(list(backend.hid_in_queue), [])
         self.assertEqual(list(backend.iso_out_queue), [])
-        self.assertEqual(list(backend.opus_pending), [])
-        self.assertEqual(list(backend.haptic_pending), [])
+        state = backend.pipeline.snapshot()
+        self.assertEqual(state['opus_pending'], [])
+        self.assertEqual(state['haptic_pending'], [])
         self.assertEqual(backend.mic.reset_calls, 1)
         self.assertEqual(backend.mic.close_calls, 1)
-        self.assertEqual(backend.reservoir.close_calls, 1)
-        self.assertEqual(backend.downsampler.close_calls, 1)
+        self.assertEqual(reservoir.close_calls, 1)
+        self.assertEqual(downsampler.close_calls, 1)
         self.assertEqual(backend.mic_denoise.close_calls, 1)
         self.assertTrue(backend._cleanup_done)
         self.assertTrue(backend._finish_close_done)
@@ -1171,18 +1186,19 @@ class StreamCounterAndCleanupGoldenTests(StreamGoldenBase):
         self.assertEqual(len(bt.attempts), 2)
         self.assertEqual(backend.mic.reset_calls, 1)
         self.assertEqual(backend.mic.close_calls, 1)
-        self.assertEqual(backend.reservoir.close_calls, 1)
+        self.assertEqual(reservoir.close_calls, 1)
 
     def test_finish_close_reset_mic_and_exit_callback_idempotent(self):
-        backend, _clock, _bt, _debug = self.make_backend()
+        reservoir = FakeReservoir()
+        downsampler = FakeDownsampler()
+        backend, _clock, _bt, _debug = self.make_backend(
+            reservoir=reservoir, downsampler=downsampler)
         backend.mic = FakeMic()
-        backend.reservoir = FakeReservoir()
-        backend.downsampler = FakeDownsampler()
         backend._finish_close(reset_mic=True)
         self.assertEqual(backend.mic.reset_calls, 1)
         self.assertEqual(backend.mic.close_calls, 1)
-        self.assertEqual(backend.reservoir.close_calls, 1)
-        self.assertEqual(backend.downsampler.close_calls, 1)
+        self.assertEqual(reservoir.close_calls, 1)
+        self.assertEqual(downsampler.close_calls, 1)
         backend._finish_close(reset_mic=True)
         self.assertEqual(backend.mic.reset_calls, 1)
         self.assertEqual(backend.mic.close_calls, 1)

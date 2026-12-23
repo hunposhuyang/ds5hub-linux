@@ -1758,9 +1758,8 @@ class BridgeBackendBoundaryTests(unittest.TestCase):
         time.sleep(0.03)
         self.assertTrue(any(t.is_alive() for t in backend3.threads))
         backend3.on_alt_setting(2, 1)
-        with backend3.lock:
-            backend3.opus_pending.append(b'x' * 200)
-            backend3.haptic_pending.append(b'y' * 64)
+        backend3.pipeline.enqueue_opus(b'x' * 200)
+        backend3.pipeline.enqueue_haptic(b'y' * 64)
         backend3.stop_all()
         deadline = time.monotonic() + 1.0
         while (time.monotonic() < deadline
@@ -1769,11 +1768,11 @@ class BridgeBackendBoundaryTests(unittest.TestCase):
         self.assertTrue(backend3.stop.is_set())
         self.assertEqual(backend3.threads, [])
         self.assertFalse(any(t.is_alive() for t in backend3.threads))
-        with backend3.lock:
-            self.assertEqual(list(backend3.opus_pending), [])
-            self.assertEqual(list(backend3.haptic_pending), [])
-            self.assertIsNone(backend3.hid_in)
-            self.assertEqual(list(backend3.hid_in_queue), [])
+        state3 = backend3.pipeline.snapshot()
+        self.assertEqual(state3['opus_pending'], [])
+        self.assertEqual(state3['haptic_pending'], [])
+        self.assertIsNone(backend3.hid_in)
+        self.assertEqual(list(backend3.hid_in_queue), [])
         self.assertFalse(backend3.mic_enabled)
         with bt3.lock:
             all_writes = list(bt3.writes)

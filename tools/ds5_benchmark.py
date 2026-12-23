@@ -1358,20 +1358,23 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 t0 = time.perf_counter_ns()
                 backend.on_iso_out(payload)
                 times_ms.append((time.perf_counter_ns() - t0) / 1e6)
-                max_opus_q = max(max_opus_q, len(backend.opus_pending))
-                max_hap_q = max(max_hap_q, len(backend.haptic_pending))
-                if backend.iso_out_errors:
-                    error = f"iso_out_errors={backend.iso_out_errors}"
+                live = backend.pipeline.metrics()
+                max_opus_q = max(max_opus_q, live["opus_pending_len"])
+                max_hap_q = max(max_hap_q, live["haptic_pending_len"])
+                if live["iso_out_errors"]:
+                    error = f"iso_out_errors={live['iso_out_errors']}"
                     break
             wall_s = time.perf_counter() - started
             stats = summarize_ms(times_ms)
             audio_s = frames.shape[0] / float(DSP_RATE)
             throughput_x = audio_s / wall_s if wall_s > 0 else None
-            pending_limit = int(getattr(backend, "MAX_PENDING_PACKETS", 3))
-            opus_pending = list(backend.opus_pending)
-            haptic_pending = list(backend.haptic_pending)
-            opus_accounted = int(backend.opus_drops) + len(opus_pending)
-            haptic_accounted = int(backend.haptic_drops) + len(haptic_pending)
+            snapshot = backend.pipeline.snapshot()
+            pending_limit = int(
+                getattr(backend.pipeline, "MAX_PENDING_PACKETS", 3))
+            opus_pending = list(snapshot["opus_pending"])
+            haptic_pending = list(snapshot["haptic_pending"])
+            opus_accounted = int(snapshot["opus_drops"]) + len(opus_pending)
+            haptic_accounted = int(snapshot["haptic_drops"]) + len(haptic_pending)
             packet_conservation_ok = (
                 expected_opus_packets > 0
                 and expected_haptic_packets > 0
@@ -1389,8 +1392,8 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 and any(any(byte != 0 for byte in packet) for packet in haptic_pending)
             )
             output_payloads_ok = opus_payloads_ok and haptic_payloads_ok
-            spk_peak = float(getattr(backend, "spk_peak", 0.0))
-            hap_in_peak = float(getattr(backend, "hap_in_peak", 0.0))
+            spk_peak = float(snapshot["spk_peak"])
+            hap_in_peak = float(snapshot["hap_in_peak"])
             input_identity_ok = (
                 spk_peak >= MIN_NONZERO_PEAK
                 and hap_in_peak >= MIN_NONZERO_PEAK
@@ -1403,7 +1406,7 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 and max_hap_q <= pending_limit
                 and throughput_x is not None
                 and throughput_x >= 1.0
-                and int(backend.iso_out_errors) == 0
+                and int(snapshot["iso_out_errors"]) == 0
                 and packet_conservation_ok
                 and output_payloads_ok
                 and input_identity_ok
@@ -1413,7 +1416,7 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 f"{name} audio={audio_s:.2f}s wall={wall_s:.3f}s throughput={_fmt(throughput_x, 2)}x "
                 f"p50={_fmt(stats.get('p50_ms'))}ms p99={_fmt(stats.get('p99_ms'))}ms "
                 f"opus_q={max_opus_q}/{pending_limit} hap_q={max_hap_q}/{pending_limit} "
-                f"drops={backend.opus_drops}/{backend.haptic_drops} "
+                f"drops={snapshot['opus_drops']}/{snapshot['haptic_drops']} "
                 f"packets={opus_accounted}/{expected_opus_packets},"
                 f"{haptic_accounted}/{expected_haptic_packets} "
                 f"payloads_ok={output_payloads_ok}"
@@ -1431,8 +1434,8 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 "pending_limit": pending_limit,
                 "final_opus_queue": len(opus_pending),
                 "final_haptic_queue": len(haptic_pending),
-                "opus_drops": int(backend.opus_drops),
-                "haptic_drops": int(backend.haptic_drops),
+                "opus_drops": int(snapshot["opus_drops"]),
+                "haptic_drops": int(snapshot["haptic_drops"]),
                 "opus_packets_accounted": opus_accounted,
                 "haptic_packets_accounted": haptic_accounted,
                 "expected_opus_packets": expected_opus_packets,
@@ -1442,8 +1445,8 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 "haptic_payloads_ok": haptic_payloads_ok,
                 "output_payloads_ok": output_payloads_ok,
                 "input_identity_ok": input_identity_ok,
-                "iso_out_errors": int(backend.iso_out_errors),
-                "iso_out_drops": int(backend.iso_out_drops),
+                "iso_out_errors": int(snapshot["iso_out_errors"]),
+                "iso_out_drops": int(snapshot["iso_out_drops"]),
                 "spk_peak": _round(spk_peak, 5),
                 "hap_in_peak": _round(hap_in_peak, 5),
             }
@@ -1453,7 +1456,7 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 f"call latency: {_stat_text(stats)}",
                 f"queue watermarks: opus_pending={max_opus_q}/{pending_limit} "
                 f"haptic_pending={max_hap_q}/{pending_limit} "
-                f"drops opus={backend.opus_drops} haptic={backend.haptic_drops}",
+                f"drops opus={snapshot['opus_drops']} haptic={snapshot['haptic_drops']}",
                 f"packet conservation: opus drops+pending={opus_accounted} "
                 f"expected={expected_opus_packets}; haptic drops+pending={haptic_accounted} "
                 f"expected={expected_haptic_packets}; payloads_ok={output_payloads_ok}; "
@@ -2347,18 +2350,19 @@ def _boundary_bridge_iso_queue(mods: SimpleNamespace, checks: List[CheckResult])
         for frame in frames:
             backend.submit_iso_out(frame)
         queue = list(backend.iso_out_queue)
+        drops_count = int(backend.pipeline.metrics()["iso_out_drops"])
         retained = len(queue) == limit and queue == frames[-limit:]
-        drops = int(backend.iso_out_drops) == total - limit
+        drops = drops_count == total - limit
         status = STATUS_PASS if retained and drops else STATUS_FAIL
         add_check(
             checks, "boundary", "boundary.bridge_iso_queue", "BridgeBackend ISO_OUT queue bound",
             status,
-            f"limit={limit} submitted={total} kept={len(queue)} drops={backend.iso_out_drops}",
+            f"limit={limit} submitted={total} kept={len(queue)} drops={drops_count}",
             metrics={
                 "limit": limit,
                 "submitted": total,
                 "queue_len": len(queue),
-                "drops": int(backend.iso_out_drops),
+                "drops": drops_count,
                 "kept_latest": queue == frames[-limit:],
             },
             details=[
@@ -2399,29 +2403,23 @@ def _boundary_bridge_pending_queues(mods: SimpleNamespace, checks: List[CheckRes
             def close(self) -> None:
                 return None
 
-        backend = cls(FakeBtDevice())
-        original_reservoir = getattr(backend, "reservoir", None)
-        original_downsampler = getattr(backend, "downsampler", None)
-        for original in (original_reservoir, original_downsampler):
-            close_fn = getattr(original, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-        backend.reservoir = _ManyPackets(0x40, 200)
-        backend.downsampler = _ManyPackets(0x80, 64)
+        backend = cls(
+            FakeBtDevice(),
+            reservoir=_ManyPackets(0x40, 200),
+            downsampler=_ManyPackets(0x80, 64),
+        )
         frames = np.full((48, 4), 1000, dtype=np.int16)
         backend.on_iso_out(frames.astype("<i2").tobytes())
-        opus_queue = list(backend.opus_pending)
-        hap_queue = list(backend.haptic_pending)
+        snapshot = backend.pipeline.snapshot()
+        opus_queue = list(snapshot["opus_pending"])
+        hap_queue = list(snapshot["haptic_pending"])
         expected_last = [bytes([0x40, i & 0xFF]) + bytes(198) for i in range(10 - limit, 10)]
         expected_last_hap = [bytes([0x80, i & 0xFF]) + bytes(62) for i in range(10 - limit, 10)]
         ok = (
             len(opus_queue) == limit
             and len(hap_queue) == limit
-            and int(backend.opus_drops) == 10 - limit
-            and int(backend.haptic_drops) == 10 - limit
+            and int(snapshot["opus_drops"]) == 10 - limit
+            and int(snapshot["haptic_drops"]) == 10 - limit
             and opus_queue == expected_last
             and hap_queue == expected_last_hap
         )
@@ -2430,18 +2428,17 @@ def _boundary_bridge_pending_queues(mods: SimpleNamespace, checks: List[CheckRes
             checks, "boundary", "boundary.bridge_pending_queues", "BridgeBackend pending queues",
             status,
             f"limit={limit} opus={len(opus_queue)} haptic={len(hap_queue)} "
-            f"drops={backend.opus_drops}/{backend.haptic_drops}",
+            f"drops={snapshot['opus_drops']}/{snapshot['haptic_drops']}",
             metrics={
                 "limit": limit,
                 "opus_len": len(opus_queue),
                 "haptic_len": len(hap_queue),
-                "opus_drops": int(backend.opus_drops),
-                "haptic_drops": int(backend.haptic_drops),
+                "opus_drops": int(snapshot["opus_drops"]),
+                "haptic_drops": int(snapshot["haptic_drops"]),
                 "kept_latest": ok,
             },
             details=[
-                "公开属性 reservoir/downsampler 替换为每次返回 10 个包的测试替身"
-                "（替换前显式 close 原对象以释放 OpusEncoder），"
+                "通过 BridgeBackend 构造参数注入每次返回 10 个包的 codec 测试替身，"
                 "验证 MAX_PENDING_PACKETS 上限与最新包保留策略。",
             ],
             threshold=True,

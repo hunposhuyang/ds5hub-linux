@@ -589,9 +589,9 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
         except RuntimeError as exc:
             self.skipTest(f"libopus unavailable: {exc}")
 
-    def _new_bridge_backend(self):
+    def _new_bridge_backend(self, **kwargs):
         try:
-            return BridgeBackend(_FakeBt())
+            return BridgeBackend(_FakeBt(), **kwargs)
         except RuntimeError as exc:
             self.skipTest(f"libopus unavailable for BridgeBackend: {exc}")
 
@@ -773,18 +773,21 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
                 expected_packets = (
                     (total_frames * 15 // 16) // bc.OPUS_FRAME_SAMPLES)
                 self.assertGreater(expected_packets, 0)
-                for queue_name, drops_attr, packet_bytes in (
+                snapshot = backend.pipeline.snapshot()
+                metrics = backend.pipeline.metrics()
+                pending_limit = backend.pipeline.MAX_PENDING_PACKETS
+                for queue_name, drops_key, packet_bytes in (
                     ("opus_pending", "opus_drops", 200),
                     ("haptic_pending", "haptic_drops", 64),
                 ):
-                    pending = getattr(backend, queue_name)
-                    drops = getattr(backend, drops_attr)
+                    pending = snapshot[queue_name]
+                    drops = metrics[drops_key]
                     self.assertLessEqual(
-                        len(pending), backend.MAX_PENDING_PACKETS,
+                        len(pending), pending_limit,
                         msg=f"{queue_name} chunk={chunk_size}")
                     self.assertEqual(
                         len(pending),
-                        min(expected_packets, backend.MAX_PENDING_PACKETS),
+                        min(expected_packets, pending_limit),
                         msg=f"{queue_name} chunk={chunk_size}")
                     self.assertEqual(
                         drops + len(pending), expected_packets,
@@ -808,10 +811,10 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
                     "throughput_x_realtime": throughput,
                     "per_chunk_ms": stats,
                     "packets_generated": expected_packets,
-                    "opus_pending": len(backend.opus_pending),
-                    "haptic_pending": len(backend.haptic_pending),
-                    "opus_drops": backend.opus_drops,
-                    "haptic_drops": backend.haptic_drops,
+                    "opus_pending": len(snapshot["opus_pending"]),
+                    "haptic_pending": len(snapshot["haptic_pending"]),
+                    "opus_drops": metrics["opus_drops"],
+                    "haptic_drops": metrics["haptic_drops"],
                 }
             finally:
                 backend.stop_all()
@@ -829,22 +832,24 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
                 frames[:, 3] = value
                 backend.on_iso_out(frames.tobytes())
                 count = index + 1
-                limit = backend.MAX_PENDING_PACKETS
+                snapshot = backend.pipeline.snapshot()
+                metrics = backend.pipeline.metrics()
+                limit = backend.pipeline.MAX_PENDING_PACKETS
                 expected_len = min(count, limit)
                 expected_drops = max(0, count - limit)
-                self.assertEqual(len(backend.opus_pending), expected_len)
-                self.assertEqual(len(backend.haptic_pending), expected_len)
-                self.assertEqual(backend.opus_drops, expected_drops)
-                self.assertEqual(backend.haptic_drops, expected_drops)
+                self.assertEqual(len(snapshot["opus_pending"]), expected_len)
+                self.assertEqual(len(snapshot["haptic_pending"]), expected_len)
+                self.assertEqual(metrics["opus_drops"], expected_drops)
+                self.assertEqual(metrics["haptic_drops"], expected_drops)
                 self.assertTrue(all(len(p) == 200
-                                    for p in backend.opus_pending))
+                                    for p in snapshot["opus_pending"]))
                 self.assertTrue(all(len(p) == 64
-                                    for p in backend.haptic_pending))
+                                    for p in snapshot["haptic_pending"]))
                 expected_s8 = [v // 256 for v in
                                values[max(0, count - limit):count]]
                 actual_s8 = [
                     int(np.frombuffer(p, dtype=np.int8)[0])
-                    for p in backend.haptic_pending
+                    for p in snapshot["haptic_pending"]
                 ]
                 self.assertEqual(actual_s8, expected_s8,
                                  msg=f"count={count}")
@@ -852,8 +857,6 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
             backend.stop_all()
 
     def test_bridge_downstream_drops_oldest_for_both_queues(self):
-        backend = self._new_bridge_backend()
-
         class TaggedReservoir:
             def feed(self, left, right):
                 return [bytes([0x40, index]) + bytes(198)
@@ -864,37 +867,28 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
                 return [bytes([0x80, index]) + bytes(62)
                         for index in range(5)]
 
-        original_reservoir = backend.reservoir
-        original_downsampler = backend.downsampler
-        for original in (original_reservoir, original_downsampler):
-            close_fn = getattr(original, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-        backend.reservoir = TaggedReservoir()
-        backend.downsampler = TaggedDownsampler()
+        backend = self._new_bridge_backend(
+            reservoir=TaggedReservoir(), downsampler=TaggedDownsampler())
         try:
             frames = _make_4ch_s16(48, seed=55)
             backend.on_iso_out(frames.tobytes())
-            limit = backend.MAX_PENDING_PACKETS
+            snapshot = backend.pipeline.snapshot()
+            metrics = backend.pipeline.metrics()
+            limit = backend.pipeline.MAX_PENDING_PACKETS
             self.assertGreaterEqual(limit, 1)
-            self.assertEqual(len(backend.opus_pending), limit)
-            self.assertEqual(len(backend.haptic_pending), limit)
-            self.assertEqual(backend.opus_drops, 5 - limit)
-            self.assertEqual(backend.haptic_drops, 5 - limit)
+            self.assertEqual(len(snapshot["opus_pending"]), limit)
+            self.assertEqual(len(snapshot["haptic_pending"]), limit)
+            self.assertEqual(metrics["opus_drops"], 5 - limit)
+            self.assertEqual(metrics["haptic_drops"], 5 - limit)
             self.assertEqual(
-                list(backend.opus_pending),
+                snapshot["opus_pending"],
                 [bytes([0x40, index]) + bytes(198)
                  for index in range(5 - limit, 5)])
             self.assertEqual(
-                list(backend.haptic_pending),
+                snapshot["haptic_pending"],
                 [bytes([0x80, index]) + bytes(62)
                  for index in range(5 - limit, 5)])
         finally:
-            backend.reservoir = original_reservoir
-            backend.downsampler = original_downsampler
             backend.stop_all()
 
     def test_bridge_iso_out_submit_queue_is_bounded(self):
@@ -905,7 +899,8 @@ class BluetoothCodecLatencyTests(unittest.TestCase):
             for frame in frames:
                 backend.submit_iso_out(frame)
             self.assertEqual(len(backend.iso_out_queue), limit)
-            self.assertEqual(backend.iso_out_drops, 3)
+            self.assertEqual(
+                backend.pipeline.metrics()["iso_out_drops"], 3)
             self.assertEqual(list(backend.iso_out_queue), frames[-limit:])
         finally:
             backend.stop_all()
