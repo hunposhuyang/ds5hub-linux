@@ -1,0 +1,117 @@
+# ADR-0005: 蓝牙音频/触觉流边界与所有权
+
+- 状态：Proposed
+- 日期：2026-12-23
+- 关联路线图：P0-01 全带宽触觉波形直通、P0-02 高品质蓝牙降采样链、P0-03 低延迟与缓冲工程、P0-04 统一输出调度器
+- 决策者：待评审
+
+## 背景与问题
+
+0x32/0x36 蓝牙流的状态和规则当前分散在 `ds5/bridge.py`（约 20 个字段、`on_iso_out`、
+`_stream_loop`、`_write_bt_locked`）、`ds5/btcodec.py`（`SpeakerReservoir`、
+`HapticDownsampler`）与 `ds5/hidproto.py`（`StreamReport` 内部 `audio_seq`/`seq`）。
+`HAPTIC_SILENCE_LEVEL=255` 硬编码了旧 `HapticDownsampler` 的 `/3840` 截断公式；
+测试依赖 `_stream_mode`、`_audio_active_until` 等私有字段；ADR-0004 还计划替换
+downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需要显式记录。
+
+## 决策
+
+引入深 module `BtStreamPipeline` 收拢蓝牙流的策略与状态，并明确所有权、锁与迁移顺序。
+
+### 所有权
+
+- `BridgeBackend` 保留 transport 层：4-bit 包 `seq`（0x31、mic 控制 0x32、haptics-only
+  0x32、0x36 共用线序）、`ioctl_lock`、`bt.write_report`、`debug.record_output`/
+  `record_output_error`、`common47`、`mic_enabled`、0x31 发送、mic 控制 0x32、RX、UAC
+  音频控制值与 `audio_lock`、线程与生命周期（start/stop/close/reaper）。
+- `BtStreamPipeline` 拥有流策略层：8-bit `audio_seq`、静音门控阈值（haptic 原始峰值
+  255、speaker 后增益峰值 2）、`FULL/HAPTICS/IDLE` 模式与保持窗口、首块强制 active、
+  `opus_pending`/`haptic_pending` 队列与 drop-oldest、节拍计划、codec 编排
+  （`SpeakerReservoir`/`HapticDownsampler`）、`_haptics_only_available` 降级标志与
+  0x32 回退决策、流计数与 stream 指标。
+- `StreamReport` 改为纯函数 builder，显式接收 `seq`/`audio_seq`/`common47`/`mic`/
+  `latency`；生产路径不再维护内部计数器，测试与工具同步迁移。
+- 静音门控阈值属于 pipeline 策略，不属于 codec interface；codec 只保留
+  `feed`/`reset`/`close`。speaker 门控比较乘过 UAC 增益后的峰值，haptic 门控比较
+  原始峰值；`SpeakerReservoir` 不参与门控。
+- 后端每块向 pipeline 提供一次 speaker gain 快照；保持现有 `_speaker_gain` 行为
+  （每块一次；是否改为单次原子读取另行决定）。
+
+### 锁与发送事务
+
+- 锁层级：`_mic_toggle_lock -> ioctl_lock -> backend.lock -> pipeline.lock`；
+  `audio_lock` 只做短的音频控制快照，不跨越蓝牙写或 pipeline 状态锁；现有
+  `_mic_control_lock`/`_lifecycle_lock` 不改变其生命周期边界。
+- `ioctl_lock` 不跨越 sleep 或 codec feed，但覆盖“写前刷新 → `seq`/`audio_seq`
+  分配 → 0x32 写入 → 回退决策与序号重分配 → 0x36 写入”的完整临界区；两次写入共享
+  第一次的 `common`/`mic` 快照。
+- `backend.lock` / `pipeline.lock` 不跨越蓝牙写入；codec 编码在 pipeline 状态锁外；
+  `finalize` 只比较已存储的 mode/generation，不按 `now` 重新做窗口过期。
+- 发送采用 `reserve`/`finalize` 两阶段，保留“sleep 前取包、drop-oldest、写前刷新与
+  陈旧包转换”的现有语义；pipeline 只接收 `now` 参数，不调用 sleep/Condition；
+  driver 线程与节拍等待留在 backend。
+- 写结果由 backend 以显式结果（成功/短写/异常）返回；pipeline 决定回退并产出 0x36
+  规格，backend 在同一 `ioctl_lock` 事务内执行。0x32 与 mic 控制 0x32 使用显式类型
+  区分，不按报文内容猜测。错误计数、短写判定与 `debug` 记录保持现有语义。
+
+### 行为保持与迁移
+
+- 本次为纯结构重构，默认行为逐字节/逐计数不变；#11（0x32 回退时 `audio_seq` 与
+  4-bit `seq` 双递增）、#12（0x32 失败后永久降级）、#13（0x32 写阻塞期间模式切
+  IDLE 的竞态）作为 known-current characterization 保留，不在本次修复。
+- 动代码前先加最小可测 hook（clock/stream driver），用 fake clock、fake codec/writer
+  冻结 golden，覆盖 silent first block、`FULL→IDLE`、`FULL→HAPTICS→FULL`、窗口过期、
+  0x32 回退（含 #11/#12/#13）、mic 控制与 0x36 交错、`common47` 更新、`audio_seq`/
+  `seq` 回绕、空队列/idle 不消耗序号、`next_at` 重对齐、latency 字节、错误与 stop、
+  `debug.record_output`/`record_output_error` 顺序与 source、计数精确增长、
+  HAPTICS↔FULL 时 `haptic_pending` 保留而 `opus_pending` 丢弃、`opus_discarded`、
+  首块空帧不触发、close/reaper 与 `stop_all` 清理。
+- `tools/baseline_measure.py` 增加确定性 `stream` 段并记录 `opus_version()`；真实
+  Opus 与 fake codec 分层验证，golden 复用同一 encoder 实例（`reset` 不清 Opus 状态）。
+- 迁移顺序：
+  0. 前置可测性改造（行为不变）+ 冻结 golden 与 `stream` 基线；
+  1. `hidproto` 的 stream builder 纯函数化，同步迁移 tests/tools；
+  2. 一次性抽出 `BtStreamPipeline`（mode/窗口/队列/codec/`audio_seq`/降级标志一起搬）；
+  3. 迁移 tests/tools 到公开 interface，保留真实线程的线序/并发集成测试；
+  4. 更新文档与 ADR。
+
+## 候选方案（未采用）
+
+- 保留 `BridgeBackend` 现状只加一层转发：interface 不变窄，复杂度仍在原处。
+- 先抽“不含 codec/report 的纯策略 pipeline”：队列、`audio_seq`、降级标志归属未搬，
+  会产生两套状态与接口返工。
+- 由 codec 声明“输入活动/输出全零”分类：切换 downsampler 会改变静音门控/0x32 省电
+  逻辑，与 ADR-0004 冲突；dither 也使“零输入输出全零”不稳定。
+- 写前才弹队列的一阶段 API：会改变 drop-oldest 与陈旧包转换的可见语义，需单独决策。
+
+## 验收标准
+
+- [ ] golden 行为等价场景通过，且 #11/#12/#13 known-current 行为与 golden 一致。
+- [ ] 所有权与锁契约有测试覆盖：并发 mic 控制/0x31/stream 线序、短写、错误计数、
+  `debug` 记录、`stop` 语义、`stop_all`/`close`/reaper。
+- [ ] tests/tools 通过公开 interface 操作流状态，不依赖流私有字段；保留真实线程集成测试。
+- [ ] 完整测试套件、`tools/baseline_measure.py` 与 `tools/ds5_benchmark.py` 通过。
+- [ ] ADR-0004、`docs/roadmap-issues.md` 与 `docs/adr/README.md` 已同步。
+- [ ] #11/#12/#13 在新 ADR/实现说明中关联，且未被本次重构意外修复。
+
+## 不做范围
+
+- 修复 #11/#12/#13。
+- 实现 ADR-0002 的样本时钟/`due_sample`、ADR-0003 的输出仲裁、ADR-0001 的波形直通通道。
+- 修改蓝牙 HID 报文布局、CRC、包频、固件或 USB 路径。
+
+## 风险与未验证项
+
+- 回退事务与锁层级复杂，需并发测试才能真正证明无死锁/错序。
+- `StreamReport` 纯函数化牵动多个测试与 `tools/ds5_benchmark.py`，迁移范围较大。
+- golden 受 libopus 版本/浮点差异影响，需记录版本并区分 fake codec 与真实编码层。
+- #13 竞态在纯重构中保留，需显式标注避免被误认为已修复。
+
+## 参考
+
+- `ds5/bridge.py`、`ds5/btcodec.py`、`ds5/hidproto.py`、`ds5/btmic.py`
+- `tests/test_bridge.py`、`tests/test_hidproto.py`、`tests/test_latency_scenarios.py`、
+  `tests/test_performance_boundaries.py`、`tests/test_behavior_boundaries.py`
+- `tools/baseline_measure.py`、`tools/ds5_benchmark.py`
+- `docs/adr/0001-haptic-waveform-bus.md` ~ `docs/adr/0004-bt-downsample-quantization.md`
+- GitHub issues #11、#12、#13

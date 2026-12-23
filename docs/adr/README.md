@@ -20,6 +20,7 @@
 | [0002](0002-latency-and-clock-contract.md) | 延迟预算与样本时钟契约 | Proposed |
 | [0003](0003-output-arbitration.md) | 输出调度与来源仲裁 | Proposed |
 | [0004](0004-bt-downsample-quantization.md) | 蓝牙触觉降采样与量化 | Proposed |
+| [0005](0005-bt-stream-pipeline-boundary.md) | 蓝牙音频/触觉流边界与所有权 | Proposed |
 
 ## 基线测量
 

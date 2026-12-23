@@ -1,0 +1,29 @@
+# DS5Hub Linux
+
+DualSense / DualSense Edge 在 Linux 下的桥接、触觉、音频与调试上下文。
+
+## Language
+
+**蓝牙桥接（Bluetooth bridge）**：
+将蓝牙连接的手柄经 USB/IP 虚拟为 USB 复合设备，供内核驱动与音频子系统接管的工作方式。
+_Avoid_：蓝牙转发、BT proxy
+
+**蓝牙流（Bluetooth stream）**：
+蓝牙连接下把手柄扬声器与握把触觉数据送往手柄的音频通路。
+_Avoid_：蓝牙音频管线、BT audio pipeline
+
+**仅触觉流（haptics-only）**：
+没有扬声器输出时，只承载握把触觉数据的**蓝牙流**形态。
+_Avoid_：0x32 流、省电音频
+
+**流模式（stream mode）**：
+**蓝牙流**的工作模式：**全量模式（FULL）**同时传输扬声器与触觉；**仅触觉模式（HAPTICS）**只传输触觉；**空闲模式（IDLE）**不发送流报文。
+_Avoid_：stream state、功率模式
+
+**静音门控（silence gate）**：
+根据输入峰值与保持窗口判断是否仍有活动信号、是否需要发送**蓝牙流**的策略。
+_Avoid_：音量阈值、mute detection
+
+**音频序号（audio_seq）**：
+**蓝牙流**中标识音频数据连续性的序号。
+_Avoid_：音乐序号、opus 序号

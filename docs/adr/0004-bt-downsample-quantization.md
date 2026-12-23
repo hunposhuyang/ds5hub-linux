@@ -48,7 +48,8 @@
 
 采用**方案 A**，先用基线脚本量化现状，再以离线测试（频率响应、THD、量化噪声、
 golden vectors）验证新降采样器；实现时保留旧实现作特性开关对照，实机 A/B 后再切换
-默认。开关和默认值需确保不改变静音门控/0x32 省电逻辑。
+默认。开关和默认值需确保不改变静音门控/0x32 省电逻辑；静音门控阈值与流模式由
+`BtStreamPipeline` 的策略层持有，不随 downsampler 实现变化（见 ADR-0005）。
 
 ## 验收标准（可测量）
 
@@ -66,8 +67,9 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
 
 ## 迁移与回退
 
-先作为独立模块与测试实现；在 `BridgeBackend` 中通过配置开关选择新旧 downsampler，
-默认短暂保持旧实现，实机验证通过后切换默认并保留开关回退；旧 golden 输出保留用于对比。
+先作为独立模块与测试实现；在 `BtStreamPipeline` 的 codec 注入点通过配置开关选择
+新旧 downsampler（见 ADR-0005），默认短暂保持旧实现，实机验证通过后切换默认并保留
+开关回退；旧 golden 输出保留用于对比。
 
 ## 风险与未验证项
 
@@ -80,4 +82,5 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
 
 - `ds5/btcodec.py` `HapticDownsampler`、`ds5/hidproto.py` `StreamReport`
 - `tools/baseline_measure.py`
+- `docs/adr/0005-bt-stream-pipeline-boundary.md`
 - 社区协议资料：DualSense BT `0x32`/`0x36` 触觉 3 kHz 8-bit 立体声 32 帧
