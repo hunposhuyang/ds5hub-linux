@@ -116,6 +116,6 @@ AppImage 会从构建主机打包运行时、GTK/音频库、numpy/scipy 及可�
 
 ## 发布产物要求
 
-- 随附 `LICENSE`、`LICENSES/`（含 `PS5Haptics-MIT.txt` 与 `AppImage-type2-runtime-MIT.txt`）与本文件 `THIRD_PARTY_NOTICES.md`。
+- 随附 `LICENSE`、`LICENSES/`（含 `PS5Haptics-MIT.txt`、`dualshock-tools-MIT.txt` 与 `AppImage-type2-runtime-MIT.txt`）与本文件 `THIRD_PARTY_NOTICES.md`。
 - 在“关于”或文档中保留项目版权、上游致谢与无关联声明。
 - 发布前按实际 AppDir 核对第三方组件清单与许可证，必要时补充完整许可证文本。

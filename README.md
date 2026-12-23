@@ -83,7 +83,7 @@ bash tools/build_release.sh     # 在 Ubuntu 22.04 基线一键构建 AppImage�
 
 ## 许可
 
-本项目源码采用 MIT 许可证，见 [LICENSE](LICENSE)。AppImage 等发布产物可能捆绑的第三方组件及其许可证义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；其中 PS5Haptics 的 MIT 许可证全文见 [LICENSES/PS5Haptics-MIT.txt](LICENSES/PS5Haptics-MIT.txt)。发布包（AppImage 与 tar.gz）也会将 `LICENSE`、`README.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/` 随附在 `usr/share/doc/ds5hub-linux/`。
+本项目源码采用 MIT 许可证，见 [LICENSE](LICENSE)。AppImage 等发布产物可能捆绑的第三方组件及其许可证义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；其中 PS5Haptics 的 MIT 许可证全文见 [LICENSES/PS5Haptics-MIT.txt](LICENSES/PS5Haptics-MIT.txt)，dualshock-tools 的 MIT 许可证全文见 [LICENSES/dualshock-tools-MIT.txt](LICENSES/dualshock-tools-MIT.txt)。发布包（AppImage 与 tar.gz）也会将 `LICENSE`、`README.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/` 随附在 `usr/share/doc/ds5hub-linux/`。
 
 本项目与 Sony Interactive Entertainment 无关联，未获其认可或授权；“DualSense”等名称仅用于说明兼容设备。
 

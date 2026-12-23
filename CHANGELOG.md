@@ -2,7 +2,7 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
-## [未发布]
+## [0.3.0] - 2026-12-23
 
 ### 新增
 
@@ -11,9 +11,13 @@
 - 新增 USB 有线 DualSense / DualSense Edge 摇杆校准与微调（官方原装检查、中心快速/四步校准、外圈 36 扇区 4 圈校准、12 项微调、手柄/键盘联动、L2/R2 自动找外圈、临时生效与撤销、写入保护检查、电量 ≥30% 与输入 SAVE 确认的永久保存、校准记录/恢复）。协议参考 dualshock-tools（MIT）与 GamepadTester.cn 的公开实现行为，详见 `THIRD_PARTY_NOTICES.md`。
 - 配置新增 `haptic_preset`、`haptic_intensity`、`haptic_low_boost`、`haptic_detail_boost`（均带严格范围校验）。
 
+### 文档与许可
+
+- 更新 README 功能与校准安全说明；`THIRD_PARTY_NOTICES.md` 增加 dualshock-tools（MIT）参考说明，新增 `LICENSES/dualshock-tools-MIT.txt` 并随发布包分发。
+
 ### 构建与测试
 
-- 新增触觉配置/混合器统计、DebugState 与诊断包、校准协议/状态机/历史存储、引擎集成等离线单元测试；完整测试套件通过（1108 项，12 项硬件/环境相关跳过）。
+- 新增触觉配置/混合器统计、DebugState 与诊断包、校准协议/状态机/历史存储、引擎集成等离线单元测试；完整测试套件通过（1114 项，12 项硬件/环境相关跳过）。
 
 ## [0.2.1] - 2026-12-23
 
