@@ -6,6 +6,7 @@ Deterministic host-side measurements (no controller/audio server required):
 * dsp:        HapticEngine per-block processing time and output band energy
 * mixer:      event -> HapticMixer response and processing statistics
 * downsample: current 48k -> 3k S8 Bluetooth haptics frequency response / THD
+* stream:     deterministic BT 0x36/0x32 stream mode/sequence/queue scenario
 * latency:    documented buffer/queue model (not an end-to-end hardware test)
 
 Run with the project venv (requires numpy/scipy), for example:
@@ -31,6 +32,7 @@ if str(ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from ds5 import __version__, hidproto  # noqa: E402
+from ds5.bridge import STREAM_PERIOD, BridgeBackend  # noqa: E402
 from ds5.btcodec import (  # noqa: E402
     HAPTIC_BLOCK_SAMPLES_45K,
     HAPTIC_OUTPUT_FRAMES,
@@ -38,6 +40,7 @@ from ds5.btcodec import (  # noqa: E402
     HAPTIC_RATE,
     INPUT_RATE,
     HapticDownsampler,
+    opus_version,
 )
 from ds5.dsp import HOP, RATE, HapticEngine  # noqa: E402
 from ds5.event_proto import Event  # noqa: E402
@@ -274,6 +277,248 @@ def measure_downsample(duration_s=0.35):
     }
 
 
+class _BaselineClock:
+    def __init__(self, now=1000.0):
+        self.now = float(now)
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, delay):
+        delay = float(delay)
+        self.sleeps.append(delay)
+        self.now += delay
+
+
+class _BaselineBt:
+    def __init__(self):
+        self.writes = []
+
+    def write_report(self, data):
+        raw = bytes(data)
+        self.writes.append(raw)
+        return len(raw)
+
+    def read_report(self, size=78, timeout_ms=50):
+        return None
+
+
+class _BaselineReservoir:
+    def __init__(self):
+        self.feed_calls = 0
+        self.reset_calls = 0
+        self.close_calls = 0
+
+    def feed(self, left, right):
+        index = self.feed_calls
+        self.feed_calls += 1
+        return [b'\x40' + bytes((index & 0xFF,)) + bytes(198)]
+
+    def reset(self):
+        self.reset_calls += 1
+
+    def close(self):
+        self.close_calls += 1
+
+
+class _BaselineDownsampler:
+    def __init__(self):
+        self.feed_calls = 0
+        self.reset_calls = 0
+        self.close_calls = 0
+
+    def feed(self, left, right):
+        index = self.feed_calls
+        self.feed_calls += 1
+        return [b'\x80' + bytes((index & 0xFF,)) + bytes(62)]
+
+    def reset(self):
+        self.reset_calls += 1
+
+    def close(self):
+        self.close_calls += 1
+
+
+def _stream_frames(speaker=0, haptic=0, count=4):
+    arr = np.zeros((count, 4), dtype=np.int16)
+    if speaker:
+        arr[:, 0] = speaker
+        arr[:, 1] = speaker
+    if haptic:
+        arr[:, 2] = haptic
+        arr[:, 3] = haptic
+    return arr.tobytes()
+
+
+def _safe_opus_version():
+    try:
+        return opus_version()
+    except Exception as exc:
+        return f'unavailable: {type(exc).__name__}: {exc}'
+
+
+def _stream_report_kind(raw):
+    if raw[0] == hidproto.BT_STREAM_ID and len(raw) == hidproto.BT_STREAM_SIZE:
+        return 'stream_0x36'
+    if raw[0] == hidproto.BT_HAPTICS_ONLY_ID and len(raw) == 142:
+        if len(raw) > 3 and raw[3] == 0x04:
+            return 'haptics_only_0x32'
+        return 'mic_control_0x32'
+    if raw[0] == hidproto.BT_OUTPUT_ID and len(raw) == hidproto.BT_OUTPUT_SIZE:
+        return 'output_0x31'
+    return f'unknown_0x{raw[0]:02x}'
+
+
+def _stream_report_summary(raw):
+    kind = _stream_report_kind(raw)
+    entry = {
+        'kind': kind,
+        'report_id': raw[0],
+        'size': len(raw),
+        'seq_nibble': (raw[1] >> 4) & 0x0F if len(raw) > 1 else None,
+    }
+    if kind == 'stream_0x36':
+        entry.update({
+            'audio_seq': raw[10],
+            'mic': bool(raw[4] & 0x01),
+            'latency_byte': raw[9],
+            'crc_tail_hex': bytes(raw[394:398]).hex(),
+            'crc_ok': bytes(raw[394:398]) == bytes(
+                hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, raw)),
+        })
+    elif kind == 'haptics_only_0x32':
+        entry.update({
+            'audio_seq': raw[7],
+            'mic': bool(raw[4] & 0x01),
+            'latency_bytes': [raw[5], raw[6]],
+            'crc_tail_hex': bytes(raw[138:142]).hex(),
+            'crc_ok': bytes(raw[138:142]) == bytes(
+                hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, raw)),
+        })
+    elif kind == 'mic_control_0x32':
+        entry.update({
+            'enable': bool(raw[4] & 0x01),
+            'crc_tail_hex': bytes(raw[138:142]).hex(),
+            'crc_ok': bytes(raw[138:142]) == bytes(
+                hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, raw)),
+        })
+    elif kind == 'output_0x31':
+        entry.update({
+            'crc_tail_hex': bytes(raw[74:78]).hex(),
+            'crc_ok': bytes(raw[74:78]) == bytes(
+                hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, raw)),
+        })
+    return entry
+
+
+def measure_stream():
+    """Run a deterministic fake-clock/fake-codec BT stream scenario.
+
+    All returned fields describe exact sizes, CRC, sequences, mode transitions
+    and queue/counter evolution.  Only ``info.wall_time_ms`` is timing data
+    and informational; it is excluded from deterministic comparisons.
+    """
+    started = time.perf_counter()
+    clock = _BaselineClock(1000.0)
+    bt = _BaselineBt()
+    backend = BridgeBackend(bt, clock=clock, sleep=clock.sleep)
+    old_reservoir = backend.reservoir
+    backend.reservoir = _BaselineReservoir()
+    backend.downsampler = _BaselineDownsampler()
+    close_fn = getattr(old_reservoir, 'close', None)
+    if callable(close_fn):
+        close_fn()
+
+    modes = [backend._stream_mode]
+    queue_counts = []
+
+    def record_mode():
+        mode = backend._stream_mode
+        if mode != modes[-1]:
+            modes.append(mode)
+
+    def record_queue(event):
+        with backend.lock:
+            queue_counts.append({
+                'event': event,
+                'mode': backend._stream_mode,
+                'opus_pending': len(backend.opus_pending),
+                'haptic_pending': len(backend.haptic_pending),
+                'opus_drops': int(backend.opus_drops),
+                'haptic_drops': int(backend.haptic_drops),
+                'opus_discarded': int(backend.opus_discarded),
+            })
+
+    backend.on_iso_out(_stream_frames(speaker=8000, haptic=4000))
+    record_mode()
+    record_queue('active_block')
+    next_at, _keep = backend._stream_step(1000.0)
+    record_mode()
+    record_queue('full_send')
+
+    clock.now = 1002.1
+    backend.on_iso_out(_stream_frames(haptic=4000))
+    record_mode()
+    record_queue('haptic_block')
+    next_at, _keep = backend._stream_step(next_at)
+    record_mode()
+    record_queue('haptics_only_send')
+
+    clock.now = 1002.5
+    backend.on_iso_out(_stream_frames())
+    record_mode()
+    record_queue('silent_block_to_idle')
+    next_at, _keep = backend._stream_step(next_at)
+    record_mode()
+    record_queue('idle_step')
+
+    with backend.lock:
+        counters = {
+            'opus_count': int(backend.opus_count),
+            'haptic_count': int(backend.haptic_count),
+            'opus_discarded': int(backend.opus_discarded),
+            'opus_drops': int(backend.opus_drops),
+            'haptic_drops': int(backend.haptic_drops),
+            'stream_packets_full': int(backend.stream_packets_full),
+            'stream_packets_haptics_only': int(
+                backend.stream_packets_haptics_only),
+            'stream_idle_transitions': int(
+                backend.stream_idle_transitions),
+            'stream_errors': int(backend.stream_errors),
+            'bt_write_errors': int(backend.bt_write_errors),
+            'haptics_only_write_errors': int(
+                backend.haptics_only_write_errors),
+            'haptics_only_available': bool(backend._haptics_only_available),
+            'seq': int(backend.seq),
+            'audio_seq': int(backend._stream_audio_seq),
+        }
+    codecs = {
+        'reservoir_feed_calls': int(backend.reservoir.feed_calls),
+        'reservoir_reset_calls': int(backend.reservoir.reset_calls),
+        'downsampler_feed_calls': int(backend.downsampler.feed_calls),
+        'downsampler_reset_calls': int(backend.downsampler.reset_calls),
+    }
+    reports = [_stream_report_summary(raw) for raw in bt.writes]
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    backend.close()
+    return {
+        'opus_version': _safe_opus_version(),
+        'stream_period_ms': round(STREAM_PERIOD * 1000.0, 6),
+        'default_latency_byte': hidproto.STREAM_DEFAULT_LATENCY,
+        'reports': reports,
+        'mode_transitions': modes,
+        'queue_counts': queue_counts,
+        'codecs': codecs,
+        'counters': counters,
+        'info': {
+            'note': ('wall_time_ms is informational only and must not be '
+                     'used as a deterministic baseline value'),
+            'wall_time_ms': round(elapsed_ms, 4),
+        },
+    }
+
+
 def measure_latency_model():
     """Document current buffer/queue constants; NOT an end-to-end measurement."""
     hop_ms = HOP / RATE * 1000.0
@@ -325,6 +570,8 @@ def collect(section='all'):
         result['mixer'] = measure_mixer()
     if section in ('all', 'downsample'):
         result['downsample'] = measure_downsample()
+    if section in ('all', 'stream'):
+        result['stream'] = measure_stream()
     if section in ('all', 'latency'):
         result['latency'] = measure_latency_model()
     return result
@@ -367,6 +614,21 @@ def _format_text(data):
                 lines.append(
                     f"  low-level amp={amp} output_rms={item['output_rms_s8']} "
                     f"ideal_rms={item['ideal_rms_s8']} gain={item['gain_db']}dB")
+    if 'stream' in data:
+        st = data['stream']
+        sizes = [r['size'] for r in st['reports']]
+        seqs = [r['seq_nibble'] for r in st['reports']]
+        lines.append(
+            f"[stream] opus_version={st['opus_version']} "
+            f"reports={len(st['reports'])} sizes={sizes} seqs={seqs} "
+            f"modes={'->'.join(st['mode_transitions'])}")
+        lines.append(f"[stream] reports: {st['reports']}")
+        lines.append(f"[stream] queue_counts: {st['queue_counts']}")
+        lines.append(f"[stream] codecs: {st['codecs']}")
+        lines.append(f"[stream] counters: {st['counters']}")
+        lines.append(
+            f"[stream] INFO wall_time_ms={st['info']['wall_time_ms']} "
+            '(informational only)')
     if 'latency' in data:
         lat = data['latency']
         lines.append(f"[latency] {lat['note']}")
@@ -379,7 +641,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description='Offline baseline measurements for DS5Hub Linux foundation work')
     parser.add_argument('--section', choices=('all', 'dsp', 'mixer',
-                                              'downsample', 'latency'),
+                                              'downsample', 'stream',
+                                              'latency'),
                         default='all')
     parser.add_argument('--json', metavar='PATH', default=None,
                         help='write full JSON result to PATH')

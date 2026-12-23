@@ -435,7 +435,7 @@ class HidInputBoundaryTests(unittest.TestCase):
         common = bytes((i + 1) & 0xFF for i in range(47))
         haptics = bytes((i * 5 + 7) & 0xFF for i in range(64))
         opus = bytes((i * 3) & 0xFF for i in range(200))
-        default = hp.StreamReport().build()
+        default = hp.stream_report()
         self.assertEqual(len(default), 398)
         self.assertEqual(default[0], hp.BT_STREAM_ID)
         self.assertEqual(default[1], 0)
@@ -449,7 +449,7 @@ class HidInputBoundaryTests(unittest.TestCase):
         self.assertEqual(bytes(default[394:398]),
                          hp.crc32_for(hp.CRC_SEED_OUTPUT, default))
 
-        full = hp.StreamReport().build(
+        full = hp.stream_report(
             common47=common, latency=0x60, haptics64=haptics,
             opus200=opus)
         self.assertEqual(full[13:60], common)
@@ -464,81 +464,66 @@ class HidInputBoundaryTests(unittest.TestCase):
         self.assertEqual(len(full), 398)
 
         # Opus without haptics keeps a silent haptics block at fixed offset.
-        opus_only = hp.StreamReport().build(common47=common, opus200=opus)
+        opus_only = hp.stream_report(common47=common, opus200=opus)
         self.assertEqual(opus_only[76:78], b'\x92\x40')
         self.assertEqual(bytes(opus_only[78:142]), bytes(64))
         self.assertEqual(opus_only[142:144], b'\x93\xc8')
         self.assertEqual(bytes(opus_only[144:344]), opus)
         # Haptics without opus leaves the speaker region empty.
-        hap_only = hp.StreamReport().build(common47=common,
-                                           haptics64=haptics)
+        hap_only = hp.stream_report(common47=common, haptics64=haptics)
         self.assertEqual(hap_only[76:78], b'\x92\x40')
         self.assertEqual(bytes(hap_only[78:142]), haptics)
         self.assertEqual(bytes(hap_only[142:394]), bytes(252))
 
         # Mic flag only changes config mask and CRC; everything else is equal.
-        no_mic = hp.StreamReport().build(common47=common, mic=False)
-        with_mic = hp.StreamReport().build(common47=common, mic=True)
+        no_mic = hp.stream_report(common47=common, mic=False)
+        with_mic = hp.stream_report(common47=common, mic=True)
         self.assertEqual(no_mic[4], 0xFE)
         self.assertEqual(with_mic[4], 0xFF)
         self.assertEqual(bytes(no_mic[5:394]), bytes(with_mic[5:394]))
 
-        # Counter wrap and explicit counter overrides.
-        b = hp.StreamReport(common47=common, audio_seq=255, seq=15)
-        p1 = b.build()
-        p2 = b.build()
+        # Explicit counter wrap and masking.
+        p1 = hp.stream_report(common47=common, audio_seq=255, seq=15)
+        p2 = hp.stream_report(common47=common, audio_seq=0, seq=0)
         self.assertEqual((p1[1], p1[10]), (0xF0, 255))
         self.assertEqual((p2[1], p2[10]), (0x00, 0))
         self.assertEqual(bytes(p1[394:398]),
                          hp.crc32_for(hp.CRC_SEED_OUTPUT, p1))
-        b2 = hp.StreamReport()
-        p3 = b2.build(audio_seq=7, seq=3)
-        p4 = b2.build()
+        p3 = hp.stream_report(audio_seq=7, seq=3)
+        p5 = hp.stream_report(audio_seq=255, seq=16)
         self.assertEqual((p3[1], p3[10]), (0x30, 7))
-        self.assertEqual((p4[1], p4[10]), (0x40, 8))
-        p5 = b2.build(audio_seq=255, seq=16)
         self.assertEqual((p5[1], p5[10]), (0x00, 255))
-        p6 = b2.build()
-        self.assertEqual((p6[1], p6[10]), (0x10, 0))
 
         # Validation of all fixed-size blocks and byte fields.
         for bad_len in (0, 46, 48):
             with self.subTest(common=bad_len):
                 with self.assertRaises(ValueError):
-                    hp.StreamReport().build(common47=bytes(bad_len))
-        self.assertEqual(hp.StreamReport().build(common47=None)[13:60],
+                    hp.stream_report(common47=bytes(bad_len))
+        self.assertEqual(hp.stream_report(common47=None)[13:60],
                          bytes(47))
         for bad_len in (0, 63, 65):
             with self.subTest(haptics=bad_len):
                 with self.assertRaises(ValueError):
-                    hp.StreamReport().build(haptics64=bytes(bad_len))
+                    hp.stream_report(haptics64=bytes(bad_len))
         for bad_len in (0, 199, 201):
             with self.subTest(opus=bad_len):
                 with self.assertRaises(ValueError):
-                    hp.StreamReport().build(opus200=bytes(bad_len))
+                    hp.stream_report(opus200=bytes(bad_len))
         for bad_lat in (-1, 256):
             with self.subTest(latency=bad_lat):
                 with self.assertRaises(ValueError):
-                    hp.StreamReport().build(latency=bad_lat)
-                with self.assertRaises(ValueError):
-                    hp.StreamReport(latency=bad_lat).build()
+                    hp.stream_report(latency=bad_lat)
         for bad_seq in (-1, 256):
             with self.subTest(audio_seq=bad_seq):
                 with self.assertRaises(ValueError):
-                    hp.StreamReport().build(audio_seq=bad_seq)
-                with self.assertRaises(ValueError):
-                    hp.StreamReport(audio_seq=bad_seq).build()
+                    hp.stream_report(audio_seq=bad_seq)
 
-        # Aliases produce the same wire layout.
-        alias = hp.StreamReport(common47=common)
-        packed = alias.pack(latency=0x10)
+        # Pure builders return bytearrays with the same wire layout.
+        packed = hp.stream_report(common47=common, latency=0x10)
         self.assertEqual(len(packed), 398)
         self.assertEqual(packed[9], 0x10)
-        raw = bytes(hp.StreamReport(common47=common))
+        raw = bytes(hp.stream_report(common47=common))
         self.assertEqual(len(raw), 398)
-        called = hp.StreamReport(common47=common)(latency=0x30)
-        self.assertEqual(len(called), 398)
-        self.assertEqual(called[9], 0x30)
         self.assertEqual(raw[0], hp.BT_STREAM_ID)
 
     def test_trigger_effect_off_shape(self):
@@ -1679,7 +1664,7 @@ class BridgeBackendBoundaryTests(unittest.TestCase):
 
     def test_stream_sequence_mic_flag_hid_out_and_thread_cleanup(self):
         backend = self._backend()
-        rep = backend.stream.build(
+        rep = hp.stream_report(
             common47=bytes(47), haptics64=bytes(64), opus200=bytes(200),
             seq=3, audio_seq=4, latency=0x10, mic=True)
         self.assertEqual(len(rep), 398)
@@ -1689,7 +1674,7 @@ class BridgeBackendBoundaryTests(unittest.TestCase):
         self.assertEqual(rep[10], 4)
         self.assertEqual(bytes(rep[394:398]),
                          hp.crc32_for(hp.CRC_SEED_OUTPUT, rep))
-        rep_no_mic = backend.stream.build(
+        rep_no_mic = hp.stream_report(
             common47=bytes(47), haptics64=bytes(64), opus200=bytes(200),
             seq=4, audio_seq=5, latency=0x10, mic=False)
         self.assertEqual(rep_no_mic[4], 0xFE)

@@ -2799,14 +2799,13 @@ def _boundary_stream_report(mods: SimpleNamespace, checks: List[CheckResult]) ->
         common = bytes((i + 1) & 0xFF for i in range(47))
         opus = bytes((i * 3) & 0xFF for i in range(200))
         haptics = bytes((i * 5 + 7) & 0xFF for i in range(64))
-        builder = hp.StreamReport()
         variants = [
-            ("common_only", builder.build(common47=common)),
-            ("haptics_only", hp.StreamReport().build(common47=common, haptics64=haptics)),
-            ("opus_only", hp.StreamReport().build(common47=common, opus200=opus)),
-            ("full_mic_false", hp.StreamReport().build(
+            ("common_only", hp.stream_report(common47=common)),
+            ("haptics_only", hp.stream_report(common47=common, haptics64=haptics)),
+            ("opus_only", hp.stream_report(common47=common, opus200=opus)),
+            ("full_mic_false", hp.stream_report(
                 common47=common, latency=0x40, haptics64=haptics, opus200=opus, mic=False)),
-            ("full_mic_true", hp.StreamReport().build(
+            ("full_mic_true", hp.stream_report(
                 common47=common, latency=0x10, haptics64=haptics, opus200=opus, mic=True)),
         ]
         details: List[str] = []
@@ -2858,7 +2857,7 @@ def _boundary_stream_report(mods: SimpleNamespace, checks: List[CheckResult]) ->
         for name, kwargs in invalid_cases:
             rejected = False
             try:
-                hp.StreamReport().build(**kwargs)
+                hp.stream_report(**kwargs)
             except (ValueError, TypeError):
                 rejected = True
             except Exception:
@@ -2885,7 +2884,7 @@ def _boundary_stream_report(mods: SimpleNamespace, checks: List[CheckResult]) ->
         details.append(f"bt_output: len={len(bt_rep)} seq=0x{bt_rep[1]:02x} crc_ok={bt_crc_ok}")
         ok = all_ok and invalid_ok and bt_crc_ok
         add_check(
-            checks, "boundary", "boundary.stream_report", "StreamReport 398-byte layout and CRC",
+            checks, "boundary", "boundary.stream_report", "stream_report 398-byte layout and CRC",
             STATUS_PASS if ok else STATUS_FAIL,
             f"variants={len(variants)} all_398_and_crc={all_ok} invalid_rejected={invalid_ok}",
             metrics={"variants": observed},
@@ -2894,7 +2893,7 @@ def _boundary_stream_report(mods: SimpleNamespace, checks: List[CheckResult]) ->
         )
     except Exception as exc:
         add_check(
-            checks, "boundary", "boundary.stream_report", "StreamReport 398-byte layout and CRC",
+            checks, "boundary", "boundary.stream_report", "stream_report 398-byte layout and CRC",
             STATUS_WARN, f"测试异常: {type(exc).__name__}: {exc}", threshold=False,
         )
 

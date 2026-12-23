@@ -158,14 +158,14 @@ class TestBluetoothOutput(unittest.TestCase):
         self.assertEqual(hp.bt_output(16)[1], 0x00)
 
 
-class TestStreamReport(unittest.TestCase):
+class TestStreamBuilders(unittest.TestCase):
     def setUp(self):
         self.common = bytes((i + 1) & 0xFF for i in range(47))
         self.opus = bytes((i * 3) & 0xFF for i in range(200))
         self.haptics = bytes((i * 5 + 7) & 0xFF for i in range(64))
 
     def test_full_layout_sizes_and_offsets(self):
-        report = hp.StreamReport().build(
+        report = hp.stream_report(
             common47=self.common, latency=0x60,
             haptics64=self.haptics, opus200=self.opus,
         )
@@ -198,22 +198,22 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(bytes(report[394:398]), ref_crc32(0xA2, report))
 
     def test_config_buffer_depth_default_mic_and_overrides(self):
-        default = hp.StreamReport().build(common47=self.common)
+        default = hp.stream_report(common47=self.common)
         self.assertEqual(default[2:5], b'\x91\x07\xfe')
         self.assertEqual(bytes(default[5:9]), bytes([0x40]) * 4)
         self.assertEqual(default[9], 0x20)
         self.assertEqual(default[10], 0)
 
-        # Constructor override supports A/B tests (e.g. 0x10 / 0x40).
-        low = hp.StreamReport(latency=0x10).build(common47=self.common)
+        # Explicit latency override supports A/B tests (e.g. 0x10 / 0x40).
+        low = hp.stream_report(common47=self.common, latency=0x10)
         self.assertEqual(bytes(low[5:9]), bytes([0x40]) * 4)
         self.assertEqual(low[9], 0x10)
-        low2 = hp.StreamReport(latency=0x10).build(
+        low2 = hp.stream_report(
             common47=self.common, latency=0x40)
         self.assertEqual(low2[9], 0x40)
 
-        # Per-build override and mic mask: only mask and byte 9 change.
-        mic = hp.StreamReport().build(
+        # Mic mask: only mask and CRC change; byte 9 is explicit.
+        mic = hp.stream_report(
             common47=self.common, latency=0x08, mic=True)
         self.assertEqual(mic[4], 0xFF)
         self.assertEqual(bytes(mic[5:9]), bytes([0x40]) * 4)
@@ -221,20 +221,21 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(bytes(mic[394:398]), ref_crc32(0xA2, mic))
 
     def test_omit_opus_and_haptics(self):
-        builder = hp.StreamReport()
-        p1 = builder.build(common47=self.common)
+        p1 = hp.stream_report(common47=self.common)
         self.assertEqual(p1[76], 0)
         self.assertEqual(bytes(p1[76:394]), bytes(318))
         self.assertEqual(len(p1), 398)
         self.assertEqual(bytes(p1[394:398]), ref_crc32(0xA2, p1))
 
-        p2 = builder.build(common47=self.common, haptics64=self.haptics)
+        p2 = hp.stream_report(common47=self.common,
+                              haptics64=self.haptics)
         self.assertEqual(p2[76:78], b'\x92\x40')
         self.assertEqual(bytes(p2[78:142]), self.haptics)
         self.assertEqual(bytes(p2[142:394]), bytes(252))
         self.assertEqual(bytes(p2[394:398]), ref_crc32(0xA2, p2))
 
-        p3 = builder.build(common47=self.common, opus200=self.opus, haptics64=None)
+        p3 = hp.stream_report(common47=self.common, opus200=self.opus,
+                              haptics64=None)
         # The haptics block stays present (silence) so speaker stays at 142.
         self.assertEqual(p3[76:78], b'\x92\x40')
         self.assertEqual(bytes(p3[78:142]), bytes(64))
@@ -243,44 +244,50 @@ class TestStreamReport(unittest.TestCase):
         self.assertEqual(bytes(p3[344:394]), bytes(50))
         self.assertEqual(bytes(p3[394:398]), ref_crc32(0xA2, p3))
 
-    def test_counters_and_defaults(self):
-        builder = hp.StreamReport(
-            common47=self.common, latency=0x70, audio_seq=5,
+    def test_explicit_sequences_defaults_and_bounds(self):
+        p1 = hp.stream_report(
+            common47=self.common, latency=0x70, audio_seq=5, seq=0,
             haptics64=self.haptics, opus200=self.opus,
         )
-        p1 = builder.build()
-        p2 = builder.build()
-        p3 = builder.build()
-        self.assertEqual([p[1] for p in (p1, p2, p3)], [0x00, 0x10, 0x20])
+        p2 = hp.stream_report(
+            common47=self.common, latency=0x70, audio_seq=6, seq=1,
+            haptics64=self.haptics, opus200=self.opus,
+        )
+        p3 = hp.stream_report(
+            common47=self.common, latency=0x70, audio_seq=7, seq=2,
+            haptics64=self.haptics, opus200=self.opus,
+        )
+        self.assertEqual([p[1] for p in (p1, p2, p3)],
+                         [0x00, 0x10, 0x20])
         self.assertEqual([p[10] for p in (p1, p2, p3)], [5, 6, 7])
         for p in (p1, p2, p3):
             self.assertEqual(bytes(p[5:9]), bytes([0x40]) * 4)
             self.assertEqual(p[9], 0x70)
             self.assertEqual(bytes(p[394:398]), ref_crc32(0xA2, p))
 
-        explicit = builder.build(audio_seq=200, seq=15)
+        explicit = hp.stream_report(audio_seq=200, seq=15)
         self.assertEqual(explicit[1], 0xF0)
         self.assertEqual(explicit[10], 200)
-        wrapped = builder.build()
+        wrapped = hp.stream_report(audio_seq=0, seq=0)
         self.assertEqual(wrapped[1], 0x00)
-        self.assertEqual(wrapped[10], 201)
+        self.assertEqual(wrapped[10], 0)
+        masked = hp.stream_report(audio_seq=255, seq=16)
+        self.assertEqual((masked[1], masked[10]), (0x00, 255))
 
     def test_invalid_lengths(self):
-        builder = hp.StreamReport()
         with self.assertRaises(ValueError):
-            builder.build(common47=bytes(46))
+            hp.stream_report(common47=bytes(46))
         with self.assertRaises(ValueError):
-            builder.build(common47=self.common, opus200=bytes(199))
+            hp.stream_report(common47=self.common, opus200=bytes(199))
         with self.assertRaises(ValueError):
-            builder.build(common47=self.common, haptics64=bytes(65))
+            hp.stream_report(common47=self.common, haptics64=bytes(65))
 
 
 class TestHapticsOnlyReport(unittest.TestCase):
     def test_layout_size_crc_and_mic_bit(self):
         haptics = bytes((i * 7 + 3) & 0xFF for i in range(64))
-        builder = hp.StreamReport(latency=0x20, audio_seq=5)
-        report = builder.build_haptics_only(
-            haptics64=haptics, seq=3, mic=False)
+        report = hp.haptics_only_report(
+            haptics64=haptics, latency=0x20, audio_seq=5, seq=3, mic=False)
         self.assertEqual(len(report), 142)
         self.assertEqual(
             (hp.BT_HAPTICS_ONLY_ID, hp.BT_HAPTICS_ONLY_SIZE),
@@ -297,30 +304,32 @@ class TestHapticsOnlyReport(unittest.TestCase):
         self.assertEqual(bytes(report[138:142]), hp.crc32_for(0xA2, report))
         self.assertEqual(bytes(report[138:142]), ref_crc32(0xA2, report))
 
-        mic = builder.build_haptics_only(
-            haptics64=haptics, seq=4, latency=0x40, mic=True)
+        mic = hp.haptics_only_report(
+            haptics64=haptics, seq=4, latency=0x40, audio_seq=6, mic=True)
         self.assertEqual(mic[4], 0x67)
         self.assertEqual(mic[5:7], b'\x40\x40')
         self.assertEqual(mic[7], 6)
         self.assertEqual(bytes(mic[138:142]), ref_crc32(0xA2, mic))
 
     def test_shared_audio_counter_wrap(self):
-        builder = hp.StreamReport(latency=0x20, audio_seq=255)
-        hap1 = builder.build_haptics_only(haptics64=bytes(64), seq=15)
+        hap1 = hp.haptics_only_report(
+            haptics64=bytes(64), latency=0x20, audio_seq=255, seq=15)
         self.assertEqual((hap1[1], hap1[7]), (0xF0, 255))
-        full = builder.build(common47=bytes(47))
+        full = hp.stream_report(common47=bytes(47), audio_seq=0, seq=0)
         self.assertEqual((full[1], full[10]), (0x00, 0))
-        hap2 = builder.build_haptics_only(haptics64=bytes(64))
+        hap2 = hp.haptics_only_report(
+            haptics64=bytes(64), latency=0x20, audio_seq=1, seq=1)
         self.assertEqual((hap2[1], hap2[7]), (0x10, 1))
 
     def test_invalid_inputs(self):
-        builder = hp.StreamReport()
         with self.assertRaises(ValueError):
-            builder.build_haptics_only(haptics64=bytes(63))
+            hp.haptics_only_report(haptics64=bytes(63))
         with self.assertRaises(ValueError):
-            builder.build_haptics_only(haptics64=bytes(65))
+            hp.haptics_only_report(haptics64=bytes(65))
         with self.assertRaises(ValueError):
-            builder.build_haptics_only(haptics64=bytes(64), latency=256)
+            hp.haptics_only_report(haptics64=bytes(64), latency=256)
+        with self.assertRaises(ValueError):
+            hp.haptics_only_report(haptics64=bytes(64), audio_seq=256)
 
 
 class TestInputParsing(unittest.TestCase):

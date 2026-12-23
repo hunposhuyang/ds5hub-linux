@@ -476,6 +476,21 @@ def _parse_local_mac_bytes(uniq):
     return None
 
 
+class _StatelessStreamBuilder:
+    """Temporary stateless seam over pure hidproto stream builders.
+
+    ``BridgeBackend.stream`` stays replaceable for existing failure-injection
+    tests.  Sequence ownership lives in BridgeBackend until the
+    BtStreamPipeline extraction (ADR-0005 step 2).
+    """
+
+    def build(self, **kwargs):
+        return hidproto.stream_report(**kwargs)
+
+    def build_haptics_only(self, haptics64, **kwargs):
+        return hidproto.haptics_only_report(haptics64, **kwargs)
+
+
 class BridgeBackend(DeviceBackend):
     # Audio queue depths stay conservative; lower them only if real-device
     # drop statistics (iso_out_drops / opus_drops / haptic_drops) justify it.
@@ -494,9 +509,11 @@ class BridgeBackend(DeviceBackend):
     # 64-byte haptic payload.
     HAPTIC_SILENCE_LEVEL = 255
 
-    def __init__(self, bt: HidDevice):
+    def __init__(self, bt: HidDevice, clock=None, sleep=None):
         self.bt = bt
         self.debug = None
+        self._clock = clock
+        self._sleep_fn = sleep
         self.lock = threading.Lock()
         self.ioctl_lock = threading.Lock()
         self._feature_lock = threading.Lock()
@@ -510,8 +527,11 @@ class BridgeBackend(DeviceBackend):
         self.haptic_pending = deque()
         self.reservoir = SpeakerReservoir()
         self.downsampler = HapticDownsampler()
-        self.stream = hidproto.StreamReport()
+        self.stream = _StatelessStreamBuilder()
         self.seq = 0
+        # Temporary 8-bit audio counter until BtStreamPipeline owns it in
+        # ADR-0005 step 2; matches the legacy stateful builder semantics.
+        self._stream_audio_seq = 0
         self.rx_bt = 0
         self.rx_usb_out = 0
         self.opus_count = 0
@@ -697,6 +717,24 @@ class BridgeBackend(DeviceBackend):
         with self.lock:
             return self._next_seq_locked()
 
+    def _now(self) -> float:
+        if self._clock is None:
+            return time.monotonic()
+        return self._clock()
+
+    def _sleep(self, delay: float) -> None:
+        if self._sleep_fn is None:
+            time.sleep(delay)
+        else:
+            self._sleep_fn(delay)
+
+    def _next_stream_audio_seq(self) -> int:
+        # Caller holds ioctl_lock; mirrors the legacy stateful builder's
+        # 8-bit audio counter advance (including on 0x32 -> 0x36 fallback).
+        audio_seq = self._stream_audio_seq
+        self._stream_audio_seq = (audio_seq + 1) & 0xFF
+        return audio_seq
+
     def _record_bt_write_error(self, exc):
         self.bt_write_errors += 1
         msg = f'BT write failed: {type(exc).__name__}: {exc}'
@@ -861,7 +899,7 @@ class BridgeBackend(DeviceBackend):
                 speaker_peak > int(self.STREAM_SILENCE_LEVEL))
             haptic_active = (
                 hap_peak > int(self.HAPTIC_SILENCE_LEVEL))
-            now = time.monotonic()
+            now = self._now()
             with self.lock:
                 # Preserve the legacy first-block path for startup/tests;
                 # subsequent silent blocks follow the hangover state machine.
@@ -970,7 +1008,7 @@ class BridgeBackend(DeviceBackend):
 
     def fill_iso_in_packets(self, sizes):
         self.iso_in_packets += len(sizes)
-        self._iso_times.append(time.monotonic())
+        self._iso_times.append(self._now())
         gain = self._mic_gain()
         out = []
         for size in sizes:
@@ -1163,7 +1201,7 @@ class BridgeBackend(DeviceBackend):
                         if len(r) >= 74:
                             self.mic.packet(r[2], bytes(r[3:74]))
                             self.mic_packets += 1
-                            self._mic_times.append(time.monotonic())
+                            self._mic_times.append(self._now())
                         continue
                     if not (rtype & 0x01):
                         continue
@@ -1207,136 +1245,158 @@ class BridgeBackend(DeviceBackend):
                 self._record_loop_error('iso out', exc, 'iso_out_errors')
                 return
 
-    def _stream_loop(self):
-        next_at = time.monotonic()
-        while not self.stop.is_set():
-            try:
-                with self.lock:
-                    mode = self._stream_mode
-                    gen = self._stream_generation
-                    haptics_only = (
-                        mode == STREAM_MODE_HAPTICS
-                        and self._haptics_only_available)
-                    if haptics_only:
-                        if self.opus_pending:
-                            self.opus_discarded += len(self.opus_pending)
-                            self.opus_pending.clear()
-                        opus = None
-                        haptic = (self.haptic_pending.popleft()
-                                  if self.haptic_pending else None)
-                    else:
-                        opus = (self.opus_pending.popleft()
-                                if self.opus_pending else None)
-                        haptic = (self.haptic_pending.popleft()
-                                  if self.haptic_pending else None)
-                if opus is None and haptic is None:
-                    time.sleep(0.001)
-                    next_at = time.monotonic()
-                    continue
-                delay = next_at - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-                idle = False
-                send_haptics_only = False
-                with self.ioctl_lock:
-                    if self.stop.is_set():
-                        return
-                    # Refresh state at the serialized write point so a control
-                    # report written while we slept can never be reordered
-                    # behind a stream packet carrying the old mic flag.
-                    with self.lock:
-                        common = bytes(self.common47)
-                        mic = self.mic_enabled
-                        mode_now = self._stream_mode
-                        gen_now = self._stream_generation
-                        haptics_ok = (
-                            mode_now == STREAM_MODE_HAPTICS
-                            and self._haptics_only_available)
-                        if gen_now != gen:
-                            # A mode transition happened while we waited to
-                            # serialize the write. Drop/convert stale packets
-                            # instead of emitting 0x36 after idle/haptics-only.
-                            if mode_now == STREAM_MODE_IDLE:
-                                opus = None
-                                haptic = None
-                            elif haptics_ok and opus is not None:
-                                self.opus_discarded += 1
-                                opus = None
-                        send_haptics_only = bool(
-                            haptics_ok and haptic is not None
-                            and opus is None)
-                        if opus is None and haptic is None:
-                            idle = True
-                        else:
-                            idle = False
-                            seq = self._next_seq_locked()
-                    if not idle:
-                        if send_haptics_only:
-                            rep = self.stream.build_haptics_only(
-                                haptics64=haptic, seq=seq, mic=mic)
-                            try:
-                                written = self.bt.write_report(rep)
-                                if (written is not None
-                                        and written != len(rep)):
-                                    raise OSError(
-                                        f'short hidraw write '
-                                        f'{written}/{len(rep)}')
-                                ok = True
-                                if self.debug is not None:
-                                    try:
-                                        self.debug.record_output(
-                                            rep, source='bridge-bt')
-                                    except Exception:
-                                        pass
-                            except (OSError, AttributeError,
-                                    TypeError, ValueError) as exc:
-                                if self.debug is not None:
-                                    try:
-                                        self.debug.record_output_error()
-                                    except Exception:
-                                        pass
-                                # Firmware/link rejected 0x32 haptics-only:
-                                # fall back to the legacy 0x36 layout once and
-                                # keep 0x32 disabled for this backend.
-                                self.haptics_only_write_errors += 1
-                                log.warning(
-                                    '0x32 haptics-only write failed, '
-                                    'falling back to 0x36: %s', exc)
-                                with self.lock:
-                                    self._haptics_only_available = False
-                                    self._stream_mode = STREAM_MODE_FULL
-                                    self._stream_generation += 1
-                                    seq = self._next_seq_locked()
-                                fallback = self.stream.build(
-                                    common47=common, haptics64=haptic,
-                                    opus200=None, seq=seq, mic=mic)
-                                ok = self._write_bt_locked(fallback)
-                                send_haptics_only = False
-                        else:
-                            rep = self.stream.build(
-                                common47=common, haptics64=haptic,
-                                opus200=opus, seq=seq, mic=mic)
-                            ok = self._write_bt_locked(rep)
-                if idle:
-                    continue
-                if not ok:
-                    self.stream_errors += 1
-                    self.stop.set()
-                    return
-                if opus is not None:
-                    self.opus_count += 1
-                if haptic is not None:
-                    self.haptic_count += 1
-                if send_haptics_only:
-                    self.stream_packets_haptics_only += 1
+    def _stream_step(self, next_at):
+        """Run one iteration of the stream send loop.
+
+        Returns ``(next_at, keep_running)``.  Extracted so deterministic tests
+        can drive timing and writes via injected clock/sleep hooks without
+        starting worker threads; ``_stream_loop`` is a thin wrapper preserving
+        the original thread behavior.
+        """
+        try:
+            with self.lock:
+                mode = self._stream_mode
+                gen = self._stream_generation
+                haptics_only = (
+                    mode == STREAM_MODE_HAPTICS
+                    and self._haptics_only_available)
+                if haptics_only:
+                    if self.opus_pending:
+                        self.opus_discarded += len(self.opus_pending)
+                        self.opus_pending.clear()
+                    opus = None
+                    haptic = (self.haptic_pending.popleft()
+                              if self.haptic_pending else None)
                 else:
-                    self.stream_packets_full += 1
-                now = time.monotonic()
-                next_at += STREAM_PERIOD
-                if next_at < now:
-                    next_at = now + STREAM_PERIOD
-            except Exception as exc:
-                self._record_loop_error('stream', exc, 'stream_errors')
+                    opus = (self.opus_pending.popleft()
+                            if self.opus_pending else None)
+                    haptic = (self.haptic_pending.popleft()
+                              if self.haptic_pending else None)
+            if opus is None and haptic is None:
+                self._sleep(0.001)
+                next_at = self._now()
+                return next_at, True
+            delay = next_at - self._now()
+            if delay > 0:
+                self._sleep(delay)
+            idle = False
+            send_haptics_only = False
+            with self.ioctl_lock:
+                if self.stop.is_set():
+                    return next_at, False
+                # Refresh state at the serialized write point so a control
+                # report written while we slept can never be reordered
+                # behind a stream packet carrying the old mic flag.
+                with self.lock:
+                    common = bytes(self.common47)
+                    mic = self.mic_enabled
+                    mode_now = self._stream_mode
+                    gen_now = self._stream_generation
+                    haptics_ok = (
+                        mode_now == STREAM_MODE_HAPTICS
+                        and self._haptics_only_available)
+                    if gen_now != gen:
+                        # A mode transition happened while we waited to
+                        # serialize the write. Drop/convert stale packets
+                        # instead of emitting 0x36 after idle/haptics-only.
+                        if mode_now == STREAM_MODE_IDLE:
+                            opus = None
+                            haptic = None
+                        elif haptics_ok and opus is not None:
+                            self.opus_discarded += 1
+                            opus = None
+                    send_haptics_only = bool(
+                        haptics_ok and haptic is not None
+                        and opus is None)
+                    if opus is None and haptic is None:
+                        idle = True
+                    else:
+                        idle = False
+                        seq = self._next_seq_locked()
+                if not idle:
+                    if send_haptics_only:
+                        # Legacy build_haptics_only validated haptics64 and
+                        # latency before advancing audio_seq; keep that order.
+                        audio_seq = self._stream_audio_seq
+                        rep = self.stream.build_haptics_only(
+                            haptics64=haptic, seq=seq, mic=mic,
+                            audio_seq=audio_seq)
+                        self._stream_audio_seq = (audio_seq + 1) & 0xFF
+                        try:
+                            written = self.bt.write_report(rep)
+                            if (written is not None
+                                    and written != len(rep)):
+                                raise OSError(
+                                    f'short hidraw write '
+                                    f'{written}/{len(rep)}')
+                            ok = True
+                            if self.debug is not None:
+                                try:
+                                    self.debug.record_output(
+                                        rep, source='bridge-bt')
+                                except Exception:
+                                    pass
+                        except (OSError, AttributeError,
+                                TypeError, ValueError) as exc:
+                            if self.debug is not None:
+                                try:
+                                    self.debug.record_output_error()
+                                except Exception:
+                                    pass
+                            # Firmware/link rejected 0x32 haptics-only:
+                            # fall back to the legacy 0x36 layout once and
+                            # keep 0x32 disabled for this backend.
+                            self.haptics_only_write_errors += 1
+                            log.warning(
+                                '0x32 haptics-only write failed, '
+                                'falling back to 0x36: %s', exc)
+                            with self.lock:
+                                self._haptics_only_available = False
+                                self._stream_mode = STREAM_MODE_FULL
+                                self._stream_generation += 1
+                                seq = self._next_seq_locked()
+                            audio_seq = self._next_stream_audio_seq()
+                            fallback = self.stream.build(
+                                common47=common, haptics64=haptic,
+                                opus200=None, seq=seq, mic=mic,
+                                audio_seq=audio_seq)
+                            ok = self._write_bt_locked(fallback)
+                            send_haptics_only = False
+                    else:
+                        audio_seq = self._next_stream_audio_seq()
+                        rep = self.stream.build(
+                            common47=common, haptics64=haptic,
+                            opus200=opus, seq=seq, mic=mic,
+                            audio_seq=audio_seq)
+                        ok = self._write_bt_locked(rep)
+            if idle:
+                return next_at, True
+            if not ok:
+                self.stream_errors += 1
+                self.stop.set()
+                return next_at, False
+            if opus is not None:
+                self.opus_count += 1
+            if haptic is not None:
+                self.haptic_count += 1
+            if send_haptics_only:
+                self.stream_packets_haptics_only += 1
+            else:
+                self.stream_packets_full += 1
+            now = self._now()
+            next_at += STREAM_PERIOD
+            if next_at < now:
+                next_at = now + STREAM_PERIOD
+            return next_at, True
+        except Exception as exc:
+            self._record_loop_error('stream', exc, 'stream_errors')
+            return next_at, False
+
+    def _stream_loop(self):
+        next_at = self._now()
+        while not self.stop.is_set():
+            next_at, keep_running = self._stream_step(next_at)
+            if not keep_running:
                 return
 
     def _send_unmute_mic_report(self):

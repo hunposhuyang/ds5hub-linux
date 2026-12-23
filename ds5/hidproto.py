@@ -150,8 +150,6 @@ def bt_output(seq: int, **fields) -> bytearray:
     return out
 
 
-_UNSET = object()
-
 # Stream config block layout: bytes 5..8 keep their historical fill value;
 # byte 9 is the controller audio buffer depth (upstream ds5-native
 # BufferDepth), roughly 50-75 ms at 0x40, 40 ms at 0x20 and 28 ms at 0x10.
@@ -159,8 +157,10 @@ STREAM_CONFIG_FILL = 0x40
 STREAM_DEFAULT_LATENCY = 0x20
 
 
-class StreamReport:
-    """Builder for 398-byte Bluetooth 0x36 audio/haptics stream packets.
+def stream_report(common47=None, latency=STREAM_DEFAULT_LATENCY,
+                  audio_seq=0, haptics64=None, opus200=None, seq=0,
+                  mic=False) -> bytearray:
+    """Build a 398-byte Bluetooth 0x36 audio/haptics stream packet.
 
     Layout verified against SAxense / DS5_Bridge / DS5Dongle captures:
       [2:11]    config block 0x91 len 7: mask (0xFE, or 0xFF with mic),
@@ -170,152 +170,102 @@ class StreamReport:
       [142:344] speaker block 0x93 len 200: 200-byte Opus frame
       [394:398] CRC32 (seed 0xA2)
 
-    ``latency`` (and the per-build override) sets only config payload byte 9,
-    the controller audio buffer depth. The instance keeps packet and audio
-    sequence counters; each build advances them unless an explicit value is
-    supplied.
+    Pure function: all sequence counters (``seq``, ``audio_seq``), common
+    state, latency, microphone flag and audio payloads are explicit inputs.
+    ``latency`` sets only config payload byte 9, the controller audio buffer
+    depth.
     """
+    common = bytes(common47) if common47 is not None else bytes(COMMON_SIZE)
+    if len(common) != COMMON_SIZE:
+        raise ValueError(f'common47 must be {COMMON_SIZE} bytes')
 
-    def __init__(self, common47=None, latency=STREAM_DEFAULT_LATENCY,
-                 audio_seq=0, haptics64=None, opus200=None, seq=0):
-        self.common47 = common47
-        self.latency = latency
-        self.audio_seq = audio_seq
-        self.haptics64 = haptics64
-        self.opus200 = opus200
-        self.seq = seq
+    lat = _u8(latency)
+    audio = _u8(audio_seq)
+    packet_seq = int(seq) & 0x0F
 
-    def build(self, common47=_UNSET, latency=_UNSET, audio_seq=_UNSET,
-              haptics64=_UNSET, opus200=_UNSET, seq=_UNSET, mic=False) -> bytearray:
-        common = self.common47 if common47 is _UNSET else common47
-        common = bytes(common) if common is not None else bytes(COMMON_SIZE)
-        if len(common) != COMMON_SIZE:
-            raise ValueError(f'common47 must be {COMMON_SIZE} bytes')
-
-        lat = self.latency if latency is _UNSET else latency
-        lat = _u8(lat)
-
-        if audio_seq is _UNSET:
-            audio = _u8(self.audio_seq)
-            self.audio_seq = (audio + 1) & 0xFF
-        else:
-            audio = _u8(audio_seq)
-            self.audio_seq = (int(audio_seq) + 1) & 0xFF
-
-        if seq is _UNSET:
-            packet_seq = int(self.seq) & 0x0F
-            self.seq = (packet_seq + 1) & 0x0F
-        else:
-            packet_seq = int(seq) & 0x0F
-            self.seq = (packet_seq + 1) & 0x0F
-
-        haptics = self.haptics64 if haptics64 is _UNSET else haptics64
-        opus = self.opus200 if opus200 is _UNSET else opus200
-
-        # Validate optional audio blocks before building.
-        raw_haptics = None
-        if haptics is not None:
-            raw_haptics = bytes(haptics)
-            if len(raw_haptics) != 64:
-                raise ValueError('haptics64 must be 64 bytes')
-        raw_opus = None
-        if opus is not None:
-            raw_opus = bytes(opus)
-            if len(raw_opus) != 200:
-                raise ValueError('opus200 must be 200 bytes')
-
-        out = bytearray(BT_STREAM_SIZE)
-        out[0] = BT_STREAM_ID
-        out[1] = packet_seq << 4
-
-        # Config block 0x91 at bytes 2..10 (9 bytes: id, len, 7 payload).
-        # Only byte 9 is the controller audio buffer depth; bytes 5..8 keep
-        # their historical 0x40 fill so the depth change stays isolated.
-        out[2] = 0x91
-        out[3] = 0x07
-        out[4] = 0xFE | (1 if mic else 0)
-        out[5:9] = bytes((STREAM_CONFIG_FILL,)) * 4
-        out[9] = lat
-        out[10] = audio
-
-        # State block 0x90 at bytes 11..75 (65 bytes: id, len, 63 payload).
-        out[11] = 0x90
-        out[12] = 0x3F
-        out[13:13 + COMMON_SIZE] = common
-        # bytes 60..75 stay zero (16 bytes of padding)
-
-        # Audio blocks keep fixed offsets: haptics at 76, speaker at 142.
-        if raw_haptics is not None:
-            out[76] = 0x92
-            out[77] = 0x40
-            out[78:142] = raw_haptics
-        elif raw_opus is not None:
-            # Keep the haptics block present (silence) so the speaker block
-            # remains at its fixed offset 142.
-            out[76] = 0x92
-            out[77] = 0x40
-
-        if raw_opus is not None:
-            out[142] = 0x93  # internal speaker; 0x96 is the headphone jack
-            out[143] = 0xC8
-            out[144:344] = raw_opus
-
-        out[394:398] = crc32_for(CRC_SEED_OUTPUT, out)
-        return out
-
-    def build_haptics_only(self, haptics64, latency=_UNSET,
-                           audio_seq=_UNSET, seq=_UNSET, mic=False):
-        """Build a 142-byte BT 0x32 haptics-only report.
-
-        The compact audio-control block (0x91 len 4) and packet counter share
-        the same audio sequence as 0x36 stream reports, so switching between
-        full audio and haptics-only keeps the controller's audio counter
-        continuous.  Layout matches DS5Dongle v0.8's tested 0x32 packet.
-        """
+    # Validate optional audio blocks before building.
+    raw_haptics = None
+    if haptics64 is not None:
         raw_haptics = bytes(haptics64)
         if len(raw_haptics) != 64:
             raise ValueError('haptics64 must be 64 bytes')
+    raw_opus = None
+    if opus200 is not None:
+        raw_opus = bytes(opus200)
+        if len(raw_opus) != 200:
+            raise ValueError('opus200 must be 200 bytes')
 
-        lat = self.latency if latency is _UNSET else latency
-        lat = _u8(lat)
+    out = bytearray(BT_STREAM_SIZE)
+    out[0] = BT_STREAM_ID
+    out[1] = packet_seq << 4
 
-        if audio_seq is _UNSET:
-            audio = _u8(self.audio_seq)
-            self.audio_seq = (audio + 1) & 0xFF
-        else:
-            audio = _u8(audio_seq)
-            self.audio_seq = (int(audio_seq) + 1) & 0xFF
+    # Config block 0x91 at bytes 2..10 (9 bytes: id, len, 7 payload).
+    # Only byte 9 is the controller audio buffer depth; bytes 5..8 keep
+    # their historical 0x40 fill so the depth change stays isolated.
+    out[2] = 0x91
+    out[3] = 0x07
+    out[4] = 0xFE | (1 if mic else 0)
+    out[5:9] = bytes((STREAM_CONFIG_FILL,)) * 4
+    out[9] = lat
+    out[10] = audio
 
-        if seq is _UNSET:
-            packet_seq = int(self.seq) & 0x0F
-            self.seq = (packet_seq + 1) & 0x0F
-        else:
-            packet_seq = int(seq) & 0x0F
-            self.seq = (packet_seq + 1) & 0x0F
+    # State block 0x90 at bytes 11..75 (65 bytes: id, len, 63 payload).
+    out[11] = 0x90
+    out[12] = 0x3F
+    out[13:13 + COMMON_SIZE] = common
+    # bytes 60..75 stay zero (16 bytes of padding)
 
-        out = bytearray(BT_HAPTICS_ONLY_SIZE)
-        out[0] = BT_HAPTICS_ONLY_ID
-        out[1] = packet_seq << 4
-        out[2] = 0x91
-        out[3] = 0x04
-        out[4] = 0x66 | (1 if mic else 0)
-        out[5] = lat
-        out[6] = lat
-        out[7] = audio
-        out[8] = 0x92
-        out[9] = 0x40
-        out[10:74] = raw_haptics
-        out[138:142] = crc32_for(CRC_SEED_OUTPUT, out)
-        return out
+    # Audio blocks keep fixed offsets: haptics at 76, speaker at 142.
+    if raw_haptics is not None:
+        out[76] = 0x92
+        out[77] = 0x40
+        out[78:142] = raw_haptics
+    elif raw_opus is not None:
+        # Keep the haptics block present (silence) so the speaker block
+        # remains at its fixed offset 142.
+        out[76] = 0x92
+        out[77] = 0x40
 
-    pack = build
-    to_bytes = build
+    if raw_opus is not None:
+        out[142] = 0x93  # internal speaker; 0x96 is the headphone jack
+        out[143] = 0xC8
+        out[144:344] = raw_opus
 
-    def __call__(self, *args, **kwargs):
-        return self.build(*args, **kwargs)
+    out[394:398] = crc32_for(CRC_SEED_OUTPUT, out)
+    return out
 
-    def __bytes__(self):
-        return bytes(self.build())
+
+def haptics_only_report(haptics64, latency=STREAM_DEFAULT_LATENCY,
+                        audio_seq=0, seq=0, mic=False) -> bytearray:
+    """Build a 142-byte BT 0x32 haptics-only report.
+
+    The compact audio-control block (0x91 len 4) and packet counter share
+    the same audio sequence as 0x36 stream reports, so switching between
+    full audio and haptics-only keeps the controller's audio counter
+    continuous.  Layout matches DS5Dongle v0.8's tested 0x32 packet.
+    """
+    raw_haptics = bytes(haptics64)
+    if len(raw_haptics) != 64:
+        raise ValueError('haptics64 must be 64 bytes')
+
+    lat = _u8(latency)
+    audio = _u8(audio_seq)
+    packet_seq = int(seq) & 0x0F
+
+    out = bytearray(BT_HAPTICS_ONLY_SIZE)
+    out[0] = BT_HAPTICS_ONLY_ID
+    out[1] = packet_seq << 4
+    out[2] = 0x91
+    out[3] = 0x04
+    out[4] = 0x66 | (1 if mic else 0)
+    out[5] = lat
+    out[6] = lat
+    out[7] = audio
+    out[8] = 0x92
+    out[9] = 0x40
+    out[10:74] = raw_haptics
+    out[138:142] = crc32_for(CRC_SEED_OUTPUT, out)
+    return out
 
 
 _BUTTON0 = (

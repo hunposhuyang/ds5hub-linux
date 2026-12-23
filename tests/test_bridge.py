@@ -1110,10 +1110,10 @@ class BridgeMicTest(unittest.TestCase):
         backend.stop_all()
 
     def test_stream_report_mic_flag(self):
-        rep = bytearray(self.backend.stream.build(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=True))
+        rep = bytearray(hidproto.stream_report(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=True))
         self.assertEqual(rep[2], 0x91)
         self.assertEqual(rep[4], 0xFF)
-        rep_off = bytearray(self.backend.stream.build(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=False))
+        rep_off = bytearray(hidproto.stream_report(common47=bytes(47), haptics64=bytes(64), opus200=bytes(200), mic=False))
         self.assertEqual(rep_off[4], 0xFE)
 
 

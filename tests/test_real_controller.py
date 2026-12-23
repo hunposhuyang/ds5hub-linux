@@ -593,11 +593,11 @@ class RealOutputBuildSafetyTests(unittest.TestCase):
         self.assertEqual(bytes(bt[74:78]),
                          hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, bt))
 
-        stream = hidproto.StreamReport(
+        packet = hidproto.stream_report(
             common47=bytes(hidproto.COMMON_SIZE),
             latency=hidproto.STREAM_DEFAULT_LATENCY,
-            haptics64=bytes(64), opus200=bytes(200))
-        packet = stream.build(seq=0, audio_seq=0, mic=(dev.bus == 'bt'))
+            haptics64=bytes(64), opus200=bytes(200),
+            seq=0, audio_seq=0, mic=(dev.bus == 'bt'))
         self.assertEqual(len(packet), hidproto.BT_STREAM_SIZE)
         self.assertEqual(packet[0], hidproto.BT_STREAM_ID)
         self.assertEqual(packet[4], 0xFF if dev.bus == 'bt' else 0xFE)

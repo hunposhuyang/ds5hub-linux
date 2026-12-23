@@ -1423,7 +1423,7 @@ class QueueBufferBoundaryTests(unittest.TestCase):
                              np.zeros(1024, dtype=np.float32))
 
     def test_stream_report_size_crc_layout_and_field_length_errors(self):
-        rep = hidproto.StreamReport().build()
+        rep = hidproto.stream_report()
         self.assertEqual(len(rep), 398)
         self.assertEqual(rep[0], hidproto.BT_STREAM_ID)
         self.assertEqual(rep[2], 0x91)
@@ -1433,15 +1433,14 @@ class QueueBufferBoundaryTests(unittest.TestCase):
         self.assertEqual(rep[12], 0x3F)
         self.assertEqual(bytes(rep[394:398]),
                          hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep))
-        self.assertEqual(len(bytes(hidproto.StreamReport())), 398)
+        self.assertEqual(len(bytes(hidproto.stream_report())), 398)
 
         haptics = bytes(range(64))
         opus = bytes((index % 251 for index in range(200)))
         common = bytes((index % 251 for index in range(47)))
-        stream = hidproto.StreamReport(
-            common47=common, latency=0x10, audio_seq=254)
-        built = stream.build(haptics64=haptics, opus200=opus,
-                             seq=15, mic=True)
+        built = hidproto.stream_report(
+            common47=common, latency=0x10, audio_seq=254,
+            haptics64=haptics, opus200=opus, seq=15, mic=True)
         self.assertEqual(len(built), 398)
         self.assertEqual(built[1], 0xF0)
         self.assertEqual(built[4], 0xFF)
@@ -1456,10 +1455,12 @@ class QueueBufferBoundaryTests(unittest.TestCase):
         self.assertEqual(bytes(built[144:344]), opus)
         self.assertEqual(bytes(built[394:398]),
                          hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, built))
-        following = stream.build()
+        following = hidproto.stream_report(
+            common47=common, latency=0x10, audio_seq=255, seq=0)
         self.assertEqual(following[1], 0x00)
         self.assertEqual(following[10], 255)
-        after_wrap = stream.build()
+        after_wrap = hidproto.stream_report(
+            common47=common, latency=0x10, audio_seq=0, seq=1)
         self.assertEqual(after_wrap[10], 0x00)
 
         for kwargs in (
@@ -1472,16 +1473,17 @@ class QueueBufferBoundaryTests(unittest.TestCase):
         ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(ValueError):
-                    hidproto.StreamReport().build(**kwargs)
+                    hidproto.stream_report(**kwargs)
 
-    def test_stream_report_parameter_bounds_and_counters(self):
-        report = hidproto.StreamReport(audio_seq=255)
-        self.assertEqual(report.audio_seq, 255)
-        built = report.build(latency=0, audio_seq=255)
+    def test_stream_report_parameter_bounds_and_sequences(self):
+        built = hidproto.stream_report(latency=0, audio_seq=255,
+                                       haptics64=bytes(64),
+                                       opus200=bytes(200))
         self.assertEqual(built[9], 0)
         self.assertEqual(built[10], 255)
-        self.assertEqual(report.audio_seq, 0)
-        next_built = report.build(latency=255)
+        next_built = hidproto.stream_report(latency=255, audio_seq=0,
+                                            haptics64=bytes(64),
+                                            opus200=bytes(200))
         self.assertEqual(next_built[9], 255)
         self.assertEqual(next_built[10], 0)
         for kwargs in (
@@ -1490,11 +1492,11 @@ class QueueBufferBoundaryTests(unittest.TestCase):
         ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(ValueError):
-                    hidproto.StreamReport().build(**kwargs)
+                    hidproto.stream_report(**kwargs)
         with self.assertRaises(ValueError):
-            hidproto.StreamReport().build(latency='bad')
-        self.assertEqual(hidproto.StreamReport().build(seq=31)[1], 0xF0)
-        self.assertEqual(hidproto.StreamReport().build(seq=-1)[1], 0xF0)
+            hidproto.stream_report(latency='bad')
+        self.assertEqual(hidproto.stream_report(seq=31)[1], 0xF0)
+        self.assertEqual(hidproto.stream_report(seq=-1)[1], 0xF0)
 
     def test_hidproto_output_report_validation_boundaries(self):
         usb = hidproto.usb_output(speaker_volume=0, headphone_volume=0)
