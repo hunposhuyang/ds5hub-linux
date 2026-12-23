@@ -730,7 +730,7 @@ def load_ds5_modules() -> Tuple[SimpleNamespace, Dict[str, Any]]:
     started = time.perf_counter_ns()
     import ds5
     from ds5 import audio, audio_backend, audio_probe, bridge, btcodec, btmic
-    from ds5 import config, device, dsp, engine, hidproto, triggers
+    from ds5 import btstream, config, device, dsp, engine, hidproto, triggers
     from ds5.usbip import protocol as usbip_protocol
     from ds5.usbip import server as usbip_server
 
@@ -745,6 +745,7 @@ def load_ds5_modules() -> Tuple[SimpleNamespace, Dict[str, Any]]:
         bridge=bridge,
         btcodec=btcodec,
         btmic=btmic,
+        btstream=btstream,
         config=config,
         device=device,
         dsp=dsp,
@@ -1358,11 +1359,12 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
                 t0 = time.perf_counter_ns()
                 backend.on_iso_out(payload)
                 times_ms.append((time.perf_counter_ns() - t0) / 1e6)
-                live = backend.pipeline.metrics()
-                max_opus_q = max(max_opus_q, live["opus_pending_len"])
-                max_hap_q = max(max_hap_q, live["haptic_pending_len"])
-                if live["iso_out_errors"]:
-                    error = f"iso_out_errors={live['iso_out_errors']}"
+                opus_len, haptic_len = backend.pipeline.pending_lengths()
+                max_opus_q = max(max_opus_q, opus_len)
+                max_hap_q = max(max_hap_q, haptic_len)
+                iso_out_errors = backend.pipeline.iso_out_error_count()
+                if iso_out_errors:
+                    error = f"iso_out_errors={iso_out_errors}"
                     break
             wall_s = time.perf_counter() - started
             stats = summarize_ms(times_ms)
@@ -1370,7 +1372,7 @@ def run_bridge_throughput(mods: SimpleNamespace, checks: List[CheckResult]) -> D
             throughput_x = audio_s / wall_s if wall_s > 0 else None
             snapshot = backend.pipeline.snapshot()
             pending_limit = int(
-                getattr(backend.pipeline, "MAX_PENDING_PACKETS", 3))
+                mods.btstream.BtStreamPipeline.MAX_PENDING_PACKETS)
             opus_pending = list(snapshot["opus_pending"])
             haptic_pending = list(snapshot["haptic_pending"])
             opus_accounted = int(snapshot["opus_drops"]) + len(opus_pending)
@@ -2287,9 +2289,10 @@ def run_performance(
 
 def _bridge_constants(mods: SimpleNamespace) -> Dict[str, Any]:
     cls = mods.bridge.BridgeBackend
+    pipeline_cls = mods.btstream.BtStreamPipeline
     return {
         "ISO_OUT_QUEUE_MAX": getattr(cls, "ISO_OUT_QUEUE_MAX", None),
-        "MAX_PENDING_PACKETS": getattr(cls, "MAX_PENDING_PACKETS", None),
+        "MAX_PENDING_PACKETS": getattr(pipeline_cls, "MAX_PENDING_PACKETS", None),
         "HID_IN_QUEUE_MAX": getattr(cls, "HID_IN_QUEUE_MAX", None),
         "ISO_PACE_MAX_PER_ENDPOINT": getattr(mods.usbip_server, "ISO_PACE_MAX_PER_ENDPOINT", None),
         "ISO_PACE_MAX_GLOBAL": getattr(mods.usbip_server, "ISO_PACE_MAX_GLOBAL", None),
@@ -2390,7 +2393,7 @@ def _boundary_bridge_pending_queues(mods: SimpleNamespace, checks: List[CheckRes
     backend = None
     try:
         cls = mods.bridge.BridgeBackend
-        limit = int(getattr(cls, "MAX_PENDING_PACKETS", 3))
+        limit = int(mods.btstream.BtStreamPipeline.MAX_PENDING_PACKETS)
 
         class _ManyPackets:
             def __init__(self, prefix: int, size: int) -> None:

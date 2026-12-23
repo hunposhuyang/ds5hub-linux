@@ -43,6 +43,7 @@ from ds5.audio import (  # noqa: E402
     validate_virtual_sink_spec,
 )
 from ds5.bridge import BridgeBackend  # noqa: E402
+from ds5.btstream import BtStreamPipeline  # noqa: E402
 from ds5.btcodec import (  # noqa: E402
     HapticDownsampler,
     OPUS_FRAME_SAMPLES,
@@ -1178,7 +1179,7 @@ class QueueBufferBoundaryTests(unittest.TestCase):
         backend = _new_bridge_backend(self)
         self.assertEqual(backend.ISO_OUT_QUEUE_MAX, 4)
         self.assertEqual(backend.HID_IN_QUEUE_MAX, 4)
-        self.assertEqual(backend.MAX_PENDING_PACKETS, 3)
+        self.assertEqual(BtStreamPipeline.MAX_PENDING_PACKETS, 3)
         limit = backend.ISO_OUT_QUEUE_MAX
         frames = [bytes([i]) * 16 for i in range(limit + 3)]
         backend.submit_iso_out(b'')  # Empty input is ignored.
@@ -2345,7 +2346,7 @@ class LifecycleConcurrencyTests(unittest.TestCase):
                 backend.iso_out_queue.append(b'x' * 16)
             for _ in range(backend.HID_IN_QUEUE_MAX):
                 backend.hid_in_queue.append(b'y' * 64)
-        for _ in range(backend.MAX_PENDING_PACKETS):
+        for _ in range(BtStreamPipeline.MAX_PENDING_PACKETS):
             backend.pipeline.enqueue_opus(b'o' * 200)
             backend.pipeline.enqueue_haptic(b'h' * 64)
         t0 = time.monotonic()

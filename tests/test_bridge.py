@@ -18,7 +18,12 @@ from ds5 import bridge as bridge_mod  # noqa: E402
 from ds5 import hidproto  # noqa: E402
 from ds5.bridge import BridgeBackend, MIC_INPUT_GAIN  # noqa: E402
 from ds5.btcodec import HapticDownsampler, SpeakerReservoir  # noqa: E402
-from ds5.btstream import BtStreamPipeline  # noqa: E402
+from ds5.btstream import (  # noqa: E402
+    STREAM_MODE_FULL,
+    STREAM_MODE_HAPTICS,
+    STREAM_MODE_IDLE,
+    BtStreamPipeline,
+)
 from ds5.usbip import protocol as proto  # noqa: E402
 from ds5.usbip.server import UsbipServer  # noqa: E402
 
@@ -610,7 +615,7 @@ class BridgeLatencyTests(unittest.TestCase):
             downsampler=FakeDownsampler())
         frames = np.full((48, 4), 1000, dtype=np.int16)
         backend.on_iso_out(frames.tobytes())
-        limit = backend.MAX_PENDING_PACKETS
+        limit = BtStreamPipeline.MAX_PENDING_PACKETS
         state = _snapshot(backend)
         self.assertLessEqual(limit, 3)
         self.assertEqual(len(state['opus_pending']), limit)
@@ -1732,7 +1737,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
         backend, reservoir, downsampler = self._new_spy_backend()
         backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_FULL)
+                         STREAM_MODE_FULL)
         feeds_before = (reservoir.feeds, downsampler.feeds)
         self.assertGreaterEqual(feeds_before[0], 1)
         self.assertGreaterEqual(feeds_before[1], 1)
@@ -1742,7 +1747,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                  speaker_active_until=time.monotonic() - 1.0)
         backend.on_iso_out(self._frames().tobytes())
         metrics = _metrics(backend)
-        self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_IDLE)
+        self.assertEqual(metrics['mode'], STREAM_MODE_IDLE)
         self.assertEqual(metrics['stream_idle_transitions'], 1)
         self.assertEqual(reservoir.resets, 1)
         self.assertEqual(downsampler.resets, 1)
@@ -1759,7 +1764,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
         # The first non-silent block immediately wakes full streaming.
         backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_FULL)
+                         STREAM_MODE_FULL)
         self.assertEqual(reservoir.feeds, feeds_before[0] + 1)
         self.assertEqual(downsampler.feeds, feeds_before[1] + 1)
 
@@ -1772,27 +1777,27 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
         quiet = self._frames(speaker=2, haptic=2)
         backend.on_iso_out(quiet.tobytes())
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_IDLE)
+                         STREAM_MODE_IDLE)
 
         # Raw haptic peaks <= 255 cannot produce a non-zero S8 payload and
         # must not keep the stream active.
         low = self._frames(haptic=100)
         backend.on_iso_out(low.tobytes())
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_IDLE)
+                         STREAM_MODE_IDLE)
 
         # Haptic-only signal enters haptics-only mode without speaker window
         # and skips the Opus reservoir entirely.
         backend.on_iso_out(self._frames(haptic=4000).tobytes())
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_HAPTICS)
+                         STREAM_MODE_HAPTICS)
         self.assertEqual(reservoir.feeds, 0)
         self.assertGreaterEqual(downsampler.feeds, 1)
 
         # Speaker signal immediately restores full mode and feeds both codecs.
         backend.on_iso_out(self._frames(speaker=8000, haptic=4000).tobytes())
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_FULL)
+                         STREAM_MODE_FULL)
         self.assertEqual(reservoir.feeds, 1)
         self.assertGreater(_snapshot(backend)['speaker_active_until'],
                            time.monotonic())
@@ -1818,7 +1823,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                 time.sleep(0.005)
             metrics = _metrics(backend)
             self.assertEqual(metrics['mode'],
-                             bridge_mod.STREAM_MODE_HAPTICS)
+                             STREAM_MODE_HAPTICS)
             self.assertGreaterEqual(
                 metrics['stream_packets_haptics_only'], 2)
             self.assertEqual(metrics['opus_discarded'], 0)
@@ -1868,7 +1873,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             self.assertTrue(backend.mic_enabled)
             backend.on_iso_out(self._frames().tobytes())
             self.assertEqual(_metrics(backend)['mode'],
-                             bridge_mod.STREAM_MODE_IDLE)
+                             STREAM_MODE_IDLE)
             time.sleep(0.03)
             with bt.lock:
                 bt.writes.clear()
@@ -1890,7 +1895,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                    and _metrics(backend)['stream_packets_haptics_only'] < 2):
                 time.sleep(0.005)
             self.assertEqual(_metrics(backend)['mode'],
-                             bridge_mod.STREAM_MODE_HAPTICS)
+                             STREAM_MODE_HAPTICS)
             with bt.lock:
                 writes = list(bt.writes)
             haptics_only = [w for w in writes
@@ -1938,7 +1943,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             metrics = _metrics(backend)
             self.assertEqual(metrics['haptics_only_write_errors'], 1)
             self.assertFalse(metrics['haptics_only_available'])
-            self.assertEqual(metrics['mode'], bridge_mod.STREAM_MODE_FULL)
+            self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
             self.assertFalse(backend.stop.is_set(),
                              '0x32 fallback must not kill the bridge')
             self.assertGreaterEqual(metrics['stream_packets_full'], 1)
@@ -1969,7 +1974,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                and _metrics(backend)['stream_packets_haptics_only'] < 1):
             time.sleep(0.005)
         self.assertEqual(_metrics(backend)['mode'],
-                         bridge_mod.STREAM_MODE_HAPTICS)
+                         STREAM_MODE_HAPTICS)
         backend.stop_all()
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and backend.threads:
@@ -2007,7 +2012,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                         break
                 time.sleep(0.005)
             self.assertEqual(_metrics(backend)['mode'],
-                             bridge_mod.STREAM_MODE_FULL)
+                             STREAM_MODE_FULL)
             self.assertGreaterEqual(_metrics(backend)['stream_packets_full'], 1)
 
             # Expire both windows; a silent block transitions to idle and
@@ -2016,7 +2021,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                      speaker_active_until=time.monotonic() - 1.0)
             backend.on_iso_out(self._frames().tobytes())
             self.assertEqual(_metrics(backend)['mode'],
-                             bridge_mod.STREAM_MODE_IDLE)
+                             STREAM_MODE_IDLE)
             time.sleep(0.03)
             with bt.lock:
                 bt.writes.clear()
@@ -2031,7 +2036,7 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
             for _ in range(4):
                 backend.on_iso_out(active)
             self.assertEqual(_metrics(backend)['mode'],
-                             bridge_mod.STREAM_MODE_FULL)
+                             STREAM_MODE_FULL)
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
                 with bt.lock:

@@ -26,13 +26,13 @@ import numpy as np
 from . import hidproto, triggers
 from .btmic import MIC_REPORT_TYPE, MicStream, mic_control_report
 from .btstream import (
-    STREAM_MODE_FULL,
-    STREAM_MODE_HAPTICS,
-    STREAM_MODE_IDLE,
     STREAM_PERIOD,
     WRITE_KIND_HAPTICS_ONLY,
+    WRITE_STATUS_ERROR,
+    WRITE_STATUS_SHORT,
     BtStreamPipeline,
     StreamWriteResult,
+    parse_iso_out_frames,
     scale_s16,
     s16_peak,
 )
@@ -486,14 +486,7 @@ class BridgeBackend(DeviceBackend):
     # drop statistics (iso_out_drops / opus_drops / haptic_drops) justify it.
     ISO_OUT_QUEUE_MAX = 4
     HID_IN_QUEUE_MAX = 4
-    MAX_PENDING_PACKETS = BtStreamPipeline.MAX_PENDING_PACKETS
     REAPER_POLL_INTERVAL = 0.05
-    # Kept as compatibility aliases for tests/tools; policy lives in
-    # BtStreamPipeline (ADR-0005).
-    AUDIO_SILENCE_HANGOVER = BtStreamPipeline.AUDIO_SILENCE_HANGOVER
-    SPEAKER_SILENCE_HANGOVER = BtStreamPipeline.SPEAKER_SILENCE_HANGOVER
-    STREAM_SILENCE_LEVEL = BtStreamPipeline.STREAM_SILENCE_LEVEL
-    HAPTIC_SILENCE_LEVEL = BtStreamPipeline.HAPTIC_SILENCE_LEVEL
 
     def __init__(self, bt: HidDevice, clock=None, sleep=None, *,
                  pipeline=None, reservoir=None, downsampler=None):
@@ -556,66 +549,6 @@ class BridgeBackend(DeviceBackend):
         self.iso_in_packets = 0
         self._mic_times = deque(maxlen=400)
         self._iso_times = deque(maxlen=400)
-
-    @property
-    def opus_count(self):
-        return self.pipeline.metrics()['opus_count']
-
-    @property
-    def haptic_count(self):
-        return self.pipeline.metrics()['haptic_count']
-
-    @property
-    def iso_out_drops(self):
-        return self.pipeline.metrics()['iso_out_drops']
-
-    @property
-    def iso_out_errors(self):
-        return self.pipeline.metrics()['iso_out_errors']
-
-    @property
-    def opus_drops(self):
-        return self.pipeline.metrics()['opus_drops']
-
-    @property
-    def haptic_drops(self):
-        return self.pipeline.metrics()['haptic_drops']
-
-    @property
-    def opus_discarded(self):
-        return self.pipeline.metrics()['opus_discarded']
-
-    @property
-    def stream_packets_full(self):
-        return self.pipeline.metrics()['stream_packets_full']
-
-    @property
-    def stream_packets_haptics_only(self):
-        return self.pipeline.metrics()['stream_packets_haptics_only']
-
-    @property
-    def stream_idle_transitions(self):
-        return self.pipeline.metrics()['stream_idle_transitions']
-
-    @property
-    def stream_errors(self):
-        return self.pipeline.metrics()['stream_errors']
-
-    @property
-    def bt_write_errors(self):
-        return self.pipeline.metrics()['bt_write_errors']
-
-    @property
-    def haptics_only_write_errors(self):
-        return self.pipeline.metrics()['haptics_only_write_errors']
-
-    @property
-    def spk_peak(self):
-        return self.pipeline.metrics()['spk_peak']
-
-    @property
-    def hap_in_peak(self):
-        return self.pipeline.metrics()['hap_in_peak']
 
     def _guard_denoise_lifecycle(self, denoise):
         """Block lazy RNNoise recreation once the denoiser/backend is closed."""
@@ -881,14 +814,14 @@ class BridgeBackend(DeviceBackend):
     def on_iso_out(self, frames: bytes) -> None:
         try:
             # Preserve the legacy empty/partial-frame and decode-error
-            # ordering: validate frame count before taking the per-block
-            # speaker gain snapshot, then let the pipeline own parsing and
-            # silence gating.
-            arr = np.frombuffer(frames, dtype='<i2')
-            if len(arr) // 4 == 0:
+            # ordering: parse once and validate frame count before taking
+            # the per-block speaker gain snapshot, then hand the parsed block
+            # to the pipeline for silence gating/queueing.
+            arr = parse_iso_out_frames(frames)
+            if arr is None:
                 return
             gain = self._speaker_gain()
-            self.pipeline.observe_block(frames, gain, self._now())
+            self.pipeline.observe_parsed_block(arr, gain, self._now())
         except Exception as exc:
             self._record_loop_error('iso out', exc, 'iso_out_errors')
             return
@@ -1226,7 +1159,8 @@ class BridgeBackend(DeviceBackend):
                                 except Exception:
                                     pass
                             result = StreamWriteResult(
-                                status=('short' if short_write else 'error'),
+                                status=(WRITE_STATUS_SHORT if short_write
+                                        else WRITE_STATUS_ERROR),
                                 detail=str(exc))
                             # Firmware/link rejected 0x32 haptics-only:
                             # fall back to the legacy 0x36 layout once and
@@ -1259,10 +1193,6 @@ class BridgeBackend(DeviceBackend):
         except Exception as exc:
             self._record_loop_error('stream', exc, 'stream_errors')
             return next_at, False
-
-    # Compatibility alias for older deterministic drivers.
-    def _stream_step(self, next_at):
-        return self.stream_step(next_at)
 
     def _stream_loop(self):
         next_at = self._now()

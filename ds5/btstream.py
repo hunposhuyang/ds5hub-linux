@@ -64,6 +64,21 @@ def s16_peak(samples):
     return hi if hi >= -lo else -lo
 
 
+def parse_iso_out_frames(frames):
+    """Parse one raw 4-channel S16 ISO OUT block.
+
+    Returns an ``(n, 4)`` view with any trailing partial frame dropped, or
+    ``None`` when the block has fewer than four samples.  Odd byte lengths
+    still raise ``ValueError`` from ``np.frombuffer`` (recorded by the
+    backend as an ``iso_out_errors`` increment).
+    """
+    arr = np.frombuffer(frames, dtype='<i2')
+    n = len(arr) // 4
+    if n == 0:
+        return None
+    return arr[:n * 4].reshape(n, 4)
+
+
 @dataclass(frozen=True)
 class StreamTicket:
     """Packets reserved before the stream driver sleeps."""
@@ -178,13 +193,25 @@ class BtStreamPipeline:
             })
             return data
 
+    def pending_lengths(self):
+        """Lightweight snapshot of the pending Opus/haptic queue lengths."""
+        with self._lock:
+            return len(self._opus_pending), len(self._haptic_pending)
+
+    def iso_out_error_count(self):
+        """Lightweight snapshot of the ISO OUT error counter."""
+        with self._lock:
+            return self._iso_out_errors
+
     def restore(self, state=None, **fields):
         """Restore policy state from a snapshot (deterministic test/tool seam).
 
-        Production code only mutates state through ``observe_block``,
-        ``prepare_write``, ``render`` and ``on_write_failure``.  Tests and
-        offline tools use this seam to seed or rewind deterministic scenarios
-        without touching private fields.
+        Production code mutates state through ``observe_block``,
+        ``prepare_write``, ``render``, ``on_write_failure``,
+        ``record_send``, ``record_stream_error``, ``record_iso_out_error``,
+        ``record_iso_out_drop``, ``record_bt_write_error``, ``clear`` and
+        ``close``.  Tests and offline tools use this seam to seed or rewind
+        deterministic scenarios without touching private fields.
         """
         data = dict(state or {})
         data.update(fields)
@@ -268,26 +295,34 @@ class BtStreamPipeline:
         The pipeline scales speaker channels, evaluates the silence gate,
         updates mode/windows/queues and feeds the codecs.  Codec feeds and
         resets run outside the pipeline state lock, matching the legacy
-        ``on_iso_out`` behavior.
+        ``on_iso_out`` behavior.  Production callers parse once through
+        ``parse_iso_out_frames`` and call ``observe_parsed_block``.
         """
-        arr = np.frombuffer(frames, dtype='<i2')
-        n = len(arr) // 4
-        if n == 0:
+        arr = parse_iso_out_frames(frames)
+        if arr is None:
             return
-        arr = arr[:n * 4].reshape(n, 4)
+        self.observe_parsed_block(arr, gain, now)
+
+    def observe_parsed_block(self, arr, gain, now):
+        """Process an already parsed ``(n, 4)`` ISO OUT block.
+
+        ``gain`` is the backend's single per-block speaker gain snapshot.
+        The backend uses this entry point after its lightweight parse/gain
+        precheck so the hot path does not parse the frames twice.
+        """
         left = scale_s16(arr[:, 0], gain)
         right = scale_s16(arr[:, 1], gain)
         hap_left = arr[:, 2]
         hap_right = arr[:, 3]
         speaker_peak = max(s16_peak(left), s16_peak(right))
         hap_peak = max(s16_peak(hap_left), s16_peak(hap_right))
-        self._spk_peak = max(
-            self._spk_peak * 0.995, float(speaker_peak) / 32768.0)
-        self._hap_in_peak = max(
-            self._hap_in_peak * 0.995, float(hap_peak) / 32768.0)
+        spk_sample = float(speaker_peak) / 32768.0
+        hap_sample = float(hap_peak) / 32768.0
         speaker_active = speaker_peak > int(self.STREAM_SILENCE_LEVEL)
         haptic_active = hap_peak > int(self.HAPTIC_SILENCE_LEVEL)
         with self._lock:
+            self._spk_peak = max(self._spk_peak * 0.995, spk_sample)
+            self._hap_in_peak = max(self._hap_in_peak * 0.995, hap_sample)
             # Preserve the legacy first-block path for startup/tests;
             # subsequent silent blocks follow the hangover state machine.
             first_block = not self._activity_started
@@ -369,12 +404,20 @@ class BtStreamPipeline:
         self._haptic_pending.append(payload)
 
     def enqueue_opus(self, packet):
-        """Append one Opus payload with the normal drop-oldest policy."""
+        """Append one Opus payload with the normal drop-oldest policy.
+
+        Deterministic test/tool seam; production queues are fed through
+        ``observe_block``.
+        """
         with self._lock:
             self._enqueue_opus_locked(packet)
 
     def enqueue_haptic(self, payload):
-        """Append one haptic payload with the normal drop-oldest policy."""
+        """Append one haptic payload with the normal drop-oldest policy.
+
+        Deterministic test/tool seam; production queues are fed through
+        ``observe_block``.
+        """
         with self._lock:
             self._enqueue_haptic_locked(payload)
 
@@ -443,6 +486,12 @@ class BtStreamPipeline:
 
     def render(self, plan, *, seq):
         """Build the wire report for *plan* and advance 8-bit audio_seq.
+
+        In production the backend calls this while holding ``ioctl_lock``
+        (see ``BridgeBackend.stream_step``), so report encoding stays
+        serialized with 4-bit packet ``seq`` allocation and the BT write; the
+        pipeline state lock is held only around ``audio_seq``, not while
+        building the report.
 
         Ordering matches the legacy builder exactly: 0x36 advances audio_seq
         before building (so a builder error still consumes it); 0x32 builds

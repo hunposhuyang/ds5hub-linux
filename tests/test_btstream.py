@@ -13,11 +13,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ds5 import hidproto  # noqa: E402
-from ds5.bridge import BridgeBackend, STREAM_PERIOD  # noqa: E402
+from ds5.bridge import BridgeBackend  # noqa: E402
 from ds5.btstream import (  # noqa: E402
     STREAM_MODE_FULL,
     STREAM_MODE_HAPTICS,
     STREAM_MODE_IDLE,
+    STREAM_PERIOD,
     BtStreamPipeline,
     StreamWriteResult,
 )
@@ -321,10 +322,10 @@ class BtStreamPipelineTests(unittest.TestCase):
         self.assertEqual(metrics['write_errors'], 0)
         self.assertTrue(metrics['haptics_only_available'])
         self.assertIsNone(metrics['bt_write_error'])
-        # Compatibility read-only views on the backend delegate to pipeline.
-        self.assertEqual(backend.opus_count, 1)
-        self.assertEqual(backend.haptic_count, 1)
-        self.assertEqual(backend.stream_packets_full, 1)
+        pipeline_metrics = pipeline.metrics()
+        self.assertEqual(pipeline_metrics['opus_count'], 1)
+        self.assertEqual(pipeline_metrics['haptic_count'], 1)
+        self.assertEqual(pipeline_metrics['stream_packets_full'], 1)
 
     def test_backend_driver_with_fake_clock_codecs_and_writer_matches_golden(self):
         clock = FakeClock(1000.0)
