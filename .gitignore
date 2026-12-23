@@ -25,8 +25,11 @@ squashfs-root/
 *.log
 *.tmp
 
-# Local analysis and report documents
-docs/
+# Local analysis and report documents (tracked engineering docs are explicit)
+docs/*
+!docs/adr/
+!docs/adr/**
+!docs/roadmap-issues.md
 
 # Local tool state and secrets
 .mimosa/

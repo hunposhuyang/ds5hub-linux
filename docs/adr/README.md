@@ -1,0 +1,36 @@
+# 架构决策记录（ADR）
+
+本目录保存 DS5Hub Linux 的架构决策记录，随代码一起进入 Git，避免关键设计只留在
+聊天记录或本机被忽略的 `docs/` 草稿中（其他本地分析文档仍由 `.gitignore` 忽略）。
+
+## 流程
+
+1. 复制 `0000-template.md` 新建 `NNNN-kebab-case-title.md`。
+2. 状态使用：`Proposed`（提议中）、`Accepted`（已采纳）、`Rejected`（已拒绝）、
+   `Superseded by ADR-NNNN`（被取代）。
+3. 涉及触觉热路径、传输协议、时间同步或硬件行为的决策，必须先有可测量的基线和
+   明确验收标准再进入实现。
+4. 决策变更时新建 ADR 并互相引用，不直接改写已采纳的历史结论（可补充勘误）。
+
+## 索引
+
+| ADR | 标题 | 状态 |
+|---|---|---|
+| [0001](0001-haptic-waveform-bus.md) | 触觉波形总线与素材播放 | Proposed |
+| [0002](0002-latency-and-clock-contract.md) | 延迟预算与样本时钟契约 | Proposed |
+| [0003](0003-output-arbitration.md) | 输出调度与来源仲裁 | Proposed |
+| [0004](0004-bt-downsample-quantization.md) | 蓝牙触觉降采样与量化 | Proposed |
+
+## 基线测量
+
+`tools/baseline_measure.py` 提供离线、可复现的当前基线数据（DSP 性能、事件延迟、
+蓝牙降采样频响/失真、缓冲延迟模型）。ADR 与路线图 Issue 中引用的“现状数据”应注明
+来自该脚本的哪一次输出，并在改造前后用同一命令对比。
+
+```sh
+./.venv/bin/python3 tools/baseline_measure.py --json build/baseline.json
+```
+
+## 关联路线图
+
+10 项官方级地基对齐任务见 [../roadmap-issues.md](../roadmap-issues.md)。

@@ -74,12 +74,15 @@ tools/install-source.sh   # 检测依赖、安装启动器/桌面入口（指向
 
 ```sh
 xvfb-run -a python3 -m unittest discover -s tests -v   # 单元测试；缺少硬件或服务的用例自动跳过
+./.venv/bin/python3 tools/baseline_measure.py --json build/baseline.json  # 离线基线测量
 bash tools/build_appimage.sh    # 构建 AppDir 并用 appimagetool 生成 AppImage
 bash tools/build_tarball.sh     # 构建 tar.gz（可加 --skip-build）
 bash tools/build_release.sh     # 在 Ubuntu 22.04 基线一键构建 AppImage、tar.gz 与 SHA256SUMS
 ```
 
 构建与发布以 Ubuntu 22.04（glibc 2.35、Python 3.10）为兼容基线；测试需先安装运行依赖。
+
+工程文档：架构决策记录见 [docs/adr/](docs/adr/README.md)，官方级地基对齐的 10 项任务清单见 [docs/roadmap-issues.md](docs/roadmap-issues.md)。
 
 ## 许可
 
