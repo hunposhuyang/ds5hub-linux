@@ -496,6 +496,7 @@ class BridgeBackend(DeviceBackend):
 
     def __init__(self, bt: HidDevice):
         self.bt = bt
+        self.debug = None
         self.lock = threading.Lock()
         self.ioctl_lock = threading.Lock()
         self._feature_lock = threading.Lock()
@@ -708,8 +709,18 @@ class BridgeBackend(DeviceBackend):
         # Caller holds self.ioctl_lock.
         try:
             self.bt.write_report(data)
+            if self.debug is not None:
+                try:
+                    self.debug.record_output(data, source='bridge-bt')
+                except Exception:
+                    pass
             return True
         except (OSError, AttributeError, TypeError, ValueError) as exc:
+            if self.debug is not None:
+                try:
+                    self.debug.record_output_error()
+                except Exception:
+                    pass
             self._record_bt_write_error(exc)
             return False
 
@@ -1117,6 +1128,29 @@ class BridgeBackend(DeviceBackend):
         with self.ioctl_lock:
             return self._write_bt_locked(data)
 
+    def debug_metrics(self):
+        """Read-only snapshot of bridge stream counters for the debug page."""
+        with self.lock:
+            return {
+                'stream_mode': self._stream_mode,
+                'packets_full': int(self.stream_packets_full),
+                'packets_haptics_only': int(self.stream_packets_haptics_only),
+                'fallbacks': int(self.haptics_only_write_errors),
+                'stream_idle_transitions': int(self.stream_idle_transitions),
+                'stream_errors': int(self.stream_errors),
+                'write_errors': int(self.bt_write_errors),
+                'rx_bt': int(self.rx_bt),
+                'rx_usb_out': int(self.rx_usb_out),
+                'rx_errors': int(self.rx_errors),
+                'hid_in_drops': int(self.hid_in_drops),
+                'iso_in_packets': int(self.iso_in_packets),
+                'mic_packets': int(self.mic_packets),
+                'opus_discarded': int(self.opus_discarded),
+                'haptics_only_available': bool(self._haptics_only_available),
+                'feature_error': self.feature_error,
+                'bt_write_error': self.bt_write_error,
+            }
+
     def _rx_loop(self):
         while not self.stop.is_set():
             try:
@@ -1135,6 +1169,13 @@ class BridgeBackend(DeviceBackend):
                         continue
                     # [2..64] of BT 0x31 is the 63-byte USB 0x01 report body.
                     usb_in = bytes([hidproto.USB_INPUT_ID]) + bytes(r[2:65])
+                    if self.debug is not None:
+                        try:
+                            parsed = hidproto.parse_input_bt(bytes(r))
+                            self.debug.record_input(
+                                bytes(r), parsed=parsed, bus='bt')
+                        except Exception:
+                            pass
                     with self.lock:
                         self.hid_in = usb_in
                         if len(self.hid_in_queue) >= self.HID_IN_QUEUE_MAX:
@@ -1241,8 +1282,19 @@ class BridgeBackend(DeviceBackend):
                                         f'short hidraw write '
                                         f'{written}/{len(rep)}')
                                 ok = True
+                                if self.debug is not None:
+                                    try:
+                                        self.debug.record_output(
+                                            rep, source='bridge-bt')
+                                    except Exception:
+                                        pass
                             except (OSError, AttributeError,
                                     TypeError, ValueError) as exc:
+                                if self.debug is not None:
+                                    try:
+                                        self.debug.record_output_error()
+                                    except Exception:
+                                        pass
                                 # Firmware/link rejected 0x32 haptics-only:
                                 # fall back to the legacy 0x36 layout once and
                                 # keep 0x32 disabled for this backend.
@@ -1537,6 +1589,7 @@ class Bridge:
         self.dev = None
         self.backend = None
         self.server = None
+        self.debug_state = None
         self.attached_port = None
         self._attached = False
         self.hid_id = None
@@ -1591,6 +1644,16 @@ class Bridge:
                 and self._backend_accepts_mic_controls(backend)):
             backend.set_mic_controls(*controls)
         return self
+
+    def debug_metrics(self):
+        """Bridge backend telemetry (empty while no backend is running)."""
+        backend = self.backend
+        if backend is None or not hasattr(backend, 'debug_metrics'):
+            return {}
+        try:
+            return backend.debug_metrics()
+        except Exception:
+            return {}
 
     @property
     def error(self):
@@ -1994,6 +2057,7 @@ class Bridge:
                 if hide_errors:
                     raise RuntimeError('; '.join(hide_errors))
                 backend = BridgeBackend(dev)
+                backend.debug = getattr(self, 'debug_state', None)
                 if self._mic_controls is not None:
                     backend.set_mic_controls(*self._mic_controls)
                 backend.start()

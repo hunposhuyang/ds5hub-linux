@@ -37,10 +37,12 @@ def _thread_alive(thread):
 class PadLink:
     """Owns the hidraw handle and writes output reports to the controller."""
 
-    def __init__(self, dev: HidDevice):
+    def __init__(self, dev: HidDevice, debug=None):
         self.dev = dev
+        self.debug = debug
         self.dev.open(nonblocking=False)
         self.lock = threading.Lock()
+        self.feature_lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._closed = False
         self.seq = 0
@@ -57,6 +59,12 @@ class PadLink:
                 pass
             raise
 
+    def _debug_enabled(self):
+        # The virtual USB device is fed by the bridge; the bridge backend
+        # already records the physical BT input/output, so avoid double counts.
+        return (self.debug is not None
+                and not bool(getattr(self.dev, 'virtual', False)))
+
     def _read_loop(self):
         while not self.stop.is_set():
             try:
@@ -71,17 +79,37 @@ class PadLink:
             try:
                 inp = hidproto.parse_input_bt(r) if self.dev.bus == 'bt' else hidproto.parse_input_usb(r)
             except Exception:
+                if self._debug_enabled():
+                    self.debug.record_input_error()
                 continue
             if inp:
                 if inp.get('battery'):
                     self.battery = inp['battery']
+                if self._debug_enabled():
+                    try:
+                        self.debug.record_input(
+                            r, inp, bus=self.dev.bus,
+                            virtual=bool(getattr(self.dev, 'virtual', False)))
+                    except Exception:
+                        pass
+
+    def _record_output(self, rep):
+        if not self._debug_enabled():
+            return
+        try:
+            self.debug.record_output(rep, source=f'pad-{self.dev.bus}')
+        except Exception:
+            pass
 
     def write(self, data):
         with self.lock:
             try:
                 self.dev.write_report(data)
+                self._record_output(data)
                 return True
             except OSError:
+                if self._debug_enabled():
+                    self.debug.record_output_error()
                 return False
 
     def send_output(self, **fields):
@@ -93,9 +121,22 @@ class PadLink:
                 rep = hidproto.usb_output(**fields)
             try:
                 self.dev.write_report(rep)
+                self._record_output(rep)
                 return True
             except OSError:
+                if self._debug_enabled():
+                    self.debug.record_output_error()
                 return False
+
+    def get_feature(self, report_id, size=64):
+        """Read a HID feature report (serialized with other feature access)."""
+        with self.feature_lock:
+            return self.dev.get_feature(report_id, size=size)
+
+    def set_feature(self, report_id, data):
+        """Write a HID feature report (serialized with other feature access)."""
+        with self.feature_lock:
+            return self.dev.set_feature(report_id, data)
 
     def close(self):
         self.stop.set()
@@ -195,6 +236,14 @@ class Engine:
         self._event_inbox = None
         self._event_server = None
         self._haptic_mixer = None
+        from .debug import DebugState
+        from . import haptic_profiles
+        self._debug = DebugState()
+        self._profile_signature = haptic_profiles.config_signature(config)
+        self._calibration_hold = False
+        self._calibration_lock = threading.RLock()
+        self._calibration_session = None
+        self._history = None
 
     # ---------- event server ----------
     def _start_event_server(self):
@@ -240,6 +289,270 @@ class Engine:
             except Exception:
                 pass
         self.status['event_port'] = None
+
+    # ---------- haptic studio (local preview) ----------
+    STUDIO_SESSION_ID = 0
+
+    def studio_event(self, event, variant='default', intensity=1.0, pan=0.0):
+        """Queue a local event on the reserved studio session (session 0)."""
+        inbox = self._event_inbox
+        if inbox is None:
+            return False
+        from .event_proto import Event
+        try:
+            event = str(event)
+            variant = str(variant or 'default')
+            intensity = max(0.0, min(1.0, float(intensity)))
+            pan = max(-1.0, min(1.0, float(pan)))
+            if not event:
+                return False
+            inbox.put(self.STUDIO_SESSION_ID,
+                      Event(event=event, variant=variant,
+                            intensity=intensity, pan=pan))
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def studio_layer(self, ident, event=None, variant='default',
+                     intensity=1.0, pan=0.0, on=True):
+        """Create/refresh/stop a local sustaining layer on session 0."""
+        inbox = self._event_inbox
+        if inbox is None:
+            return False
+        from .event_proto import Layer
+        try:
+            ident = ''.join(ch for ch in str(ident or '')
+                            if ch.isalnum() or ch in '._-')[:32]
+            if not ident:
+                return False
+            if on:
+                event = str(event or '')
+                if not event:
+                    return False
+                cmd = Layer(id=ident, on=True, event=event,
+                            variant=str(variant or 'default'),
+                            intensity=max(0.0, min(1.0, float(intensity))),
+                            pan=max(-1.0, min(1.0, float(pan))))
+            else:
+                cmd = Layer(id=ident, on=False, event=None,
+                            variant='default', intensity=0.0, pan=0.0)
+            inbox.put(self.STUDIO_SESSION_ID, cmd)
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def studio_clear(self):
+        inbox = self._event_inbox
+        if inbox is None:
+            return False
+        from .event_proto import Control
+        inbox.put(self.STUDIO_SESSION_ID, Control('clear'))
+        return True
+
+    def haptic_status(self):
+        server = None
+        mixer = None
+        try:
+            if self._event_server is not None:
+                server = self._event_server.status()
+        except Exception:
+            server = None
+        try:
+            if self._haptic_mixer is not None:
+                mixer = self._haptic_mixer.status()
+        except Exception:
+            mixer = None
+        return {
+            'port': self.status.get('event_port'),
+            'error': self.status.get('event_error'),
+            'server': server,
+            'mixer': mixer,
+        }
+
+    # ---------- debug / telemetry ----------
+    def debug_snapshot(self):
+        snap = self._debug.snapshot()
+        st = self.status
+        link = self.link
+        dev = getattr(link, 'dev', None) if link is not None else None
+        bridge = None
+        try:
+            with self._bridge_cond:
+                b = self._bridge
+            if b is not None and hasattr(b, 'debug_metrics'):
+                bridge = b.debug_metrics()
+        except Exception:
+            bridge = None
+        events = {
+            'port': st.get('event_port'),
+            'error': st.get('event_error'),
+        }
+        hs = self.haptic_status()
+        if hs.get('server') is not None:
+            events['server'] = hs['server']
+        if hs.get('mixer') is not None:
+            events['mixer'] = hs['mixer']
+            events.update({
+                'events': hs['mixer'].get('events', 0),
+                'layers': hs['mixer'].get('layers', 0),
+                'dropped': hs['mixer'].get('dropped_events', 0),
+                'duck': hs['mixer'].get('duck', 1.0),
+                'latency_p50_ms': hs['mixer'].get('latency_p50_ms'),
+                'latency_p95_ms': hs['mixer'].get('latency_p95_ms'),
+            })
+        if not bridge:
+            bridge = {
+                'stream_mode': None,
+                'packets_full': 0, 'packets_haptics_only': 0,
+                'fallbacks': 0, 'stream_errors': 0,
+            }
+        from . import haptic_profiles
+        snap.update({
+            'device': {
+                'connected': link is not None,
+                'name': getattr(dev, 'name', None) if dev else None,
+                'path': getattr(dev, 'path', None) if dev else None,
+                'bus': getattr(dev, 'bus', None) if dev else st.get('bus'),
+                'virtual': bool(getattr(dev, 'virtual', False)) if dev else bool(st.get('virtual')),
+                'is_edge': bool(getattr(dev, 'is_edge', False)) if dev else False,
+                'battery': st.get('battery'),
+                'bridge': st.get('bridge'),
+                'bridge_error': st.get('bridge_error'),
+                'error': st.get('error'),
+            },
+            'bridge': bridge,
+            'audio': {
+                'backend': st.get('audio_backend'),
+                'monitor': st.get('monitor'),
+                'monitor_error': st.get('monitor_error'),
+                'haptics': st.get('haptics'),
+                'mic': st.get('mic'),
+                'mic_level': st.get('mic_level'),
+                'mic_input_rms': st.get('mic_input_rms'),
+                'mic_output_rms': st.get('mic_output_rms'),
+                'default_sink': st.get('default_sink'),
+                'default_sink_is_dualsense': st.get('default_sink_is_dualsense'),
+                'sink_volume': st.get('sink_volume'),
+                'sink_muted': st.get('sink_muted'),
+            },
+            'events': events,
+            'haptics': {
+                'enabled': bool(self.config.get('haptics_enabled')),
+                'pipeline': bool(st.get('haptics')),
+                'profile': list(haptic_profiles.config_signature(self.config)),
+            },
+            'calibration': self.calibration_availability(),
+        })
+        return snap
+
+    def debug_input(self):
+        """Lightweight input snapshot for 20 Hz live UIs (calibration window)."""
+        return {
+            'input': self._debug.input_snapshot(),
+            'device': {'connected': self.link is not None},
+            'time': time.monotonic(),
+        }
+
+    def start_capture(self, duration=10.0):
+        return self._debug.start_capture(duration)
+
+    def stop_capture(self):
+        return self._debug.stop_capture()
+
+    def clear_capture(self):
+        self._debug.clear_capture()
+
+    def capture_status(self):
+        return self._debug.capture_status()
+
+    def capture_payload(self):
+        return self._debug.capture_payload()
+
+    def reset_debug_stats(self):
+        self._debug.reset_stats()
+
+    def export_diagnostics_bundle(self, path, include_reports=False):
+        from .debug import export_bundle
+        return export_bundle(path, self, include_reports=include_reports)
+
+    # ---------- calibration session ----------
+    def calibration_availability(self):
+        link = self.link
+        if link is None:
+            return {'available': False, 'reason': 'no_device',
+                    'message': '未连接手柄', 'session_active': False}
+        dev = getattr(link, 'dev', None)
+        bus = getattr(dev, 'bus', None)
+        if bus != 'usb':
+            return {'available': False, 'reason': 'bluetooth',
+                    'message': '仅支持 USB 有线连接校准',
+                    'session_active': self._calibration_session is not None}
+        if getattr(dev, 'virtual', False):
+            return {'available': False, 'reason': 'virtual',
+                    'message': '当前是蓝牙桥接的虚拟 USB 设备，请用 USB 数据线直连手柄',
+                    'session_active': self._calibration_session is not None}
+        if self._bridge_running():
+            return {'available': False, 'reason': 'bridge',
+                    'message': '蓝牙桥接运行中，请先改用 USB 直连',
+                    'session_active': self._calibration_session is not None}
+        return {'available': True, 'reason': None,
+                'message': 'USB 直连',
+                'session_active': self._calibration_session is not None}
+
+    def create_calibration_session(self):
+        from . import calibrate
+        with self._calibration_lock:
+            if self._calibration_session is not None:
+                raise calibrate.CalibrationError(
+                    'session-active', '校准会话已打开')
+            avail = self.calibration_availability()
+            if not avail['available']:
+                raise calibrate.CalibrationError(
+                    avail['reason'] or 'unavailable', avail['message'])
+            link = self.link
+            dev = link.dev
+            if self._history is None:
+                try:
+                    self._history = calibrate.CalibrationHistory()
+                except Exception:
+                    self._history = None
+
+            def battery_provider():
+                inp = self._debug.snapshot().get('input')
+                if not inp:
+                    return None
+                return {'percent': inp.get('battery'),
+                        'raw': inp.get('battery_raw')}
+
+            transport = calibrate.HidTransport(link)
+            session = calibrate.CalibrationSession(
+                transport,
+                is_edge=bool(getattr(dev, 'is_edge', False)),
+                bus=getattr(dev, 'bus', ''),
+                virtual=bool(getattr(dev, 'virtual', False)),
+                product_id=getattr(dev, 'product', None),
+                serial_hint=getattr(dev, 'uniq', '') or '',
+                battery_provider=battery_provider,
+                history=self._history,
+            )
+            self._calibration_session = session
+            self._calibration_hold = True
+            return session
+
+    def release_calibration_session(self, session=None):
+        with self._calibration_lock:
+            current = self._calibration_session
+            if current is None:
+                self._calibration_hold = False
+                return
+            if session is not None and session is not current:
+                return
+            try:
+                current.close()
+            except Exception:
+                pass
+            self._calibration_session = None
+            self._calibration_hold = False
 
     # ---------- lifecycle ----------
     def _record_status_error(self, message):
@@ -751,6 +1064,10 @@ class Engine:
         except Exception as exc:
             self._merge_bridge_error(f'{type(exc).__name__}: {exc}')
         try:
+            self.release_calibration_session()
+        except Exception:
+            pass
+        try:
             self._stop_event_server()
         except Exception:
             pass
@@ -855,6 +1172,7 @@ class Engine:
                 return
             if bt is not None:
                 b = Bridge()
+                b.debug_state = self._debug
                 if hasattr(b, 'set_mic_controls'):
                     b.set_mic_controls(*self._mic_controls())
                 with self._bridge_cond:
@@ -986,7 +1304,7 @@ class Engine:
             # Events that arrived while no device was available are stale.
             self._discard_pending_events()
             try:
-                self.link = PadLink(dev)
+                self.link = PadLink(dev, debug=self._debug)
             except Exception as exc:
                 self.status['error'] = str(exc)
                 time.sleep(1.0)
@@ -1029,7 +1347,20 @@ class Engine:
     # ---------- pipeline ----------
     def _make_dsp(self):
         from .dsp import HapticEngine
-        self._engine = HapticEngine()
+        from . import haptic_profiles
+        profile = haptic_profiles.resolve_from_config(self.config)
+        self._profile_signature = haptic_profiles.config_signature(self.config)
+        self._engine = HapticEngine(profile)
+
+    def _maybe_refresh_dsp_profile(self):
+        from .dsp import HapticEngine
+        from . import haptic_profiles
+        sig = haptic_profiles.config_signature(self.config)
+        if sig == self._profile_signature:
+            return
+        profile = haptic_profiles.resolve_from_config(self.config)
+        self._profile_signature = sig
+        self._engine = HapticEngine(profile)
 
     def _setup_pipeline(self, dev):
         if not self.running.is_set():
@@ -2004,6 +2335,15 @@ class Engine:
         left = block[:, 0].astype(np.float64)
         right = block[:, 1].astype(np.float64)
         mixer = getattr(self, '_haptic_mixer', None)
+        if getattr(self, '_calibration_hold', False):
+            wl = wr = np.zeros(HOP, np.float32)
+            if mixer is not None:
+                try:
+                    mixer.process(wl, wr, enabled=False)
+                except Exception as exc:
+                    self.status['event_error'] = f'{type(exc).__name__}: {exc}'
+            self._write_audio(wl, wr)
+            return
         if not self.config.get('haptics_enabled'):
             wl = wr = np.zeros(HOP, np.float32)
             if mixer is not None:
@@ -2012,6 +2352,7 @@ class Engine:
                 except Exception as exc:
                     self.status['event_error'] = f'{type(exc).__name__}: {exc}'
         else:
+            self._maybe_refresh_dsp_profile()
             wl, wr = self._engine.process(left, right)
             if mixer is not None:
                 try:
@@ -2071,6 +2412,15 @@ class Engine:
             close_error = f'{type(exc).__name__}: {exc}'
         if self.link is link:
             self.link = None
+        try:
+            self._debug.clear_input()
+        except Exception:
+            pass
+        if self._calibration_session is not None:
+            try:
+                self.release_calibration_session()
+            except Exception:
+                self._calibration_hold = False
         link_error = getattr(link, 'error', None) or close_error
         if link_error:
             self._record_status_error(f'link: {link_error}')

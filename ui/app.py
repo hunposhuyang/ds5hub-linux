@@ -682,8 +682,17 @@ class MainWindow(Adw.ApplicationWindow):
                 warning_button = None
         self._warning_button = warning_button
 
+        self._haptic_page = None
+        self._debug_page = None
+        self._calibration_window = None
+        try:
+            self.connect('destroy', self._on_window_destroy)
+        except Exception:
+            pass
         for page, name, title, icon in (
                 (self._page_overview(), 'overview', '总览', 'audio-speakers-symbolic'),
+                (self._page_haptic(), 'haptic', '触觉', 'audio-headphones-symbolic'),
+                (self._page_debug(), 'debug', '调试', 'utilities-system-monitor-symbolic'),
                 (self._page_speaker(), 'speaker', '扬声器', 'audio-volume-high-symbolic'),
                 (self._page_mic(), 'mic', '麦克风', 'audio-input-microphone-symbolic'),
                 (self._page_config(), 'config', '配置', 'emblem-system-symbolic')):
@@ -759,6 +768,58 @@ class MainWindow(Adw.ApplicationWindow):
             eng._apply_speaker()
         except Exception:
             pass
+
+    def _fallback_page(self, title, reason):
+        page = self._page()
+        try:
+            group = self._group(page, title, reason)
+            group.add(Adw.ActionRow(
+                title='页面加载失败',
+                subtitle='请查看日志后重新启动应用。'))
+        except Exception:
+            pass
+        return page
+
+    def _page_haptic(self):
+        try:
+            from ui.haptic_page import build_haptic_page
+            page, self._haptic_page = build_haptic_page(self)
+            return page
+        except Exception:
+            log.exception('创建触觉页失败')
+            self._haptic_page = None
+            return self._fallback_page('触觉页不可用', '页面初始化失败，请查看日志。')
+
+    def _page_debug(self):
+        try:
+            from ui.debug_page import build_debug_page
+            page, self._debug_page = build_debug_page(self)
+            return page
+        except Exception:
+            log.exception('创建调试页失败')
+            self._debug_page = None
+            return self._fallback_page('调试页不可用', '页面初始化失败，请查看日志。')
+
+    def _on_window_destroy(self, *_args):
+        cw = getattr(self, '_calibration_window', None)
+        if cw is not None:
+            try:
+                cw._cleanup()
+            except Exception:
+                pass
+            self._calibration_window = None
+        dp = getattr(self, '_debug_page', None)
+        if dp is not None:
+            try:
+                dp.stop_timer()
+            except Exception:
+                pass
+        hp = getattr(self, '_haptic_page', None)
+        if hp is not None:
+            try:
+                hp.pause_layer_refresh()
+            except Exception:
+                pass
 
     # ---------- pages ----------
     def _page_overview(self):
@@ -912,6 +973,12 @@ class MainWindow(Adw.ApplicationWindow):
             _set_row_subtitle(
                 self.lbl_mic,
                 '停止' + (' · 错误: ' + str(err) if err else ''))
+        hp = getattr(self, '_haptic_page', None)
+        if hp is not None:
+            try:
+                hp.refresh()
+            except Exception:
+                log.debug('刷新触觉页失败', exc_info=True)
         return True
 
     def _on_switch_default_sink(self, *_args):

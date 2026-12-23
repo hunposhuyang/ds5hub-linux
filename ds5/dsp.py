@@ -21,6 +21,8 @@ import collections
 import math
 import numpy as np
 
+from .haptic_profiles import BASE_GRIP_PROFILE
+
 RATE = 48000
 HOP = 480            # 10 ms hop
 NFFT = 1024
@@ -52,8 +54,7 @@ def _median_filter_nearest(values, size):
 # bands: (low Hz, high Hz, threshold dB, gain dB, release ms, carrier Hz)
 # floor_pct / floor_ms: how fast the sustain floor tracks; span_hz: broadband median width;
 # mask_floor: minimum share kept of an above-floor bin; onset: flux ratio for an accent; accent_db
-GRIP_PROFILE = dict(floor_pct=30, floor_ms=280, span_hz=260, mask_floor=.35, onset=2.0, accent_db=4,
-                    bands=[(120, 2000, -35, 9, 60, 65), (2000, 4200, -36, 7, 20, 115), (4200, 11000, -39, 8, 11, 165)])
+GRIP_PROFILE = dict(BASE_GRIP_PROFILE)
 
 
 class AutoGain:
@@ -296,8 +297,12 @@ def _sanitize_audio_block(block):
 class HapticEngine:
     """Stereo game audio -> (left wave, right wave)."""
 
-    def __init__(self):
-        gp = GRIP_PROFILE
+    def __init__(self, profile=None):
+        gp = GRIP_PROFILE if profile is None else dict(profile)
+        self.profile = gp
+        self.output_gain = float(gp.get('output_gain', 1.0))
+        if not math.isfinite(self.output_gain) or self.output_gain < 0.0:
+            self.output_gain = 1.0
         self.sl_fft, self.sr_fft = STFT(), STFT()
         self.gl, self.gr = SideAnalyzer(gp), SideAnalyzer(gp)
         self.ml, self.mr = BandMapper(gp['bands']), BandMapper(gp['bands'])
@@ -384,4 +389,7 @@ class HapticEngine:
         self.prev_amp_l, self.prev_amp_r = al, ar
         out_l = self._z_hop if wl is self._zero_zeros else np.tanh(wl).astype(np.float32)
         out_r = self._z_hop if wr is self._zero_zeros else np.tanh(wr).astype(np.float32)
+        if self.output_gain != 1.0:
+            out_l = np.clip(out_l * self.output_gain, -1.0, 1.0).astype(np.float32)
+            out_r = np.clip(out_r * self.output_gain, -1.0, 1.0).astype(np.float32)
         return out_l, out_r

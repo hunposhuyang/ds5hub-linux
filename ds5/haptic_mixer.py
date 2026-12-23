@@ -9,6 +9,8 @@ it moderately and hold briefly in their release window.
 from __future__ import annotations
 
 import threading
+import time
+from collections import deque
 
 import numpy as np
 
@@ -42,6 +44,7 @@ class HapticMixer:
         self._layers = 0
         self._sessions_cleared = 0
         self._dropped_events = 0
+        self._latency_ms = deque(maxlen=64)
         steps = np.arange(1, HOP + 1, dtype=np.float64)
         self._attack_decay = np.exp(-steps / (_ATTACK_S * RATE))
         self._release_decay = np.exp(-steps / (_RELEASE_S * RATE))
@@ -153,6 +156,7 @@ class HapticMixer:
             # per block so a burst can never overrun the 10 ms audio budget.
             batch = self._drain_batch()
             events_applied = 0
+            event_t0 = None
             if batch:
                 for session_id, cmd in batch:
                     if isinstance(cmd, Event):
@@ -160,6 +164,8 @@ class HapticMixer:
                             self._dropped_events += 1
                             continue
                         events_applied += 1
+                        if event_t0 is None:
+                            event_t0 = time.monotonic()
                         self._apply_command(session_id, cmd)
                     else:
                         self._apply_command(session_id, cmd)
@@ -172,6 +178,9 @@ class HapticMixer:
             el, er = self.synth.process(n)
             el = np.asarray(el, dtype=np.float32)
             er = np.asarray(er, dtype=np.float32)
+            if event_t0 is not None:
+                self._latency_ms.append(
+                    max(0.0, (time.monotonic() - event_t0) * 1000.0))
 
             layers_active = bool(self.synth.has_active_layers())
             voices_active = bool(self.synth.has_active_voices())
@@ -219,6 +228,18 @@ class HapticMixer:
     def status(self):
         with self._lock:
             inbox_dropped = getattr(self.inbox, 'dropped', 0) if self.inbox is not None else 0
+            samples = sorted(self._latency_ms)
+            if samples:
+                def pct(p):
+                    idx = min(len(samples) - 1,
+                              max(0, int(round((len(samples) - 1) * p))))
+                    return round(samples[idx], 3)
+                lat = {'latency_p50_ms': pct(0.5),
+                       'latency_p95_ms': pct(0.95),
+                       'latency_samples': len(samples)}
+            else:
+                lat = {'latency_p50_ms': None, 'latency_p95_ms': None,
+                       'latency_samples': 0}
             return {
                 'events': self._events,
                 'layers': self._layers,
@@ -227,4 +248,5 @@ class HapticMixer:
                 'sessions_cleared': self._sessions_cleared,
                 'duck': float(self._duck),
                 'synth': self.synth.status(),
+                **lat,
             }

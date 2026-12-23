@@ -23,6 +23,11 @@ DEFAULTS = {
     'mic_rnnoise': True,               # independent RNNoise stage (librnnoise)
     'mic_denoise_strength': 0.3,       # dimensionless 0..1 (not %/dB)
     'mic_gate_threshold_db': -55.0,    # dBFS -80..-10; -80 disables the gate
+    # haptic experience: default profile plus measurable macro knobs
+    'haptic_preset': 'default',        # only 'default' until data-backed presets exist
+    'haptic_intensity': 1.0,           # output gain 0.0..1.5
+    'haptic_low_boost': 1.0,           # band-0 gain multiplier 0.0..2.0
+    'haptic_detail_boost': 1.0,        # band-1/2 gain multiplier 0.0..2.0
     # ui: closing the window hides it to the tray and keeps running in background
     'minimize_to_tray': False,
 }
@@ -75,6 +80,14 @@ def _sanitize_value(key, value):
     if key in ('bridge_auto', 'haptics_enabled', 'speaker_enabled',
                'mic_denoise', 'mic_rnnoise', 'minimize_to_tray'):
         return value if isinstance(value, bool) else default
+    if key == 'haptic_preset':
+        return value if value in ('default',) else default
+    if key in ('haptic_intensity', 'haptic_low_boost', 'haptic_detail_boost'):
+        number = _finite_number(value)
+        if number is None:
+            return default
+        hi = 1.5 if key == 'haptic_intensity' else 2.0
+        return max(0.0, min(hi, number))
     if key == 'speaker_volume':
         number = _finite_number(value)
         if number is None:

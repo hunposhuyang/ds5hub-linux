@@ -337,6 +337,19 @@ def _s16(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset:offset + 2], 'little', signed=True)
 
 
+def _parse_touch_point(raw: bytes, offset: int) -> dict:
+    contact = raw[offset]
+    active = not bool(contact & 0x80)
+    x = ((raw[offset + 2] & 0x0F) << 8) | raw[offset + 1]
+    y = (raw[offset + 3] << 4) | (raw[offset + 2] >> 4)
+    return {
+        'active': active,
+        'id': contact & 0x7F,
+        'x': x if active else 0,
+        'y': y if active else 0,
+    }
+
+
 def _parse_input(data: bytes | bytearray | memoryview, base: int) -> dict:
     raw = bytes(data)
     if len(raw) < base + 63:
@@ -350,9 +363,13 @@ def _parse_input(data: bytes | bytearray | memoryview, base: int) -> dict:
     for name, mask in _BUTTON2:
         buttons[name] = bool(b2 & mask)
     hat = b0 & 0x0F
+    status0 = raw[base + 52]
+    status1 = raw[base + 53]
+    status2 = raw[base + 54]
     return {
         'l2': raw[base + 4],
         'r2': raw[base + 5],
+        'seq': raw[base + 6],
         'buttons': buttons,
         'dpad': hat if hat < 8 else None,
         'sticks': {
@@ -371,7 +388,17 @@ def _parse_input(data: bytes | bytearray | memoryview, base: int) -> dict:
             _s16(raw, base + 23),
             _s16(raw, base + 25),
         ),
-        'battery': battery_status_byte(raw[base + 52])[0],
+        'timestamp': int.from_bytes(raw[base + 27:base + 31], 'little'),
+        'touchpad': [
+            _parse_touch_point(raw, base + 32),
+            _parse_touch_point(raw, base + 36),
+        ],
+        'battery': battery_status_byte(status0)[0],
+        'battery_raw': status0,
+        'headphone': bool(status1 & 0x01),
+        'mic_detected': bool(status1 & 0x02),
+        'mute': bool(status1 & 0x04),
+        'status2': status2,
     }
 
 
@@ -425,3 +452,85 @@ def battery(report, offset: int | None = None, bt: bool | None = None) -> tuple[
     if len(data) <= offset:
         raise ValueError('input report is too short for battery status')
     return battery_status_byte(data[offset])
+
+
+def _round2_half_up(value: float) -> float:
+    """Match the calibration reference's round-to-2-decimals (half up)."""
+    scaled = value * 100.0
+    rounded = int(scaled + 0.5) if scaled >= 0 else -int(-scaled + 0.5)
+    return rounded / 100.0
+
+
+def normalize_stick(raw: int) -> float:
+    """Raw 0..255 stick value -> normalized -1..1, rounded to two decimals."""
+    return _round2_half_up((float(raw) - 127.5) / 128.0)
+
+
+_STICK_KEYS = ('lx', 'ly', 'rx', 'ry')
+
+
+def normalize_sticks(sticks: dict) -> dict:
+    """Normalize a raw stick dict; missing values stay 0.0."""
+    out = {}
+    for key in _STICK_KEYS:
+        raw = sticks.get(key) if isinstance(sticks, dict) else None
+        try:
+            raw = int(raw)
+        except (TypeError, ValueError):
+            raw = 128
+        out[key] = normalize_stick(raw)
+    return out
+
+
+def parse_common_output(common: bytes | bytearray | memoryview) -> dict:
+    """Decode a 47-byte common output block into named fields (read-only)."""
+    raw = bytes(common)
+    if len(raw) != COMMON_SIZE:
+        raise ValueError(f'common output block must be {COMMON_SIZE} bytes')
+    off = COMMON_OFFSETS
+    return {
+        'valid_flag0': raw[off['valid_flag0']],
+        'valid_flag1': raw[off['valid_flag1']],
+        'motor_right': raw[off['motor_right']],
+        'motor_left': raw[off['motor_left']],
+        'headphone_volume': raw[off['headphone_volume']],
+        'speaker_volume': raw[off['speaker_volume']],
+        'mic_volume': raw[off['mic_volume']],
+        'audio_control': raw[off['audio_control']],
+        'mute_button_led': raw[off['mute_button_led']],
+        'power_save_control': raw[off['power_save_control']],
+        'audio_control2': raw[off['audio_control2']],
+        'valid_flag2': raw[off['valid_flag2']],
+        'lightbar_setup': raw[off['lightbar_setup']],
+        'led_brightness': raw[off['led_brightness']],
+        'player_leds': raw[off['player_leds']],
+        'lightbar_rgb': (
+            raw[off['lightbar_red']],
+            raw[off['lightbar_green']],
+            raw[off['lightbar_blue']],
+        ),
+        'right_trigger_effect': raw[
+            RIGHT_EFFECT_OFFSET:RIGHT_EFFECT_OFFSET + EFFECT_SIZE].hex(),
+        'left_trigger_effect': raw[
+            LEFT_EFFECT_OFFSET:LEFT_EFFECT_OFFSET + EFFECT_SIZE].hex(),
+        'raw': raw.hex(),
+    }
+
+
+def common_from_report(report: bytes | bytearray | memoryview):
+    """Extract the 47-byte common block from a DualSense output/stream report.
+
+    Returns None when the report does not contain a common block (e.g. the
+    142-byte 0x32 haptics-only report).
+    """
+    raw = bytes(report)
+    if not raw:
+        return None
+    report_id = raw[0]
+    if report_id == USB_OUTPUT_ID and len(raw) >= 1 + COMMON_SIZE:
+        return raw[1:1 + COMMON_SIZE]
+    if report_id == BT_OUTPUT_ID and len(raw) >= 3 + COMMON_SIZE:
+        return raw[3:3 + COMMON_SIZE]
+    if report_id == BT_STREAM_ID and len(raw) >= 13 + COMMON_SIZE:
+        return raw[13:13 + COMMON_SIZE]
+    return None

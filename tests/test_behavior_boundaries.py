@@ -573,6 +573,10 @@ class ConfigBoundaryTests(unittest.TestCase):
             'mic_rnnoise': True,
             'mic_denoise_strength': 0.3,
             'mic_gate_threshold_db': -55.0,
+            'haptic_preset': 'default',
+            'haptic_intensity': 1.0,
+            'haptic_low_boost': 1.0,
+            'haptic_detail_boost': 1.0,
             'minimize_to_tray': False,
         })
         cfg = self._cfg()
