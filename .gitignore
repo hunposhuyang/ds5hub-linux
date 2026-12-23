@@ -29,6 +29,8 @@ squashfs-root/
 docs/*
 !docs/adr/
 !docs/adr/**
+!docs/agents/
+!docs/agents/**
 !docs/roadmap-issues.md
 
 # Local tool state and secrets
