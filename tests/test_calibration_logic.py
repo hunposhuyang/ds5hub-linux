@@ -1,6 +1,7 @@
 """Pure-logic tests for calibration trackers, fine-tune edits, and history."""
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -254,6 +255,41 @@ class HistoryTests(unittest.TestCase):
             hist.add_original('k', [1] * 11)
         with self.assertRaises(ValueError):
             hist.set_saved_values('k', [70000] + [0] * 11)
+
+    def test_history_validation_rejects_bad_entries_and_nan(self):
+        base = [1000] * 12
+        Path(self.history_path).write_text(json.dumps({
+            'version': 1,
+            'controllers': {
+                'K1': {
+                    'serial': 'K1',
+                    'original': {'ts': 1, 'values': base, 'note': ''},
+                    'entries': [
+                        {'id': 'good', 'ts': 2, 'type': 'save',
+                         'values': base, 'saved': True},
+                        {'id': 'badvals', 'ts': 2, 'values': [1] * 11},
+                        {'id': 'badts', 'ts': 'x', 'values': base},
+                        {'id': 'badbool', 'ts': 2,
+                         'values': [True] + base[1:], 'saved': False},
+                    ],
+                    'saved_values': base,
+                }
+            }
+        }), encoding='utf-8')
+        hist = CalibrationHistory(self.history_path)
+        entry = hist.get('K1')
+        self.assertIsNotNone(entry)
+        ids = [item['id'] for item in entry['entries']]
+        self.assertIn('good', ids)
+        self.assertNotIn('badvals', ids)
+        self.assertNotIn('badts', ids)
+        self.assertEqual(os.stat(self.history_path).st_mode & 0o777, 0o600)
+        # NaN/Infinity constants in the raw file are rejected outright.
+        Path(self.history_path).write_text(
+            '{"version":1,"controllers":{"K":{"original":{"ts":NaN,'
+            '"values":[1,1,1,1,1,1,1,1,1,1,1,1]}}}}', encoding='utf-8')
+        hist2 = CalibrationHistory(self.history_path)
+        self.assertEqual(hist2.controllers(), {})
 
     def test_validate_finetune_and_models(self):
         self.assertTrue(validate_finetune([0] * 12, False))

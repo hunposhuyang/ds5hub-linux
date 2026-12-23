@@ -298,14 +298,15 @@ class Engine:
         inbox = self._event_inbox
         if inbox is None:
             return False
-        from .event_proto import Event
+        from .event_proto import Event, TRANSIENT_VARIANTS
         try:
             event = str(event)
             variant = str(variant or 'default')
+            variants = TRANSIENT_VARIANTS.get(event)
+            if not variants or variant not in variants:
+                return False
             intensity = max(0.0, min(1.0, float(intensity)))
             pan = max(-1.0, min(1.0, float(pan)))
-            if not event:
-                return False
             inbox.put(self.STUDIO_SESSION_ID,
                       Event(event=event, variant=variant,
                             intensity=intensity, pan=pan))
@@ -319,18 +320,21 @@ class Engine:
         inbox = self._event_inbox
         if inbox is None:
             return False
-        from .event_proto import Layer
+        from .event_proto import Layer, LAYER_VARIANTS
         try:
             ident = ''.join(ch for ch in str(ident or '')
                             if ch.isalnum() or ch in '._-')[:32]
             if not ident:
                 return False
+            on = bool(on)
             if on:
                 event = str(event or '')
-                if not event:
+                variant = str(variant or 'default')
+                variants = LAYER_VARIANTS.get(event)
+                if not variants or variant not in variants:
                     return False
                 cmd = Layer(id=ident, on=True, event=event,
-                            variant=str(variant or 'default'),
+                            variant=variant,
                             intensity=max(0.0, min(1.0, float(intensity))),
                             pan=max(-1.0, min(1.0, float(pan))))
             else:
@@ -2401,6 +2405,13 @@ class Engine:
             link = self.link
         if link is None:
             return
+        # Cancel any in-progress calibration while the hidraw link is still
+        # open so the controller can be reset out of calibration mode.
+        if self._calibration_session is not None:
+            try:
+                self.release_calibration_session()
+            except Exception:
+                self._calibration_hold = False
         try:
             self._apply_triggers_off(link)
         except Exception:
@@ -2416,11 +2427,6 @@ class Engine:
             self._debug.clear_input()
         except Exception:
             pass
-        if self._calibration_session is not None:
-            try:
-                self.release_calibration_session()
-            except Exception:
-                self._calibration_hold = False
         link_error = getattr(link, 'error', None) or close_error
         if link_error:
             self._record_status_error(f'link: {link_error}')

@@ -59,6 +59,10 @@ class EngineStudioTests(unittest.TestCase):
         self.assertEqual(hs['mixer']['events'], 1)
         self.assertFalse(eng.studio_event('', 'x'))
         self.assertFalse(eng.studio_layer('', on=True))
+        self.assertFalse(eng.studio_event('not.an.event'))
+        self.assertFalse(eng.studio_event('weapon.fire', 'not-a-variant'))
+        self.assertFalse(eng.studio_layer(
+            'bad', event='ambience.weather', variant='not-a-variant', on=True))
 
     def test_studio_api_returns_false_without_event_server(self):
         eng = self._engine()
@@ -143,6 +147,26 @@ class EngineStudioTests(unittest.TestCase):
         eng._calibration_hold = False
         eng._process_block(block)
         self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
+
+    def test_close_link_cancels_calibration_before_closing_device(self):
+        eng = self._engine()
+        order = []
+
+        class Session:
+            def close(self):
+                order.append('session_close')
+
+        link = types.SimpleNamespace(
+            close=lambda: order.append('link_close'),
+            send_output=lambda **kwargs: order.append('triggers_off'),
+            error=None)
+        eng.link = link
+        eng._calibration_session = Session()
+        eng._calibration_hold = True
+        eng._close_link(link)
+        self.assertEqual(order, ['session_close', 'triggers_off', 'link_close'])
+        self.assertFalse(eng._calibration_hold)
+        self.assertIsNone(eng.link)
 
     def test_profile_change_rebuilds_dsp_knobs(self):
         eng = self._engine({'haptics_enabled': True})

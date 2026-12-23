@@ -5,6 +5,7 @@ import math
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class FakeDualSense:
         self.fail_finetune_read = False
         self.ignore_writes = False
         self.reject_unlock = False
+        self.malformed_nvs = False
         self.next_test_reply = None
         self.next_calib_reply = None
 
@@ -122,6 +124,9 @@ class FakeDualSense:
             if self.reset_restores:
                 self.finetune = list(self.saved_finetune)
         elif cmd == 3 and len(b) >= 2 and b[1] == 3:
+            if self.malformed_nvs:
+                self._test_reply(bytes([0x80]))
+                return
             raw = {'locked': 0x03030201, 'unlocked': 0x03030200,
                    'pending_reboot': 0x15010100}.get(self.nvs_state, 1)
             self._test_reply(bytes([0x81]) + raw.to_bytes(4, 'big'))
@@ -564,6 +569,43 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(CalibrationError) as ctx:
             session.save_permanent(expected_values=[v + 9 for v in baseline])
         self.assertEqual(ctx.exception.code, 'verify-failed')
+        # A failed readback (no response) must never be reported as success.
+        emu = FakeDualSense()
+        factory = SessionFactory(emu)
+        try:
+            s = factory.session()
+            s.preflight()
+            emu.fail_finetune_read = True
+            with self.assertRaises(CalibrationError) as ctx:
+                s.save_permanent()
+            self.assertEqual(ctx.exception.code, 'verify-failed')
+        finally:
+            factory.close()
+
+    def test_malformed_nvs_status_response_rejected(self):
+        session = self.factory.session()
+        session.preflight()
+        self.emu.malformed_nvs = True
+        with self.assertRaises(CalibrationError) as ctx:
+            session.query_nv_status()
+        self.assertEqual(ctx.exception.code, 'unreadable')
+
+    def test_close_waits_for_active_transaction(self):
+        import threading
+        session = self.factory.session()
+        session.preflight()
+        session._tx.acquire()
+        closed = []
+        t = threading.Thread(target=lambda: (session.close(), closed.append(True)))
+        t.start()
+        import time as _time
+        _time.sleep(0.05)
+        self.assertTrue(t.is_alive())
+        self.assertFalse(session._closed)
+        session._tx.release()
+        t.join(1.0)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(session._closed)
 
     def test_save_rejected_unlock_does_not_report_success(self):
         session = self.factory.session()
@@ -625,6 +667,49 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 'undo-unverified')
         finally:
             factory.close()
+
+
+class HidTransportTests(unittest.TestCase):
+    def _link(self, result=True):
+        return types.SimpleNamespace(
+            calls=[],
+            result=result,
+            get_feature=lambda rid, size=64: bytes([rid]) + bytes(size - 1),
+            set_feature=lambda rid, data: (self._record(rid, data), True)[1],
+        )
+
+    @staticmethod
+    def _record(rid, data):
+        pass
+
+    def test_set_feature_prefix_padding_and_false_result(self):
+        from ds5.calibrate import HidTransport
+        sets = []
+
+        class Link:
+            def set_feature(self, rid, data):
+                sets.append((rid, bytes(data)))
+                return True
+
+            def get_feature(self, rid, size=64):
+                return bytes([rid]) + bytes(size - 1)
+
+        tr = HidTransport(Link())
+        tr.set_feature(0x80, bytes((1, 2)))
+        rid, data = sets[-1]
+        self.assertEqual(rid, 0x80)
+        self.assertEqual(len(data), 64)
+        self.assertEqual(data[:3], bytes((0x80, 1, 2)))
+        self.assertEqual(tr.get_feature(0x81)[0], 0x81)
+
+        class RejectLink(Link):
+            def set_feature(self, rid, data):
+                return False
+
+        tr2 = HidTransport(RejectLink())
+        with self.assertRaises(CalibrationError) as ctx:
+            tr2.set_feature(0x80, bytes((1, 2)))
+        self.assertEqual(ctx.exception.code, 'io-error')
 
 
 if __name__ == '__main__':

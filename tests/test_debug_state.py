@@ -256,7 +256,24 @@ class DebugStateTests(unittest.TestCase):
         rep32 = bytes([0x32]) + bytes(141)
         out = state.record_output(rep32, source='bridge-bt')
         self.assertEqual(out['id'], 0x32)
-        self.assertEqual(state.snapshot()['counters']['out_packets'], 4)
+        snap = state.snapshot()
+        self.assertEqual(snap['counters']['out_packets'], 4)
+        # 0x32 carries no common block: keep the last decoded output state.
+        self.assertEqual(snap['output']['id'], 0x32)
+        self.assertEqual(snap['output']['common']['lightbar_rgb'], [7, 8, 9])
+
+    def test_capture_expires_without_new_reports(self):
+        clock = FakeClock()
+        state = DebugState(clock=clock)
+        state.start_capture(1.0)
+        state.record_input(_usb_input(), bus='usb')
+        clock.advance(1.2)
+        st = state.capture_status()
+        self.assertFalse(st['recording'])
+        self.assertEqual(st['count'], 1)
+        payload = state.capture_payload()
+        self.assertFalse(payload['active'])
+        self.assertEqual(len(payload['reports']), 1)
 
     def test_capture_bounds_drop_reports(self):
         clock = FakeClock()
@@ -334,12 +351,16 @@ class BundleExportTests(unittest.TestCase):
                 super().__init__()
                 self.config = type('C', (), {
                     'data': {'default_sink': '/home/alice/thing',
-                             'note': 'controller aa:bb:cc:dd:ee:ff'}})()
+                             'note': 'controller aa:bb:cc:dd:ee:ff',
+                             'serial': 'SERIAL-RAW-123'}})()
 
             def debug_snapshot(self):
                 snap = super().debug_snapshot()
                 snap['device']['error'] = (
-                    'MAC d4:2f:4b:5c:48:3f at /dev/hidraw3 path /home/alice/x')
+                    'MAC d4:2f:4b:5c:48:3f at /dev/hidraw3 path /home/alice/x '
+                    '/tmp/foo /run/user/1000/bar /root/secret')
+                snap['device']['serial'] = 'SERIAL-RAW-123'
+                snap['device']['uniq'] = 'd4:2f:4b:5c:48:3f'
                 snap['bridge']['bt_write_error'] = 'addr aa:bb:cc:dd:ee:ff'
                 return snap
 
@@ -355,8 +376,14 @@ class BundleExportTests(unittest.TestCase):
                 self.assertNotIn('aa:bb:cc:dd:ee:ff', text)
                 self.assertNotIn('d4:2f:4b:5c:48:3f', text)
                 self.assertNotIn('/home/alice', text)
+                self.assertNotIn('/tmp/foo', text)
+                self.assertNotIn('/run/user/1000', text)
+                self.assertNotIn('/root/secret', text)
+                self.assertNotIn('SERIAL-RAW-123', text)
                 self.assertIn('xx:xx:xx:xx:xx:xx', text)
                 self.assertIn('/home/<user>', text)
+                self.assertIn('/dev/hidrawN', text)
+                self.assertIn('<redacted>', text)
 
 
 if __name__ == '__main__':

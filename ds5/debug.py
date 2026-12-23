@@ -27,6 +27,11 @@ DEFAULT_CAPTURE_SECONDS = 10.0
 
 _MAC_RE = re.compile(r'\b([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b')
 _HOME_RE = re.compile(r'/home/[^/\s"\']+')
+_ROOT_RE = re.compile(r'/root(?:/[^\s"\']*)?')
+_RUN_USER_RE = re.compile(r'/run/user/\d+')
+_TMP_RE = re.compile(r'/tmp/[^\s"\']+')
+_DEV_RE = re.compile(r'/dev/hidraw\d+')
+_SENSITIVE_KEYS = ('serial', 'uniq', 'serial_number')
 
 
 def _json_safe(value):
@@ -45,16 +50,29 @@ def redact_macs(text):
 
 
 def redact_text(text):
-    """Redact MAC addresses and user home paths from exported text."""
+    """Redact MACs, identifiers and local paths from exported text."""
     text = redact_macs(text)
-    return _HOME_RE.sub('/home/<user>', text)
+    text = _HOME_RE.sub('/home/<user>', text)
+    text = _ROOT_RE.sub('/root/<path>', text)
+    text = _RUN_USER_RE.sub('/run/user/<uid>', text)
+    text = _DEV_RE.sub('/dev/hidrawN', text)
+    text = _TMP_RE.sub('/tmp/<path>', text)
+    return text
 
 
 def _redact_obj(value):
     if isinstance(value, str):
         return redact_text(value)
     if isinstance(value, dict):
-        return {str(k): _redact_obj(v) for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            key = str(k)
+            if (any(token in key.lower() for token in _SENSITIVE_KEYS)
+                    and not isinstance(v, (dict, list))):
+                out[key] = '<redacted>'
+            else:
+                out[key] = _redact_obj(v)
+        return out
     if isinstance(value, (list, tuple)):
         return [_redact_obj(v) for v in value]
     return value
@@ -150,6 +168,23 @@ class DebugState:
             self._capture_append_locked('out', raw, now)
             last_parse = self._last_stream_parse
             has_output = self._output is not None
+        if report_id == hidproto.BT_AUDIO_CONTROL_ID:
+            # 0x32 haptics-only reports carry no common block; keep the last
+            # decoded common snapshot and only refresh the transport metadata.
+            with self._lock:
+                prev = self._output
+                if prev is not None:
+                    updated = dict(prev)
+                    updated.update({'ts': now, 'len': len(raw),
+                                    'id': report_id,
+                                    'source': str(source or '')})
+                    self._output = updated
+                else:
+                    self._output = {
+                        'ts': now, 'len': len(raw), 'id': report_id,
+                        'source': str(source or ''), 'common': None,
+                    }
+                return dict(self._output)
         # 0x36 stream packets arrive ~94/s; refresh the decoded output
         # snapshot at most every 0.2 s so the HID write path stays cheap.
         if (report_id == hidproto.BT_STREAM_ID and has_output
@@ -170,6 +205,9 @@ class DebugState:
             'common': common,
         }
         with self._lock:
+            existing = self._output
+            if existing is not None and existing.get('ts', 0) > snapshot['ts']:
+                return None
             self._output = snapshot
             if report_id == hidproto.BT_STREAM_ID:
                 self._last_stream_parse = now
@@ -254,9 +292,17 @@ class DebugState:
         cap['bytes'] += len(raw)
         cap['mem_bytes'] = cap.get('mem_bytes', 0) + estimated
 
+    def _expire_capture_locked(self, now):
+        cap = self._capture
+        if (cap is not None and cap['active']
+                and now - cap['started'] >= cap['duration']):
+            cap['active'] = False
+            cap['finished'] = now
+
     def capture_status(self):
         now = self._clock()
         with self._lock:
+            self._expire_capture_locked(now)
             cap = self._capture
             if cap is None:
                 return {
@@ -281,6 +327,7 @@ class DebugState:
     def capture_payload(self):
         now = self._clock()
         with self._lock:
+            self._expire_capture_locked(now)
             cap = self._capture
             if cap is None:
                 return None
@@ -381,26 +428,34 @@ def export_bundle(path, engine, include_reports=False):
     fd, tmp = tempfile.mkstemp(prefix='.ds5hub-debug-', suffix='.zip.tmp',
                                dir=str(directory))
     try:
-        os.close(fd)
         try:
-            os.chmod(tmp, 0o600)
+            os.fchmod(fd, 0o600)
         except OSError:
             pass
-        with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr('summary.txt',
-                        _format_summary(snapshot, diagnostics_text))
-            zf.writestr('debug_snapshot.json',
-                        json.dumps(snapshot, ensure_ascii=False, indent=2))
-            zf.writestr('config.json',
-                        json.dumps(config_data, ensure_ascii=False, indent=2))
-            if diagnostics_text:
-                zf.writestr('diagnostics.txt', redact_text(diagnostics_text))
-            if include_reports and capture is not None:
-                lines = '\n'.join(
-                    json.dumps(item, ensure_ascii=False) for item in reports)
-                zf.writestr('raw_reports.jsonl', lines + ('\n' if lines else ''))
+        with os.fdopen(fd, 'wb') as fh:
+            fd = -1
+            with zipfile.ZipFile(fh, 'w',
+                                 compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr('summary.txt',
+                            _format_summary(snapshot, diagnostics_text))
+                zf.writestr('debug_snapshot.json',
+                            json.dumps(snapshot, ensure_ascii=False, indent=2))
+                zf.writestr('config.json',
+                            json.dumps(config_data, ensure_ascii=False, indent=2))
+                if diagnostics_text:
+                    zf.writestr('diagnostics.txt', redact_text(diagnostics_text))
+                if include_reports and capture is not None:
+                    lines = '\n'.join(
+                        json.dumps(item, ensure_ascii=False) for item in reports)
+                    zf.writestr('raw_reports.jsonl',
+                                lines + ('\n' if lines else ''))
         os.replace(tmp, path)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:

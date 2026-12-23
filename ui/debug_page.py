@@ -224,11 +224,14 @@ class DebugPage:
     # -- periodic tick -----------------------------------------------------
     def _visible(self):
         try:
+            get_visible = getattr(self.window, 'get_visible', None)
+            if callable(get_visible) and not get_visible():
+                return False
             stack = getattr(self.window, '_stack', None)
             if stack is not None:
                 return stack.get_visible_child() is self.page
         except Exception:
-            pass
+            return True
         return True
 
     def _tick(self):

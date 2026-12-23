@@ -993,9 +993,8 @@ class CalibrationSession:
     def query_nv_status(self):
         self._set(FEATURE_TEST_SET, bytes((3, 3)))
         data = self._get(FEATURE_TEST_GET)
-        if len(data) < 5:
-            self._nvs = {'status': 'unknown', 'locked': None, 'raw': None}
-            return dict(self._nvs)
+        if len(data) < 5 or data[0] != FEATURE_TEST_GET:
+            raise CalibrationError('unreadable', 'invalid NVS status response')
         raw = _read_u32(data, 1, 'big')
         if raw == NVS_PENDING_REBOOT:
             self._nvs = {'status': 'pending_reboot', 'locked': None, 'code': 4, 'raw': raw}
@@ -1075,12 +1074,19 @@ class CalibrationSession:
         self._set(FEATURE_TEST_SET, pkg)
         self._finetune = [int(v) for v in values]
 
+    def _read_calib_code(self, data):
+        if len(data) < 4:
+            raise CalibrationError('calibration-failed', 'empty calibration response')
+        if data[0] != FEATURE_CALIB_GET:
+            raise CalibrationError(
+                'calibration-failed',
+                f'malformed calibration response 0x{data[0]:02x}')
+        return _read_u32(data, 0, 'big')
+
     def _calib_command(self, payload, expected):
         self._set(FEATURE_CALIB_SET, bytes(payload))
         data = self._get(FEATURE_CALIB_GET)
-        if len(data) < 4:
-            raise CalibrationError('calibration-failed', 'empty calibration response')
-        raw = _read_u32(data, 0, 'big')
+        raw = self._read_calib_code(data)
         if raw != expected:
             raise CalibrationError(
                 'calibration-failed',
@@ -1113,13 +1119,13 @@ class CalibrationSession:
         # First call expects CENTER_BEGIN, second accepts either final code.
         self._set(FEATURE_CALIB_SET, bytes((2, 1, 1)))
         data = self._get(FEATURE_CALIB_GET)
-        raw = _read_u32(data, 0, 'big')
+        raw = self._read_calib_code(data)
         if raw != CENTER_BEGIN:
             raise CalibrationError('calibration-failed',
                                    f'Edge center end step 1 failed: 0x{raw:08x}')
         self._set(FEATURE_CALIB_SET, bytes((2, 1, 1)))
         data = self._get(FEATURE_CALIB_GET)
-        raw = _read_u32(data, 0, 'big')
+        raw = self._read_calib_code(data)
         if raw not in EDGE_CENTER_END_ACCEPTED:
             raise CalibrationError('calibration-failed',
                                    f'Edge center end step 2 failed: 0x{raw:08x}')
@@ -1137,13 +1143,13 @@ class CalibrationSession:
             return
         self._set(FEATURE_CALIB_SET, bytes((2, 1, 2)))
         data = self._get(FEATURE_CALIB_GET)
-        raw = _read_u32(data, 0, 'big')
+        raw = self._read_calib_code(data)
         if raw != RANGE_BEGIN:
             raise CalibrationError('calibration-failed',
                                    f'Edge range end step 1 failed: 0x{raw:08x}')
         self._set(FEATURE_CALIB_SET, bytes((2, 1, 2)))
         data = self._get(FEATURE_CALIB_GET)
-        raw = _read_u32(data, 0, 'big')
+        raw = self._read_calib_code(data)
         if raw != EDGE_RANGE_END:
             raise CalibrationError('calibration-failed',
                                    f'Edge range end step 2 failed: 0x{raw:08x}')
@@ -1241,12 +1247,17 @@ class CalibrationSession:
             raise CalibrationError('cannot-lock', '写入保护锁不上，已暂停') from exc
         self._info = info
         self._preflight = info
+        saved = None
         if save_baseline and self.history is not None and info.serial:
-            key = history_key(info.serial)
-            self.history.add_original(key, info.finetune, serial=info.serial)
-            self._saved_ft_baseline = self.history.get_saved_values(key) or info.finetune
-        else:
-            self._saved_ft_baseline = info.finetune
+            try:
+                key = history_key(info.serial)
+                self.history.add_original(key, info.finetune, serial=info.serial)
+                saved = self.history.get_saved_values(key)
+            except Exception:
+                saved = None
+        if saved is not None and not validate_finetune(saved, self.is_edge):
+            saved = None
+        self._saved_ft_baseline = saved or info.finetune
         return info.as_dict()
 
     # -- fine-tune ---------------------------------------------------------
@@ -1348,40 +1359,52 @@ class CalibrationSession:
                         'save-rejected', '手柄未接受解锁/保存命令，未写入存储')
                 self.nvs_lock()
             except CalibrationError:
-                try:
-                    self.nvs_lock()
-                except Exception:
-                    pass
+                self._restore_lock_best_effort()
                 raise
         try:
             nv = self.query_nv_status()
         except CalibrationError as exc:
-            try:
-                self.nvs_lock()
-            except Exception:
-                pass
+            self._restore_lock_best_effort()
             raise CalibrationError('cannot-lock', '保存后无法确认写入保护状态') from exc
         pending = nv.get('status') == 'pending_reboot'
         if not pending and nv.get('locked') is not True:
-            try:
-                self.nvs_lock()
-            except Exception:
-                pass
+            self._restore_lock_best_effort()
             raise CalibrationError(
                 'cannot-lock', '保存后写入保护未锁定，请检查手柄状态',
                 saved=False)
         if not pending:
             try:
                 back = self.read_finetune()
-            except CalibrationError:
-                back = None
+            except CalibrationError as exc:
+                raise CalibrationError(
+                    'verify-failed', '保存后无法回读微调值，无法确认保存结果') from exc
             expected = (list(expected_values) if expected_values is not None
                         else self._finetune)
-            if (back is not None and expected is not None
-                    and list(back) != list(expected)):
+            if expected is None or back is None or list(back) != list(expected):
                 raise CalibrationError(
                     'verify-failed', '保存后回读微调值与预期不一致，请重新检查')
         return {'success': True, 'pending_reboot': pending, 'nvs': nv}
+
+    def _restore_lock_best_effort(self):
+        """Re-establish NVS write protection after a failed save."""
+        for _ in range(2):
+            try:
+                nv = self.query_nv_status()
+                if (nv.get('status') == 'pending_reboot'
+                        or nv.get('locked') is True):
+                    return True
+            except Exception:
+                pass
+            try:
+                self.nvs_lock()
+            except Exception:
+                pass
+        try:
+            nv = self.query_nv_status()
+            return (nv.get('status') == 'pending_reboot'
+                    or nv.get('locked') is True)
+        except Exception:
+            return False
 
     def _save_edge(self):
         self._sleep(0.1)
@@ -1407,21 +1430,14 @@ class CalibrationSession:
         except Exception:
             # Best effort: re-lock both modules and restore NVS write
             # protection so a failed save never leaves the device unlocked.
-            for idx in (0, 1):
-                try:
-                    self._lock_module(idx)
-                except Exception:
-                    pass
-            try:
-                nv = self.query_nv_status()
-                if (nv.get('status') != 'pending_reboot'
-                        and nv.get('locked') is not True):
-                    self.nvs_lock()
-            except Exception:
-                try:
-                    self.nvs_lock()
-                except Exception:
-                    pass
+            for _ in range(2):
+                for idx in (0, 1):
+                    try:
+                        self._lock_module(idx)
+                    except Exception:
+                        pass
+                if self._restore_lock_best_effort():
+                    break
             raise
 
     def _wait_test_written(self, device, action):
@@ -1476,8 +1492,14 @@ class CalibrationSession:
         return True
 
     def close(self):
-        self.cancel_in_progress_best_effort()
-        self._closed = True
+        # Wait for any in-flight transaction (e.g. permanent save + rollback)
+        # before closing so rollback commands are never rejected as closed.
+        with self._tx:
+            try:
+                self.cancel_in_progress()
+            except Exception:
+                pass
+            self._closed = True
 
     def cancel_in_progress_best_effort(self):
         acquired = False
@@ -1520,27 +1542,82 @@ class CalibrationHistory:
         self._data = {'version': 1, 'controllers': {}}
         self.load()
 
+    @staticmethod
+    def _reject_constant(token):
+        raise ValueError(f'non-finite JSON constant: {token}')
+
+    @classmethod
+    def _all_finite(cls, value):
+        if isinstance(value, float):
+            return math.isfinite(value)
+        if isinstance(value, dict):
+            return all(cls._all_finite(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return all(cls._all_finite(v) for v in value)
+        return True
+
+    @classmethod
+    def _clean_entry(cls, item):
+        if not isinstance(item, dict):
+            return None
+        ident = item.get('id')
+        if not isinstance(ident, str) or not ident or len(ident) > 128:
+            return None
+        values = item.get('values')
+        if (not validate_finetune(values, True)
+                and not validate_finetune(values, False)):
+            return None
+        ts = item.get('ts')
+        if (isinstance(ts, bool) or not isinstance(ts, (int, float))
+                or not math.isfinite(float(ts))):
+            return None
+        kind = item.get('type')
+        if not isinstance(kind, str):
+            kind = 'record'
+        return {
+            'id': ident,
+            'ts': float(ts),
+            'type': kind[:32],
+            'values': [int(v) for v in values],
+            'saved': bool(item.get('saved')),
+            'note': str(item.get('note') or '')[:256],
+            'before': item.get('before') if isinstance(item.get('before'), (dict, list, type(None))) else None,
+            'after': item.get('after') if isinstance(item.get('after'), (dict, list, type(None))) else None,
+        }
+
     def load(self):
         with self._lock:
             try:
+                try:
+                    if os.path.getsize(self.path) > 2 * 1024 * 1024:
+                        raise ValueError('history file too large')
+                except OSError:
+                    pass
                 with open(self.path, 'r', encoding='utf-8') as fh:
-                    raw = json.load(fh)
-                if not isinstance(raw, dict):
-                    raise ValueError('not an object')
+                    raw = json.load(fh, parse_constant=self._reject_constant)
+                if not isinstance(raw, dict) or not self._all_finite(raw):
+                    raise ValueError('invalid history object')
                 controllers = raw.get('controllers')
-                if not isinstance(controllers, dict):
-                    controllers = {}
+                if not isinstance(controllers, dict) or len(controllers) > 1024:
+                    raise ValueError('invalid controllers map')
                 clean = {}
                 for key, entry in controllers.items():
                     if not isinstance(key, str) or not isinstance(entry, dict):
                         continue
+                    if len(clean) >= 512:
+                        break
                     original = entry.get('original')
                     entries = entry.get('entries')
+                    clean_entries = []
+                    if isinstance(entries, list):
+                        for item in entries:
+                            cleaned = self._clean_entry(item)
+                            if cleaned is not None:
+                                clean_entries.append(cleaned)
                     clean_entry = {
-                        'serial': str(entry.get('serial') or key),
+                        'serial': str(entry.get('serial') or key)[:128],
                         'original': self._clean_original(original),
-                        'entries': [e for e in (entries or [])
-                                    if isinstance(e, dict)][-self.MAX_ENTRIES:],
+                        'entries': clean_entries[-self.MAX_ENTRIES:],
                         'saved_values': entry.get('saved_values')
                         if validate_finetune(entry.get('saved_values'), True)
                         or validate_finetune(entry.get('saved_values'), False)
@@ -1548,12 +1625,21 @@ class CalibrationHistory:
                     }
                     clean[key] = clean_entry
                 self._data = {'version': 1, 'controllers': clean}
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
             except FileNotFoundError:
                 self._data = {'version': 1, 'controllers': {}}
             except Exception:
                 try:
                     if os.path.exists(self.path):
-                        os.replace(self.path, self.path + '.corrupt')
+                        corrupt = self.path + '.corrupt'
+                        os.replace(self.path, corrupt)
+                        try:
+                            os.chmod(corrupt, 0o600)
+                        except OSError:
+                            pass
                 except OSError:
                     pass
                 self._data = {'version': 1, 'controllers': {}}
@@ -1565,16 +1651,20 @@ class CalibrationHistory:
         values = original.get('values')
         if not validate_finetune(values, True) and not validate_finetune(values, False):
             return None
+        ts = original.get('ts')
+        if (isinstance(ts, bool) or not isinstance(ts, (int, float))
+                or not math.isfinite(float(ts))):
+            ts = None
         return {
-            'ts': original.get('ts'),
+            'ts': ts,
             'values': [int(v) for v in values],
-            'note': str(original.get('note') or ''),
+            'note': str(original.get('note') or '')[:256],
         }
 
     def _save_locked(self):
         directory = os.path.dirname(self.path) or '.'
         try:
-            os.makedirs(directory, exist_ok=True)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
         except OSError:
             pass
         data = json.dumps(self._data, ensure_ascii=False, indent=2,

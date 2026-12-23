@@ -79,6 +79,7 @@ class CalibrationWindow:
         self._four = None
         self._auto_running = False
         self._auto_latched = False
+        self._auto_progress = None
         self._ft_writing = False
         self._ft_pending = False
         self._ft_timer = None
@@ -88,6 +89,7 @@ class CalibrationWindow:
         self._last_snap = None
         self._buttons = {}
         self._history_rows = []
+        self._history_buttons = []
         self._page_idx = {}
 
         self.drift = {'L': DriftEstimator(), 'R': DriftEstimator()}
@@ -538,7 +540,10 @@ class CalibrationWindow:
             self._update_check_rows(info)
             self._update_ft_rows()
             self._update_ft_status()
-            self._populate_history()
+            try:
+                self._populate_history()
+            except Exception:
+                pass
             self._set_status('检查通过：可以校准（先临时生效）')
             self._refresh_buttons()
 
@@ -954,7 +959,10 @@ class CalibrationWindow:
                 self._update_ft_status()
             self._set_status('已撤销临时校准')
             self._update_compare_label()
-            self._populate_history()
+            try:
+                self._populate_history()
+            except Exception:
+                pass
             self._refresh_buttons()
 
         self._run(work, done, self._on_op_error)
@@ -1022,7 +1030,8 @@ class CalibrationWindow:
             pass
 
     def _nudge_ft(self, index, delta):
-        if self.ft_model is None:
+        if (self.ft_model is None or self._ft_writing or self._auto_running
+                or self._busy):
             return
         self.ft_model.adjust(index, delta)
         self._ft_changed()
@@ -1036,7 +1045,8 @@ class CalibrationWindow:
 
     def _ft_op(self, op):
         model = self.ft_model
-        if model is None:
+        if (model is None or self._ft_writing or self._auto_running
+                or self._busy):
             return
         changed = False
         if op == 'undo':
@@ -1073,6 +1083,7 @@ class CalibrationWindow:
         if values == self.ft_sent:
             return False
         self._ft_writing = True
+        self._refresh_buttons()
         session = self.session
         self._ft_error = ''
 
@@ -1081,7 +1092,11 @@ class CalibrationWindow:
             err = None
             try:
                 session.write_finetune(values)
-                if session.history and self.info and self.info.get('serial'):
+            except Exception as exc:
+                ok = False
+                err = exc
+            if ok and session.history and self.info and self.info.get('serial'):
+                try:
                     key = history_key(self.info['serial'])
                     session.history.add_entry(key, {
                         'id': f'ft-{int(time.time() * 1000)}',
@@ -1091,9 +1106,9 @@ class CalibrationWindow:
                         'saved': False,
                         'note': '',
                     })
-            except Exception as exc:
-                ok = False
-                err = exc
+                except Exception:
+                    # History persistence must never roll back a device write.
+                    pass
 
             def finish():
                 self._ft_writing = False
@@ -1106,7 +1121,8 @@ class CalibrationWindow:
                         self._schedule_ft_write()
                 else:
                     self._ft_error = str(err) or type(err).__name__
-                    if self.ft_model is not None:
+                    if (self.ft_model is not None
+                            and list(self.ft_model.values) == list(values)):
                         self.ft_model.values = list(self.ft_sent)
                     self._update_ft_rows()
                     self._update_ft_status()
@@ -1223,6 +1239,7 @@ class CalibrationWindow:
                     break
                 values[search.idx] = int(value)
                 session.write_finetune(values)
+                self._auto_progress = list(values)
                 session._sleep(0.06)
                 snap = self.engine.debug_snapshot()
                 inp = snap.get('input') or {}
@@ -1237,6 +1254,7 @@ class CalibrationWindow:
 
         def done(final_values):
             self._auto_running = False
+            self._auto_progress = None
             if self.ft_model is not None and final_values:
                 self.ft_model.set_values(final_values, record=True)
                 self.ft_sent = list(final_values)
@@ -1248,6 +1266,13 @@ class CalibrationWindow:
 
         def error(exc):
             self._auto_running = False
+            partial = self._auto_progress
+            self._auto_progress = None
+            if (self.ft_model is not None and partial is not None
+                    and list(partial) != list(self.ft_sent)):
+                self.ft_model.set_values(partial, record=True)
+                self.ft_sent = list(partial)
+                self._ft_changed(write=False)
             if self._ft_pending and not self._busy:
                 self._ft_pending = False
                 self._schedule_ft_write()
@@ -1304,19 +1329,23 @@ class CalibrationWindow:
             if self.ft_model is not None:
                 self.ft_model.mark_saved()
             session._saved_ft_baseline = list(values)
+            history_error = False
             if session.history and serial:
-                key = history_key(serial)
-                session.history.set_saved_values(key, values)
-                session.history.add_entry(key, {
-                    'id': f'flash-{int(time.time() * 1000)}',
-                    'ts': time.time(),
-                    'type': 'save',
-                    'before': self.before,
-                    'after': self.after,
-                    'values': list(values),
-                    'saved': True,
-                    'note': 'Edge 保存后需重启' if self.info.get('is_edge') else '',
-                })
+                try:
+                    key = history_key(serial)
+                    session.history.set_saved_values(key, values)
+                    session.history.add_entry(key, {
+                        'id': f'flash-{int(time.time() * 1000)}',
+                        'ts': time.time(),
+                        'type': 'save',
+                        'before': self.before,
+                        'after': self.after,
+                        'values': list(values),
+                        'saved': True,
+                        'note': 'Edge 保存后需重启' if self.info.get('is_edge') else '',
+                    })
+                except Exception:
+                    history_error = True
             self._temp_active = False
             self.ft_save_entry.set_text('')
             if isinstance(result, dict) and result.get('nvs') and self.info is not None:
@@ -1325,11 +1354,16 @@ class CalibrationWindow:
             msg = '已永久保存'
             if pending or (self.info and self.info.get('is_edge')):
                 msg = '已永久保存；请拔掉 USB 等 10 秒再插上（Edge）'
+            if history_error:
+                msg += '（本机记录写入失败）'
             self.ft_save_result.set_subtitle(_clip(msg))
             self._set_status(msg)
             self._update_ft_status()
             self._update_check_rows(self.info)
-            self._populate_history()
+            try:
+                self._populate_history()
+            except Exception:
+                pass
             self._refresh_buttons()
 
         self._run(work, done, self._on_op_error)
@@ -1345,6 +1379,9 @@ class CalibrationWindow:
                 self.history_group.remove(row)
             except Exception:
                 pass
+        for button in getattr(self, '_history_buttons', []):
+            self._buttons.pop(button, None)
+        self._history_buttons = []
         self._history_rows = []
         if not self.session or not self.session.history:
             try:
@@ -1387,6 +1424,7 @@ class CalibrationWindow:
             row.add_suffix(btn)
             self.history_group.add(row)
             self._history_rows.append(row)
+            self._history_buttons.append(btn)
             self._buttons[btn] = lambda: self.ft_model is not None and self.info is not None
         for item in reversed(entry.get('entries') or []):
             if item.get('type') == 'finetune':
@@ -1412,6 +1450,7 @@ class CalibrationWindow:
             row.add_suffix(restore)
             self.history_group.add(row)
             self._history_rows.append(row)
+            self._history_buttons.append(restore)
             self._buttons[restore] = lambda: self.ft_model is not None and self.info is not None
         self._refresh_buttons()
 
@@ -1451,7 +1490,10 @@ class CalibrationWindow:
         except Exception as exc:
             self._set_status(f'清空失败: {exc}')
             return
-        self._populate_history()
+        try:
+            self._populate_history()
+        except Exception:
+            pass
         self._set_status('已清空非原始记录')
 
     # -- tick / cleanup ----------------------------------------------------
@@ -1530,7 +1572,8 @@ class CalibrationWindow:
         temp = (self._temp_active
                 or (self.ft_model is not None and self.ft_model.is_dirty())
                 or self._range_tracker is not None
-                or self._four is not None)
+                or self._four is not None
+                or self._auto_running)
         if not temp:
             self._cleanup()
             return False

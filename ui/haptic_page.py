@@ -349,10 +349,10 @@ class HapticPage:
                     pass
                 self._active_layers.clear()
         if not self._sequence and self._sequence_name is not None:
-            # Demo finished: make sure temporary demo layers are cleared.
-            if self._active_layers:
-                self._refresh_layers(force=True)
+            # Demo finished: clear any temporary demo layers left behind.
             self._sequence_name = None
+            if self._active_layers:
+                self.stop_all()
 
     def stop_all(self):
         self._sequence = []
@@ -387,19 +387,27 @@ class HapticPage:
         text = str(text or '')
         return text if len(text) <= limit else text[:limit - 1] + '…'
 
+    def _page_visible(self):
+        try:
+            get_visible = getattr(self.window, 'get_visible', None)
+            if callable(get_visible) and not get_visible():
+                return False
+            stack = getattr(self.window, '_stack', None)
+            if stack is not None:
+                return stack.get_visible_child() is self.page
+        except Exception:
+            return True
+        return True
+
     def refresh(self):
         """Called from MainWindow's 300 ms status timer."""
         try:
+            if not self._page_visible():
+                if self._active_layers or self._sequence:
+                    self.stop_all()
+                return
             self._run_sequence_step()
             self._refresh_layers()
-            if getattr(self.window, '_stack', None) is not None:
-                try:
-                    visible = self.window._stack.get_visible_child() is self.page
-                except Exception:
-                    visible = True
-                if not visible and self._active_layers:
-                    # Keep layers only while user is on the haptic page.
-                    self.stop_all()
             hs = {}
             try:
                 hs = self.engine.haptic_status()
