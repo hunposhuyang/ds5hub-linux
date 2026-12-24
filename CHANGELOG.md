@@ -2,6 +2,29 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.2] - 2026-12-24
+
+### 新增
+
+- 新增内部共享样本时钟 `SampleClock`（`ds5/sample_clock.py`，48 kHz 单调样本位置，每次引擎启动新建；仅标准库，不读取墙钟）与显式时间线 `Timeline`（`ds5/timeline.py`，支持 `due_sample` 调度与尽快播放哨兵、半开块区间、迟到钳制/统计、容量拒绝、`clear`/会话 cutoff 与零长度块规则；由 `HapticMixer` 的锁串行访问）。
+- 触觉事件支持内部样本级调度：`HapticSynth` 增加 `seek`/`render_at` 与带 `at_sample` 的事件/层入口并保持 `process(n)` 旧行为；`HapticMixer` 支持注入共享或私有 clock 与 `schedule()`（仅 Event 允许显式 `due_sample`，Layer/Control 拒绝，每块最多 2 个 Event；inbox 命令不占用时间线容量），处理 `clear`/SessionClosed 截止并输出 `sample_pos` 与时间线计数。
+- `tools/baseline_measure.py` 新增确定性 `timeline` 基线段（无墙钟），覆盖 ASAP/到期调度、块边界 offset、迟到、零长度块、容量拒绝与 `clear` cutoff。
+
+### 变更
+
+- `Engine` 每块单点推进共享样本时钟（启用/禁用/校准保持/无 mixer/异常路径）；`_audio_io_lock` 原子保护音频 token/generation 与输出，`_audio_process_lock` 串行块处理，`_audio_loop` 显式捕获 token/clock/mixer，旧线程不会写入新输出；状态输出新增只读 `sample_pos`/`stale_blocks` 与时间线计数。已知取舍：音频重开窗口最多一个块的事件可能随旧块输出丢弃（计入 `stale_blocks`），事件不会被消费两次。
+- 音频延迟常量集中到 `ds5/audio.py`（`AUDIO_LATENCY_MS=20`、`AUDIO_PROCESS_TIME_MS=10`），`measure_latency_model` 改为引用生产常量。
+- 范围仍限于内部 Event 样本级调度：Layer/Control、duck/hold 保持块级；协议 wire 的 `due_sample`/welcome、蓝牙流墙钟/45 kHz 时基映射、ADR-0002 端到端延迟/补偿与 P0-03/P0-04 输出仲裁尚未实现，ADR-0002 状态保持 Proposed；已知问题 #11/#12/#13 未在本版修复。
+
+### 构建与测试
+
+- 新增 `tests/test_sample_clock.py`、`tests/test_timeline.py`、`tests/test_timeline_golden.py`，并补充 `HapticSynth`/`HapticMixer`/`Engine` 与 `tools/baseline_measure.py` 的时间线及 `timeline` 基线测试。
+- 完整测试 1212 项通过、4 项跳过。
+
+### 文档
+
+- `docs/adr/0002-latency-and-clock-contract.md` 增加“实现状态（0.3.2，部分）”；`docs/adr/0005-bt-stream-pipeline-boundary.md` 补充跨时基交叉引用；`GLOSSARY.md` 新增样本时钟、时间线与到点样本；`docs/adr/README.md` 补充 `timeline` 基线说明；更新本变更记录与 `VERSION`。
+
 ## [0.3.1] - 2026-12-24
 
 ### 变更

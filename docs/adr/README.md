@@ -25,15 +25,21 @@
 ## 基线测量
 
 `tools/baseline_measure.py` 提供离线、可复现的当前基线数据（DSP 性能、事件延迟、
-蓝牙降采样频响/失真、确定性蓝牙流、缓冲延迟模型）。其中 `stream` 段使用 fake
-clock/codec/writer 驱动 `BtStreamPipeline` 的 `FULL`/`HAPTICS`/`IDLE` 场景，记录
-0x36/0x32 报文摘要、模式转移、队列/codec 调用与计数，并记录当前 `libopus` 的
-`opus_version`；`info.wall_time_ms` 仅为信息字段，不参与确定性对比。ADR 与路线图
-Issue 中引用的“现状数据”应注明来自该脚本的哪一次输出，并在改造前后用同一命令对比。
+蓝牙降采样频响/失真、确定性蓝牙流、缓冲延迟模型、确定性时间线调度）。其中
+`stream` 段使用 fake clock/codec/writer 驱动 `BtStreamPipeline` 的 `FULL`/
+`HAPTICS`/`IDLE` 场景，记录 0x36/0x32 报文摘要、模式转移、队列/codec 调用与计数，
+并记录当前 `libopus` 的 `opus_version`；`info.wall_time_ms` 仅为信息字段，不参与
+确定性对比。`timeline` 段使用 `SampleClock`/`Timeline` 运行确定性样本域场景（无
+墙钟），记录尽快播放与 `due_sample` 调度的 offset、半开块边界、迟到钳制/统计、
+零长度块、容量拒绝与 `clear`/会话 cutoff，所有字段均为样本域确定性输出。脚本
+`--help` 的 `--section` 列表为 `dsp`/`mixer`/`downsample`/`stream`/`latency`/
+`timeline`，可用 `--section <name>` 单独运行。ADR 与路线图 Issue 中引用的“现状
+数据”应注明来自该脚本的哪一次输出，并在改造前后用同一命令对比。
 
 ```sh
 ./.venv/bin/python3 tools/baseline_measure.py --json build/baseline.json
 ./.venv/bin/python3 tools/baseline_measure.py --section stream
+./.venv/bin/python3 tools/baseline_measure.py --section timeline
 ```
 
 ## 关联路线图

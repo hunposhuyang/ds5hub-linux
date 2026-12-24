@@ -59,6 +59,41 @@
 3. 实现调度队列与延迟补偿；再逐步缩小缓冲和改善采集路径；
 4. 每个阶段都以测量数据验收，不凭感觉调小 buffer。
 
+## 实现状态（0.3.2，部分）
+
+候选 2 已在 0.3.2 落地**内部**共享样本时钟与显式时间线，仅覆盖宿主 Event 的
+样本级调度；协议与蓝牙时间域未改动，ADR 状态保持 Proposed。
+
+- **样本时钟**：`ds5/sample_clock.py` 提供 48 kHz 单调样本位置，`Engine` 每次
+  启动新建实例，每块单点推进，覆盖启用/禁用/校准保持/无 mixer/异常路径；仅用
+  标准库，不读取墙钟，不依赖 numpy/scipy。
+- **时间线**：`ds5/timeline.py` 保存待执行命令与显式 `due_sample`，支持尽快播放
+  哨兵、半开块区间解析、迟到钳制到块首并统计 `late`/`late_samples`、有界容量
+  拒绝、`clear`/会话截止与零长度块规则；无内部锁，由 `HapticMixer` 的 `_lock`
+  串行访问。
+- **合成器与混合器**：`HapticSynth` 增加 `seek`/`render_at` 与 `handle_event`/
+  `handle_layer` 的 `at_sample` 入口，`_sample_pos` 作为唯一游标，默认
+  `process(n)` 行为保持；`HapticMixer` 支持注入共享或私有 clock、`schedule()` 仅
+  允许 Event 携带显式 `due_sample`（Layer/Control 拒绝）、每块最多 2 个 Event，
+  inbox 命令不占时间线容量，并处理 clear/SessionClosed 截止。
+- **引擎与音频**：`_audio_io_lock` 原子保护音频 token/generation 与 `_out`，
+  `_audio_process_lock` 串行 `_process_block`，`_audio_loop` 显式捕获
+  token/clock/mixer，旧线程不会写入新输出；状态输出新增只读 `sample_pos`/
+  `stale_blocks` 与时间线计数。
+- **基线**：`tools/baseline_measure.py --section timeline` 增加确定性时间线段
+  （无墙钟），覆盖 ASAP/到期调度、offset、迟到、容量与 cutoff；
+  `measure_latency_model` 改为引用生产常量；`ds5/audio.py` 集中
+  `AUDIO_LATENCY_MS=20`、`AUDIO_PROCESS_TIME_MS=10`。
+- **偏差与未做项**：仅内部 Event 实现样本级调度，Layer/Control、duck/hold 仍为
+  块级；协议 wire 的 `due_sample`/welcome 未实现（旧字段保持兼容）；蓝牙流仍保持
+  墙钟与 45 kHz 时基，跨时基映射未做；P0-03 的端到端延迟测量/补偿与 P0-04 的
+  输出仲裁尚未实现。已知取舍：音频重开窗口最多一个块的事件可能随旧块输出一起被
+  丢弃（计入 `stale_blocks`），事件不会被消费两次。
+- **验证**：`tests/test_sample_clock.py`、`tests/test_timeline.py`、
+  `tests/test_timeline_golden.py` 及事件/合成器/混合器/引擎相关测试通过；完整测试
+  1212 项通过、4 项跳过。原“验收标准”各项未勾选，待协议、跨时基与实机测量完成后
+  再评审。
+
 ## 验收标准（可测量）
 
 - [ ] 文档定义并实测 USB/BT 端到端延迟 p50/p95，达到评审确定的目标值。
