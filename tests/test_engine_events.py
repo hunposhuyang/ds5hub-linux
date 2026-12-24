@@ -489,11 +489,13 @@ class EngineEventIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(new_out.buf)
         self.assertEqual(new_out.buf.shape, (HOP, 4))
         self.assertEqual(eng._stale_blocks, 1)
-        self.assertEqual(clock.position, 2 * HOP)
+        # The in-flight old block was discarded after DSP before shared
+        # mixer/clock advancement; only the new generation advanced the clock.
+        self.assertEqual(clock.position, HOP)
         st = mixer.status()
         self.assertEqual(st['events'], 1)
-        self.assertEqual(st['sample_pos'], 2 * HOP)
-        self.assertEqual(mixer.synth.sample_pos, 2 * HOP)
+        self.assertEqual(st['sample_pos'], HOP)
+        self.assertEqual(mixer.synth.sample_pos, HOP)
 
     def test_start_rebuilds_clock_and_stop_clears_timeline(self):
         eng = self._engine()

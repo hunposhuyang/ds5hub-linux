@@ -332,6 +332,13 @@ class FakeWindow:
 class FakeStudioEngine:
     def __init__(self):
         self.calls = []
+        self.waveform_calls = []
+        self.waveform_enabled = False
+        self.waveform_assets = []
+        self.waveform_status_result = None
+        self.waveform_list_result = None
+        self.waveform_play_result = None
+        self.waveform_stop_result = None
 
     def studio_event(self, event, variant='default', intensity=1.0, pan=0.0):
         self.calls.append(('event', event, variant, intensity, pan))
@@ -346,6 +353,50 @@ class FakeStudioEngine:
     def studio_clear(self):
         self.calls.append(('clear',))
         return True
+
+    def waveform_status(self):
+        if self.waveform_status_result is not None:
+            return dict(self.waveform_status_result)
+        enabled = bool(self.waveform_enabled)
+        return {
+            'enabled': enabled,
+            'bus_enabled': enabled,
+            'player_attached': enabled,
+            'assets_dir': '',
+            'assets_ok': bool(enabled and self.waveform_assets),
+            'asset_count': len(self.waveform_assets),
+            'library_error': None,
+            'player': {
+                'voices': 0, 'tails': 0, 'queued': 0, 'playing': 0,
+                'started': 0, 'stopped': 0,
+                'dropped_waveform_starts': 0, 'dropped_waveforms': 0,
+                'dropped_tails': 0, 'queue_overflows': 0, 'errors': 0,
+            },
+        }
+
+    def waveform_list_assets(self):
+        if self.waveform_list_result is not None:
+            result = dict(self.waveform_list_result)
+            if isinstance(result.get('assets'), list):
+                result['assets'] = list(result['assets'])
+            return result
+        return {
+            'ok': True,
+            'assets': list(self.waveform_assets),
+            'error': None,
+        }
+
+    def waveform_play(self, asset_id, **kwargs):
+        self.waveform_calls.append(('play', asset_id, dict(kwargs)))
+        if self.waveform_play_result is not None:
+            return dict(self.waveform_play_result)
+        return {'ok': True, 'play_id': 1, 'error': None, 'message': ''}
+
+    def waveform_stop_all(self):
+        self.waveform_calls.append(('stop_all',))
+        if self.waveform_stop_result is not None:
+            return dict(self.waveform_stop_result)
+        return {'ok': True, 'play_id': None, 'error': None, 'message': ''}
 
 
 class FakeMessageDialogButton:
@@ -1483,12 +1534,21 @@ class HapticPageBuildTests(FakeGILayer):
             haptic_intensity=1.0, haptic_low_boost=1.0,
             haptic_detail_boost=1.0)
 
-    def _build_page(self):
+    def _build_page(self, engine=None):
         import ui.haptic_page as hp
-        engine = FakeStudioEngine()
+        engine = engine or FakeStudioEngine()
         window = FakeWindow(engine, self._config())
         page = hp.HapticPage(window)
         return hp, engine, window, page
+
+    def _waveform_engine(self, assets=None):
+        engine = FakeStudioEngine()
+        engine.waveform_enabled = True
+        engine.waveform_assets = list(assets or [{
+            'id': 'tone',
+            'variants': [{'name': 'default', 'file': 'tone.wav'}],
+        }])
+        return engine
 
     @staticmethod
     def _transient_rows(page):
@@ -1700,6 +1760,144 @@ class HapticPageBuildTests(FakeGILayer):
         self.assertEqual(engine.calls[-1], ('clear',))
         self.assertTrue(all(not sw.get_active()
                             for sw in page._layer_switches.values()))
+
+
+    def test_waveform_row_absent_when_disabled_and_groups_unchanged(self):
+        hp, engine, _window, page = self._build_page()
+        self.assertEqual(len(page.page.groups), 4)
+        self.assertEqual(
+            [g.title for g in page.page.groups],
+            ['触觉总开关与状态', '声音触觉体验',
+             '事件试听（合成示意，非真实录音）', '演示序列（合成示意）'])
+        self.assertIsNone(page.row_waveform)
+        self.assertFalse(page._waveform_built)
+        g2 = page.page.groups[1]
+        self.assertFalse(any(
+            getattr(child, 'title', None) == '素材试听'
+            for child in g2.children))
+        self.assertEqual(engine.waveform_calls, [])
+
+    def test_waveform_row_built_in_second_group_when_enabled(self):
+        engine = self._waveform_engine([
+            {'id': 'tone', 'variants': [
+                {'name': 'default', 'file': 'tone.wav'}]},
+            {'id': 'loop', 'variants': [
+                {'name': 'default', 'file': 'loop.wav'}]},
+        ])
+        hp, engine, _window, page = self._build_page(engine)
+        self.assertEqual(len(page.page.groups), 4)
+        g2 = page.page.groups[1]
+        row = page.row_waveform
+        self.assertIsNotNone(row)
+        self.assertIn(row, g2.children)
+        self.assertTrue(row.visible)
+        self.assertEqual(row.title, '素材试听')
+        self.assertIn('素材 2 个', row.subtitle)
+        box = row.suffixes[0]
+        self.assertIsInstance(box, FakeBox)
+        self.assertEqual(len(box.children), 3)
+        dropdown, play_btn, stop_btn = box.children
+        self.assertIsInstance(dropdown, FakeDropDown)
+        self.assertIsInstance(play_btn, FakeButton)
+        self.assertIsInstance(stop_btn, FakeButton)
+        self.assertEqual(dropdown.get_strings(), ['tone', 'loop'])
+        self.assertEqual(play_btn.label, '播放')
+        self.assertEqual(stop_btn.label, '停止')
+        self.assertTrue(play_btn.get_sensitive())
+        self.assertTrue(stop_btn.get_sensitive())
+        # The new row lives only inside group 2; group 3 indices are intact.
+        self.assertEqual(len(page.page.groups[2].children), 2 + 11 + 5)
+        self.assertEqual(engine.waveform_calls, [])
+
+    def test_waveform_play_and_stop_controls_call_engine_api(self):
+        engine = self._waveform_engine([
+            {'id': 'tone', 'variants': [
+                {'name': 'default', 'file': 'tone.wav'}]},
+            {'id': 'loop', 'variants': [
+                {'name': 'default', 'file': 'loop.wav'}]},
+        ])
+        _hp, engine, _window, page = self._build_page(engine)
+        dropdown = page.waveform_dropdown
+        dropdown.set_selected(1)
+        page.waveform_play_button.click()
+        self.assertEqual(engine.waveform_calls, [('play', 'loop', {})])
+        self.assertIn('播放中', page.row_waveform.subtitle)
+        self.assertIn('loop', page.row_waveform.subtitle)
+        self.assertEqual(page._waveform_last_play_id, 1)
+
+        engine.waveform_play_result = {
+            'ok': True, 'play_id': 22, 'error': None, 'message': ''}
+        page.waveform_play_button.click()
+        self.assertEqual(engine.waveform_calls[-1], ('play', 'loop', {}))
+        self.assertIn('22', page.row_waveform.subtitle)
+
+        page.waveform_stop_button.click()
+        self.assertEqual(engine.waveform_calls[-1], ('stop_all',))
+        self.assertEqual(page.row_waveform.subtitle, '已停止')
+
+        engine.waveform_stop_result = {
+            'ok': False, 'play_id': None, 'error': 'asset_disabled',
+            'message': 'disabled'}
+        page.waveform_stop_button.click()
+        self.assertIn('停止失败', page.row_waveform.subtitle)
+        self.assertIn('asset_disabled', page.row_waveform.subtitle)
+
+    def test_waveform_play_and_list_errors_are_displayed(self):
+        engine = self._waveform_engine()
+        _hp, engine, _window, page = self._build_page(engine)
+        engine.waveform_play_result = {
+            'ok': False, 'play_id': None, 'error': 'asset_dir_missing',
+            'message': 'haptic_assets_dir is not configured'}
+        page.waveform_play_button.click()
+        self.assertIn('播放失败', page.row_waveform.subtitle)
+        self.assertIn('asset_dir_missing', page.row_waveform.subtitle)
+
+        engine.waveform_list_result = {
+            'ok': False, 'assets': [], 'error': 'asset_manifest_missing'}
+        page._refresh_waveform()
+        self.assertIn('素材列表错误', page.row_waveform.subtitle)
+        self.assertIn('asset_manifest_missing', page.row_waveform.subtitle)
+        self.assertEqual(page.waveform_dropdown.get_strings(), [])
+        self.assertFalse(page.waveform_play_button.get_sensitive())
+
+    def test_refresh_updates_waveform_row_visibility_and_status(self):
+        engine = FakeStudioEngine()
+        engine.runtime_status = lambda: types.SimpleNamespace(
+            haptics=lambda: {
+                'enabled': True, 'connected': True, 'path_kind': 'usb',
+                'state': 'running', 'port': None, 'error': None,
+                'sample_pos': 0, 'stale_blocks': 0, 'server': None,
+                'mixer': {},
+            })
+        _hp, engine, _window, page = self._build_page(engine)
+        self.assertIsNone(page.row_waveform)
+
+        engine.waveform_enabled = True
+        engine.waveform_assets = [{
+            'id': 'tone',
+            'variants': [{'name': 'default', 'file': 'tone.wav'}],
+        }]
+        engine.waveform_status_result = {
+            'enabled': True, 'bus_enabled': True, 'player_attached': True,
+            'assets_dir': '/tmp/assets', 'assets_ok': True,
+            'asset_count': 1, 'library_error': None,
+            'player': {'playing': 2},
+        }
+        page.refresh()
+        self.assertIsNotNone(page.row_waveform)
+        self.assertIn(page.row_waveform, page.page.groups[1].children)
+        self.assertTrue(page.row_waveform.visible)
+        self.assertEqual(page.waveform_dropdown.get_strings(), ['tone'])
+        self.assertIn('播放中 2', page.row_waveform.subtitle)
+
+        engine.waveform_status_result = {
+            'enabled': False, 'bus_enabled': True, 'player_attached': False,
+            'assets_dir': '/tmp/assets', 'assets_ok': False,
+            'asset_count': 0, 'library_error': None, 'player': {},
+        }
+        engine.waveform_enabled = False
+        page.refresh()
+        self.assertFalse(page.row_waveform.visible)
 
 
 class CalibrationWorkflowUiTests(FakeGILayer):

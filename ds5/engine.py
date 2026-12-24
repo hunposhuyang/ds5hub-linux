@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from . import audio_capture, control_sink
+from . import audio_capture, control_sink, control_tasks
 from . import config as cfgmod
 from . import haptic_catalog, hidproto, triggers
 from .audio import AudioTuning
@@ -71,6 +71,28 @@ def _default_control_snapshot():
     }
 
 
+_CONTROL_TASK_COUNTER_KEYS = (
+    'started', 'cancelled', 'finished', 'writes', 'releases',
+    'release_failures', 'stale_claims',
+)
+
+
+def _default_control_task_status(mode='off'):
+    """Return a fresh fixed-schema zero control-task status mapping."""
+    if mode not in ('off', 'observe', 'enforce'):
+        mode = 'off'
+    return {
+        'available': False,
+        'enabled': False,
+        'mode': mode,
+        'active_tasks': [],
+        'pending_release': [],
+        'errors': 0,
+        'last_error_code': '',
+        'counters': {key: 0 for key in _CONTROL_TASK_COUNTER_KEYS},
+    }
+
+
 def _finite_float(value, default=0.0):
     if isinstance(value, bool):
         return float(default)
@@ -79,6 +101,92 @@ def _finite_float(value, default=0.0):
     except (TypeError, ValueError, OverflowError):
         return float(default)
     return number if np.isfinite(number) else float(default)
+
+
+_COMPENSATION_KEY_UNSET = object()
+_SPEAKER_CUE_STATUS_FIELDS = (
+    'cue_enabled',
+    'sync_enabled',
+    'sync_target',
+    'sync_side',
+    'sync_noop_no_cue',
+    'queued',
+    'playing',
+    'total_frames',
+    'cancelled_queued',
+    'cancelled_playing',
+    'late_cues',
+    'delay_clamped',
+)
+_AUDIO_MODES = ('FULL', 'HAPTICS', 'IDLE')
+_WAVEFORM_STATUS_FIELDS = (
+    'enabled',
+    'bus_enabled',
+    'player_attached',
+    'assets_dir',
+    'assets_ok',
+    'asset_count',
+    'library_error',
+    'player',
+)
+_WAVEFORM_PLAYER_STATUS_KEYS = (
+    'voices',
+    'tails',
+    'queued',
+    'playing',
+    'started',
+    'stopped',
+    'dropped_waveform_starts',
+    'dropped_waveforms',
+    'dropped_tails',
+    'queue_overflows',
+    'errors',
+)
+
+
+def _empty_waveform_player_status():
+    return {key: 0 for key in _WAVEFORM_PLAYER_STATUS_KEYS}
+
+
+class _AudioGeneration:
+    """Immutable-by-convention snapshot of one audio session generation.
+
+    Control threads publish a fresh instance under ``_audio_io_lock``.  The
+    audio thread snapshots the generation and its references once at
+    ``_process_block`` entry, so a stale block can never advance objects that
+    belong to a newer generation.
+    """
+
+    __slots__ = ('token', 'output_stage', 'cue_lane', 'sync_plan',
+                 'uses_bt_bridge', 'haptic_bus', 'waveform_player',
+                 'waveform_player_attached', 'waveform_library',
+                 'waveform_library_error', 'waveform_library_message',
+                 'waveform_library_key')
+
+    def __init__(self, token, output_stage=None, cue_lane=None,
+                 sync_plan=None, uses_bt_bridge=False, haptic_bus=None,
+                 waveform_player=None, waveform_player_attached=False,
+                 waveform_library=None, waveform_library_error=None,
+                 waveform_library_message=None, waveform_library_key=None):
+        self.token = int(token)
+        self.output_stage = output_stage
+        self.cue_lane = cue_lane
+        self.sync_plan = sync_plan
+        self.uses_bt_bridge = bool(uses_bt_bridge)
+        self.haptic_bus = haptic_bus
+        self.waveform_player = waveform_player
+        self.waveform_player_attached = bool(waveform_player_attached)
+        self.waveform_library = waveform_library
+        self.waveform_library_error = waveform_library_error
+        self.waveform_library_message = waveform_library_message
+        self.waveform_library_key = waveform_library_key
+
+    def __repr__(self):
+        return (f'<_AudioGeneration token={self.token} '
+                f'stage={self.output_stage is not None} '
+                f'cue_lane={self.cue_lane is not None} '
+                f'haptic_bus={self.haptic_bus is not None} '
+                f'waveform_player={self.waveform_player is not None}>')
 
 
 def _thread_alive(thread):
@@ -469,8 +577,10 @@ class Engine:
         self._monitor_target = ''
         self._tap_lock = threading.Lock()
         self._audio_io_lock = threading.RLock()
-        self._audio_process_lock = threading.Lock()
+        self._audio_process_lock = threading.RLock()
+        self._waveform_lock = threading.RLock()
         self._audio_generation = 0
+        self._audio_generation_state = None
         self._stale_blocks = 0
         self._sample_clock = SampleClock(48000)
         self._audio_local = threading.local()
@@ -483,11 +593,33 @@ class Engine:
         self._haptic_comp = 1.0
         self._usb_control_coordinator = None
         self._usb_control_claim = None
+        self._control_task_lock = threading.RLock()
+        self._control_task_scheduler = None
+        self._control_task_scheduler_coordinator = None
         self._speaker_claim = None
         self._speaker_claim_coordinator = None
         self._usb_observed_app = {}
         self._haptic_bus = None
         self._haptic_bus_paused = False
+        self._waveform_player = None
+        self._pending_waveform_cleanup = []
+        self._retired_audio_generations = []
+        # Deferred clears of mixers that belonged to a retired session, bound
+        # to the generation token current at registration: ``(token, mixer)``
+        # pairs.  A drain may clear an entry only while holding
+        # _audio_process_lock (no block in flight) and only when the entry's
+        # mixer is not the current ``self._haptic_mixer`` (shared session
+        # state must never be cleared by a deferred/drain path).
+        self._deferred_mixer_cleanup = []
+        # Start in FULL until an actual active bridge / virtual USB device is
+        # observed.  A bare connection='bt' configuration can fall back to a
+        # raw BT hidraw link with no bridge, which must remain playable.
+        self._bt_stream_mode = 'FULL'
+        self._actuator_profile_store = None
+        self._compensation_status_lock = threading.Lock()
+        self._compensation_status = self._empty_compensation_status()
+        self._compensation_key = _COMPENSATION_KEY_UNSET
+        self._speaker_sync_plan = None
         self._routing = AudioRouting(clock=clock or time.monotonic)
         self._bridge_cleanup_retry = None
         self._bridge_cleanup_retry_at = 0.0
@@ -509,6 +641,1008 @@ class Engine:
         self._calibration_lock = threading.RLock()
         self._calibration_session = None
         self._history = None
+        self._audio_generation_state = self._initial_audio_generation()
+
+    # ---------- Wave4 output stage / speaker sync helpers ----------
+    @staticmethod
+    def _empty_compensation_status():
+        return {
+            'enabled': False,
+            'active': False,
+            'profile_id': None,
+            'reason': 'disabled',
+            'research_pending': False,
+            'delay_samples': 0,
+            'errors': 0,
+            'error': None,
+        }
+
+    def _config_opt_value(self, key, default):
+        try:
+            value = self.config.get(key, default)
+        except Exception:
+            value = default
+        try:
+            sanitize = getattr(self.config, 'sanitize', None)
+            if callable(sanitize):
+                return sanitize(key, value)
+        except Exception:
+            pass
+        return value
+
+    def _config_bool(self, key, default=False):
+        value = self._config_opt_value(key, default)
+        return value if isinstance(value, bool) else bool(default)
+
+    def _config_enum(self, key, values, default):
+        value = self._config_opt_value(key, default)
+        return value if isinstance(value, str) and value in values else default
+
+    def _config_int(self, key, default, lo=None, hi=None):
+        value = self._config_opt_value(key, default)
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            number = int(default)
+        if lo is not None:
+            number = max(int(lo), number)
+        if hi is not None:
+            number = min(int(hi), number)
+        return number
+
+    def _config_float(self, key, default, lo=None, hi=None):
+        value = self._config_opt_value(key, default)
+        number = _finite_float(value, default)
+        if lo is not None:
+            number = max(float(lo), number)
+        if hi is not None:
+            number = min(float(hi), number)
+        return number
+
+    def _config_str(self, key, default=''):
+        value = self._config_opt_value(key, default)
+        return value if isinstance(value, str) else default
+
+    def _waveform_config(self):
+        """Return the sanitized opt-in waveform/asset configuration view."""
+        return {
+            'waveform_enabled': self._config_bool(
+                'haptic_waveform_enabled', False),
+            'bus_enabled': self._config_bool(
+                'waveform_bus_enabled', False),
+            'assets_dir': self._config_str('haptic_assets_dir', ''),
+            'max_voices': min(
+                self._config_int(
+                    'haptic_waveform_max_voices', 8, 1, 8), 8),
+            'seed': self._config_int(
+                'haptic_waveform_seed', 0, 0, 0xFFFFFFFF),
+            'max_file_bytes': self._config_int(
+                'haptic_asset_max_file_bytes', 16777216,
+                65536, 134217728),
+            'max_duration_s': self._config_float(
+                'haptic_asset_max_duration_s', 30.0, 0.05, 120.0),
+            'cache_bytes': self._config_int(
+                'haptic_asset_cache_bytes', 33554432,
+                1048576, 268435456),
+            'max_files': self._config_int(
+                'haptic_asset_max_files', 256, 1, 4096),
+        }
+
+    @staticmethod
+    def _waveform_library_key(cfg):
+        return (
+            cfg['assets_dir'],
+            int(cfg['max_file_bytes']),
+            float(cfg['max_duration_s']),
+            int(cfg['cache_bytes']),
+            int(cfg['max_files']),
+            int(cfg['seed']),
+        )
+
+    @staticmethod
+    def _bus_has_source(bus, source):
+        if bus is None or source is None:
+            return False
+        sources = getattr(bus, '_sources', None)
+        if isinstance(sources, (list, tuple)):
+            for entry in sources:
+                if entry is source:
+                    return True
+                if (isinstance(entry, (tuple, list)) and len(entry) >= 2
+                        and entry[1] is source):
+                    return True
+            return False
+        snapshot = getattr(bus, 'snapshot', None)
+        if callable(snapshot):
+            try:
+                snap = snapshot()
+            except Exception:
+                snap = None
+            if isinstance(snap, dict):
+                return int(snap.get('sources', 0) or 0) > 0
+        return True
+
+    def _compensation_config(self):
+        return {
+            'enabled': self._config_bool(
+                'haptic_compensation_enabled', False),
+            'profile': self._config_enum(
+                'haptic_compensation_profile', ('auto', 'none'), 'auto'),
+            'allow_firmware_mismatch': self._config_bool(
+                'haptic_compensation_allow_firmware_mismatch', False),
+            'max_boost_db': self._config_float(
+                'haptic_compensation_max_boost_db', 6.0, 0.0, 12.0),
+            'headroom_db': self._config_float(
+                'haptic_compensation_headroom_db', 3.0, 0.0, 12.0),
+        }
+
+    def _speaker_config(self):
+        return {
+            'cue_enabled': self._config_bool('speaker_cue_enabled', False),
+            'sync_enabled': self._config_bool('speaker_sync_enabled', False),
+            'target': self._config_enum(
+                'speaker_sync_target', ('auto', 'speaker', 'haptic'), 'auto'),
+            'delay_ms': self._config_int('speaker_cue_delay_ms', 0, 0, 200),
+            'downsampler': self._config_enum(
+                'bt_haptics_downsampler', ('legacy', 'quality'), 'legacy'),
+        }
+
+    @staticmethod
+    def _snap_attr(obj, names, default=None):
+        if obj is None:
+            return default
+        for name in names:
+            try:
+                if isinstance(obj, dict):
+                    if name in obj:
+                        return obj[name]
+                elif hasattr(obj, name):
+                    value = getattr(obj, name)
+                    if not callable(value):
+                        return value
+            except Exception:
+                continue
+        getter = getattr(obj, 'get', None)
+        if callable(getter) and not isinstance(obj, dict):
+            for name in names:
+                try:
+                    value = getter(name, None)
+                except Exception:
+                    value = None
+                if value is not None:
+                    return value
+        return default
+
+    def _compensation_snapshot_key(self, cfg):
+        identity = self._device_identity
+        firmware = self._firmware_snapshot
+        identity_part = (
+            self._snap_attr(identity, ('device_key', 'key'), ''),
+            self._snap_attr(identity, ('model',), ''),
+            self._snap_attr(identity, ('transport',), ''),
+            self._snap_attr(identity, ('source',), ''),
+        )
+        firmware_part = (
+            self._snap_attr(firmware, ('source',), 'unknown'),
+            self._snap_attr(firmware, ('fingerprint',), ''),
+            bool(self._snap_attr(
+                firmware, ('usable_for_profile',), False)),
+        )
+        return (cfg['enabled'], cfg['profile'],
+                cfg['allow_firmware_mismatch'],
+                float(cfg['max_boost_db']), float(cfg['headroom_db']),
+                identity_part, firmware_part)
+
+    def _compute_compensation_key(self, cfg=None):
+        if cfg is None:
+            cfg = self._compensation_config()
+        return self._compensation_snapshot_key(cfg)
+
+    def _store_compensation_status(self, status):
+        fixed = self._empty_compensation_status()
+        if isinstance(status, dict):
+            for key in fixed:
+                if key in status:
+                    fixed[key] = status[key]
+        with self._compensation_status_lock:
+            self._compensation_status = fixed
+
+    @staticmethod
+    def _compensation_meta_from_comp(comp, reason, profile_id,
+                                     research_pending=False, error=None):
+        delay = 0
+        errors = 0
+        active = comp is not None
+        if comp is not None:
+            try:
+                status = comp.status()
+                if isinstance(status, dict):
+                    delay = int(status.get('delay_samples', 0) or 0)
+                    errors = int(status.get('errors', status.get(
+                        'compensation_errors', 0)) or 0)
+                    active = bool(status.get('active', True))
+            except Exception:
+                pass
+        return {
+            'enabled': True,
+            'active': bool(comp is not None and active),
+            'profile_id': profile_id if comp is not None else None,
+            'reason': reason,
+            'research_pending': bool(research_pending),
+            'delay_samples': delay if comp is not None else 0,
+            'errors': errors if comp is not None else 0,
+            'error': error,
+        }
+
+    def _evaluate_actuator_compensation(self, cfg):
+        if not cfg['enabled']:
+            return None, {
+                'enabled': False,
+                'active': False,
+                'profile_id': None,
+                'reason': 'disabled',
+                'research_pending': False,
+                'delay_samples': 0,
+                'errors': 0,
+                'error': None,
+            }
+        try:
+            from . import actuator_profiles as ap
+        except Exception as exc:
+            return None, self._compensation_meta_from_comp(
+                None, 'error', None, error=type(exc).__name__)
+        identity = self._device_identity
+        firmware = self._firmware_snapshot
+        mode = cfg['profile']
+        allow = bool(cfg['allow_firmware_mismatch'])
+        max_boost = float(cfg['max_boost_db'])
+        headroom = float(cfg['headroom_db'])
+        if mode == 'none':
+            try:
+                selection = ap.select_profile(
+                    None, identity, firmware, mode='none',
+                    allow_firmware_mismatch=allow,
+                    max_boost_db=max_boost, headroom_db=headroom)
+                return None, self._compensation_meta_from_comp(
+                    None, selection.reason or 'profile_disabled', None,
+                    research_pending=selection.research_pending)
+            except Exception as exc:
+                return None, self._compensation_meta_from_comp(
+                    None, 'error', None, error=type(exc).__name__)
+        device_key = self._snap_attr(identity, ('device_key', 'key'), '')
+        if not isinstance(device_key, str) or not device_key:
+            return None, self._compensation_meta_from_comp(
+                None, 'identity_unavailable', None)
+        store = getattr(self, '_actuator_profile_store', None)
+        load_error = ''
+        try:
+            if store is None:
+                profiles_dir = ap.default_profiles_dir()
+                try:
+                    store = ap.ProfileStore(
+                        profiles_dir, max_boost_db=max_boost,
+                        headroom_db=headroom)
+                except TypeError:
+                    store = ap.ProfileStore(profiles_dir)
+            load_result = store.load(device_key)
+            load_error = getattr(load_result, 'error', '') or ''
+            selection = ap.select_profile(
+                load_result, identity, firmware, mode='auto',
+                allow_firmware_mismatch=allow,
+                max_boost_db=max_boost, headroom_db=headroom)
+        except Exception as exc:
+            return None, self._compensation_meta_from_comp(
+                None, 'error', None, error=type(exc).__name__)
+        if not selection.ok:
+            reason = selection.reason or 'no_matching_profile'
+            error = None
+            if reason not in ('no_matching_profile', 'profile_disabled') \
+                    and load_error:
+                error = load_error
+            return None, self._compensation_meta_from_comp(
+                None, reason, None,
+                research_pending=selection.research_pending, error=error)
+        try:
+            from .actuator_compensation import ActuatorCompensator
+            comp = ActuatorCompensator(selection.profile)
+        except Exception as exc:
+            return None, self._compensation_meta_from_comp(
+                None, 'compensator_error', None,
+                research_pending=selection.research_pending,
+                error=type(exc).__name__)
+        meta = self._compensation_meta_from_comp(
+            comp, 'selected', selection.profile_id,
+            research_pending=selection.research_pending)
+        return comp, meta
+
+    def _current_generation_locked(self):
+        token = int(getattr(self, '_audio_generation', 0))
+        gen = getattr(self, '_audio_generation_state', None)
+        if gen is None or gen.token != token:
+            return _AudioGeneration(token)
+        return gen
+
+    def _install_compensator_current(self, comp):
+        old_comp = None
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            stage = gen.output_stage
+            if stage is not None:
+                if comp is None:
+                    old_comp = getattr(stage, 'compensator', None)
+                    stage.replace_compensator(None)
+                else:
+                    stage.replace_compensator(comp)
+            elif comp is not None:
+                from .haptic_output_stage import HapticOutputStage
+                gen.output_stage = HapticOutputStage(compensator=comp)
+        if comp is None and old_comp is not None:
+            reset = getattr(old_comp, 'reset', None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:
+                    pass
+
+    def _reconcile_actuator_compensation(self):
+        cfg = self._compensation_config()
+        key = self._compensation_snapshot_key(cfg)
+        if getattr(self, '_compensation_key', _COMPENSATION_KEY_UNSET) == key:
+            return False
+        if not cfg['enabled']:
+            self._install_compensator_current(None)
+            self._store_compensation_status(
+                self._evaluate_actuator_compensation(cfg)[1])
+            self._compensation_key = key
+            return True
+        comp, meta = self._evaluate_actuator_compensation(cfg)
+        self._install_compensator_current(comp)
+        self._store_compensation_status(meta)
+        self._compensation_key = key
+        return True
+
+    def actuator_compensation_status(self):
+        """Return an independent fixed-schema compensation status dict."""
+        with self._compensation_status_lock:
+            base = dict(self._compensation_status)
+        fixed = self._empty_compensation_status()
+        for key in fixed:
+            if key in base:
+                fixed[key] = base[key]
+        stage = None
+        try:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                stage = gen.output_stage
+        except Exception:
+            stage = None
+        if stage is not None:
+            comp = None
+            try:
+                comp = stage.compensator
+            except Exception:
+                comp = None
+            if comp is not None:
+                try:
+                    stage_status = stage.status()
+                    if isinstance(stage_status, dict):
+                        fixed['active'] = bool(
+                            stage_status.get('compensation_active', True))
+                        profile_id = stage_status.get('profile_id')
+                        if profile_id is not None:
+                            fixed['profile_id'] = profile_id
+                        errors = stage_status.get(
+                            'compensation_errors',
+                            stage_status.get('errors', None))
+                        if errors is not None:
+                            fixed['errors'] = int(errors)
+                except Exception:
+                    pass
+                try:
+                    comp_status = comp.status()
+                    if isinstance(comp_status, dict):
+                        fixed['delay_samples'] = int(
+                            comp_status.get('delay_samples', 0) or 0)
+                        errors = comp_status.get(
+                            'errors', comp_status.get('compensation_errors'))
+                        if errors is not None:
+                            fixed['errors'] = int(errors)
+                except Exception:
+                    pass
+                if fixed.get('profile_id') is None:
+                    try:
+                        fixed['profile_id'] = getattr(
+                            comp, 'profile_id', None)
+                    except Exception:
+                        pass
+            else:
+                fixed['active'] = False
+                fixed['profile_id'] = None
+                fixed['delay_samples'] = 0
+                fixed['errors'] = 0
+        return {key: fixed[key] for key in fixed}
+
+    def _bridge_is_active(self, bridge=None):
+        """Return True only for a live Bridge (test doubles via observe)."""
+        if bridge is None:
+            bridge = self._current_bridge()
+        if bridge is None:
+            return False
+        running = _public_attr(bridge, 'running', None)
+        if running is not None:
+            return bool(running)
+        try:
+            observation = _observe_public_bridge(
+                bridge, include_metrics=False)
+        except Exception:
+            return False
+        return (isinstance(observation, dict)
+                and bool(observation.get('running', False)))
+
+    @staticmethod
+    def _device_transport(device):
+        """Classify a concrete hidraw device as ('usb'|'bt'|None, virtual)."""
+        if device is None:
+            return None, False
+        virtual = bool(_public_attr(device, 'virtual', False))
+        if virtual:
+            return 'bt', True
+        bus = str(_public_attr(device, 'bus', '') or '').strip().lower()
+        if bus in ('bt', 'bluetooth'):
+            return 'bt', False
+        if bus:
+            return 'usb', False
+        return None, False
+
+    def _device_wants_bt_bridge(self, device):
+        """Unified bridge decision for a concrete (or implicit) device.
+
+        Physical USB always wins over a residual Bridge object.  A raw BT
+        hidraw (bus='bt', virtual=False) is only a bridge stream when an
+        actual live Bridge owns it; otherwise it falls back to a normal
+        non-bridge FULL path.  Virtual USB is always the Bridge's device.
+        """
+        transport, virtual = self._device_transport(device)
+        if virtual:
+            return True
+        if transport == 'usb':
+            return False
+        if transport == 'bt':
+            return self._bridge_is_active()
+        # No device metadata: only a live Bridge can establish bridge mode.
+        return self._bridge_is_active()
+
+    def _speaker_transport(self, dev=None):
+        transport, _virtual = self._device_transport(dev)
+        if transport is not None:
+            return transport
+        link = getattr(self, 'link', None)
+        transport, _virtual = self._device_transport(
+            getattr(link, 'dev', None) if link is not None else None)
+        if transport is not None:
+            return transport
+        if self._bridge_is_active():
+            return 'bt'
+        try:
+            connection = self.config.get('connection', 'auto')
+        except Exception:
+            connection = 'auto'
+        return 'bt' if connection == 'bt' else 'usb'
+
+    def _uses_bt_bridge_for(self, dev=None):
+        device = dev
+        if device is None:
+            link = getattr(self, 'link', None)
+            device = getattr(link, 'dev', None) if link is not None else None
+        return self._device_wants_bt_bridge(device)
+
+    def _has_bt_bridge_for_mode(self):
+        link = getattr(self, 'link', None)
+        device = getattr(link, 'dev', None) if link is not None else None
+        return self._device_wants_bt_bridge(device)
+
+    def _resolve_speaker_sync_plan(self, dev=None):
+        cfg = self._speaker_config()
+        if not cfg['cue_enabled'] and not cfg['sync_enabled']:
+            return None, cfg
+        try:
+            from .speaker_sync import SyncPlan, resolve_sync_plan
+            plan = resolve_sync_plan(
+                cfg['cue_enabled'], cfg['sync_enabled'], cfg['target'],
+                cfg['delay_ms'],
+                transport=self._speaker_transport(dev),
+                downsampler=cfg['downsampler'],
+                opus_lookahead_ms=0.0, libopus_available=False)
+        except Exception:
+            try:
+                from .speaker_sync import SyncPlan
+            except Exception:
+                return None, cfg
+            plan = SyncPlan(
+                sync_target='none', sync_side='none',
+                sync_noop_no_cue=False, haptic_delay_frames=0,
+                speaker_delay_frames=0, delay_clamped=False, warnings=[])
+        return plan, cfg
+
+    @staticmethod
+    def _new_cue_lane(plan, cfg):
+        from .speaker_sync import SpeakerCueLane
+        lane = SpeakerCueLane()
+        lane.configure(
+            cue_enabled=True,
+            sync_enabled=bool(cfg['sync_enabled']),
+            sync_target=plan.sync_target,
+            sync_side=plan.sync_side,
+            sync_noop_no_cue=bool(plan.sync_noop_no_cue),
+            delay_clamped=bool(plan.delay_clamped))
+        return lane
+
+    def _build_waveform_generation_resources(self):
+        """Build a fresh per-generation HapticBus/WaveformPlayer pair.
+
+        Disabled bus/waveform configuration performs no imports and creates
+        no objects or I/O.  The caller owns the returned resources and must
+        either publish them into an ``_AudioGeneration`` or release them via
+        :meth:`_release_waveform_resources`.
+        """
+        cfg = self._waveform_config()
+        if not cfg['bus_enabled']:
+            return None, None, False
+        from .haptic_bus import HapticBus
+        bus = HapticBus()
+        player = None
+        attached = False
+        if cfg['waveform_enabled']:
+            from .waveform_player import WaveformPlayer
+            max_voices = min(int(cfg['max_voices']), 8)
+            player = WaveformPlayer(max_voices=max_voices, rate=48000)
+            add_source = getattr(bus, 'add_source', None)
+            if callable(add_source):
+                try:
+                    add_source(player)
+                    attached = True
+                except Exception:
+                    try:
+                        player.reset()
+                    except Exception:
+                        pass
+                    player = None
+                    attached = False
+        return bus, player, attached
+
+    def _drain_pending_waveform_cleanup(self):
+        with self._audio_io_lock:
+            pending = getattr(self, '_pending_waveform_cleanup', None) or []
+            self._pending_waveform_cleanup = []
+        for pbus, pplayer, plibrary in pending:
+            self._release_waveform_resources(pbus, pplayer, plibrary)
+
+    @staticmethod
+    def _release_waveform_resources(bus, player, library=None):
+        if library is not None:
+            close = getattr(library, 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        bus_reset = False
+        if bus is not None:
+            reset = getattr(bus, 'reset', None)
+            if callable(reset):
+                try:
+                    reset(clear_sources=True)
+                    bus_reset = True
+                except TypeError:
+                    try:
+                        reset()
+                        bus_reset = True
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        if player is not None and not bus_reset:
+            reset = getattr(player, 'reset', None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:
+                    pass
+
+    def _build_generation_resources(self, dev=None):
+        cfg = self._speaker_config()
+        plan = None
+        lane = None
+        ring = None
+        if cfg['cue_enabled'] or cfg['sync_enabled']:
+            plan, cfg = self._resolve_speaker_sync_plan(dev)
+        if plan is not None:
+            need_ring = (
+                plan.sync_side == 'haptic'
+                and int(plan.haptic_delay_frames) > 0)
+            if need_ring:
+                from .speaker_sync import HapticDelayRing
+                ring = HapticDelayRing()
+            if cfg['cue_enabled']:
+                lane = self._new_cue_lane(plan, cfg)
+        comp_cfg = self._compensation_config()
+        if comp_cfg['enabled']:
+            comp, meta = self._evaluate_actuator_compensation(comp_cfg)
+        else:
+            comp, meta = None, self._evaluate_actuator_compensation(comp_cfg)
+        stage = None
+        if comp is not None or ring is not None:
+            from .haptic_output_stage import HapticOutputStage
+            stage = HapticOutputStage(compensator=comp, delay_ring=ring)
+        self._store_compensation_status(meta)
+        self._compensation_key = self._compensation_snapshot_key(comp_cfg)
+        self._speaker_sync_plan = plan
+        uses_bt = self._uses_bt_bridge_for(dev)
+        bus, player, attached = self._build_waveform_generation_resources()
+        return stage, lane, plan, uses_bt, bus, player, attached
+
+    def _initial_audio_generation(self):
+        stage, lane, plan, uses_bt, bus, player, attached = (
+            self._build_generation_resources(None))
+        self._haptic_bus = bus
+        self._haptic_bus_paused = False
+        self._waveform_player = player
+        return _AudioGeneration(
+            0, output_stage=stage, cue_lane=lane, sync_plan=plan,
+            uses_bt_bridge=uses_bt, haptic_bus=bus,
+            waveform_player=player, waveform_player_attached=attached)
+
+    @staticmethod
+    def _token_value(token):
+        if isinstance(token, _AudioGeneration):
+            return token.token
+        return token
+
+    def _acquire_process_cleanup(self, timeout=0.05):
+        try:
+            return bool(self._audio_process_lock.acquire(timeout=timeout))
+        except Exception:
+            return False
+
+    def _release_process_lock_once(self, acquired):
+        if acquired:
+            try:
+                self._audio_process_lock.release()
+            except Exception:
+                pass
+
+    def _clear_generation_objects(self, gen):
+        if gen is None:
+            return
+        lane = getattr(gen, 'cue_lane', None)
+        if lane is not None:
+            clear_now = getattr(lane, 'clear_now', None)
+            if callable(clear_now):
+                try:
+                    clear_now()
+                except Exception:
+                    pass
+        stage = getattr(gen, 'output_stage', None)
+        if stage is not None:
+            clear_now = getattr(stage, 'clear_now', None)
+            if not callable(clear_now):
+                clear_now = getattr(stage, 'reset', None)
+            if callable(clear_now):
+                try:
+                    clear_now()
+                except Exception:
+                    pass
+        bus = getattr(gen, 'haptic_bus', None)
+        player = getattr(gen, 'waveform_player', None)
+        library = getattr(gen, 'waveform_library', None)
+        if bus is not None or player is not None or library is not None:
+            self._release_waveform_resources(bus, player, library)
+        self._drain_pending_waveform_cleanup()
+
+    def _enqueue_retired_generation_locked(self, gen):
+        if gen is None:
+            return
+        retired = getattr(self, '_retired_audio_generations', None)
+        if retired is None:
+            retired = []
+            self._retired_audio_generations = retired
+        if all(existing is not gen for existing in retired):
+            retired.append(gen)
+
+    def _clear_retired_generation_objects_locked(self):
+        """Clear retired generations; caller must hold _audio_process_lock.
+
+        Holding the process lock guarantees no audio block can still be using
+        any retired generation object: a block keeps that lock for its whole
+        lifetime, and an unstarted block checks its generation token before
+        touching state.
+        """
+        with self._audio_io_lock:
+            retired = getattr(self, '_retired_audio_generations', None) or []
+            self._retired_audio_generations = []
+        for gen in retired:
+            self._clear_generation_objects(gen)
+
+    def _enqueue_deferred_mixer_locked(self, mixer):
+        """Register a retired session mixer for a deferred clear.
+
+        Caller must hold ``_audio_io_lock``.  The entry binds the mixer object
+        to the generation token current at registration.  A deferred drain
+        only ever clears a mixer while holding ``_audio_process_lock`` (no
+        block in flight) and only when that mixer is not the current
+        ``self._haptic_mixer``, so a reinstall/reuse of the same object as the
+        current session mixer can never be cleared by this path.
+        """
+        if mixer is None:
+            return
+        entries = getattr(self, '_deferred_mixer_cleanup', None)
+        if entries is None:
+            entries = []
+            self._deferred_mixer_cleanup = entries
+        if all(existing_mixer is not mixer for _, existing_mixer in entries):
+            entries.append((self._audio_generation, mixer))
+
+    def _clear_deferred_mixers_locked(self):
+        """Clear deferred old mixers; caller must hold _audio_process_lock.
+
+        Holding the process lock guarantees no audio block is still using any
+        deferred mixer: a block holds that lock for its whole lifetime and
+        snapshots the mixer under its generation-token check.  The current
+        session mixer is never touched: an entry whose mixer is exactly
+        ``self._haptic_mixer`` means the old object was reinstalled as the
+        current one (shared state), so it is skipped and the entry dropped.
+        """
+        with self._audio_io_lock:
+            entries = getattr(self, '_deferred_mixer_cleanup', None) or []
+            self._deferred_mixer_cleanup = []
+            current = self._haptic_mixer
+        for _, mixer in entries:
+            if mixer is None or mixer is current:
+                continue
+            try:
+                mixer.clear()
+            except Exception:
+                pass
+
+    def _has_deferred_cleanup(self):
+        return bool(
+            getattr(self, '_retired_audio_generations', None)
+            or getattr(self, '_pending_waveform_cleanup', None)
+            or getattr(self, '_deferred_mixer_cleanup', None))
+
+    def _drain_deferred_generation_cleanup(self, timeout=0.0):
+        """Drain deferred cleanup only when the process lock can be acquired."""
+        if not self._has_deferred_cleanup():
+            return True
+        acquired = self._acquire_process_cleanup(timeout)
+        if not acquired:
+            return False
+        try:
+            self._clear_retired_generation_objects_locked()
+            self._drain_pending_waveform_cleanup()
+            self._clear_deferred_mixers_locked()
+        finally:
+            self._release_process_lock_once(True)
+        return True
+
+    def _publish_audio_generation(self, stage, lane, plan, uses_bt, out,
+                                  haptic_bus=None, waveform_player=None,
+                                  waveform_attached=False):
+        acquired = self._acquire_process_cleanup()
+        try:
+            with self._audio_io_lock:
+                self._audio_generation += 1
+                token = self._audio_generation
+                old_gen = getattr(self, '_audio_generation_state', None)
+                self._audio_generation_state = _AudioGeneration(
+                    token, output_stage=stage, cue_lane=lane,
+                    sync_plan=plan, uses_bt_bridge=uses_bt,
+                    haptic_bus=haptic_bus, waveform_player=waveform_player,
+                    waveform_player_attached=waveform_attached)
+                self._out = out
+                self._haptic_bus = haptic_bus
+                self._waveform_player = waveform_player
+                self._haptic_bus_paused = False
+                clock = self._sample_clock
+                mixer = self._haptic_mixer
+                if old_gen is not None:
+                    self._enqueue_retired_generation_locked(old_gen)
+            if acquired:
+                self._clear_retired_generation_objects_locked()
+                self._drain_pending_waveform_cleanup()
+                self._clear_deferred_mixers_locked()
+        finally:
+            self._release_process_lock_once(acquired)
+        return token, old_gen, clock, mixer
+
+    def _invalidate_audio_generation(self, clear_objects=True):
+        acquired = self._acquire_process_cleanup()
+        try:
+            with self._audio_io_lock:
+                self._audio_generation += 1
+                old_gen = getattr(self, '_audio_generation_state', None)
+                self._audio_generation_state = _AudioGeneration(
+                    self._audio_generation)
+                self._waveform_player = None
+                if clear_objects and old_gen is not None:
+                    self._enqueue_retired_generation_locked(old_gen)
+            if clear_objects:
+                if acquired:
+                    self._clear_retired_generation_objects_locked()
+                    self._drain_pending_waveform_cleanup()
+                    self._clear_deferred_mixers_locked()
+                self._mark_compensation_inactive()
+        finally:
+            self._release_process_lock_once(acquired)
+        return old_gen
+
+    def _mark_compensation_inactive(self):
+        with self._compensation_status_lock:
+            status = dict(self._compensation_status)
+        status['active'] = False
+        status['profile_id'] = None
+        status['delay_samples'] = 0
+        status['errors'] = 0
+        with self._compensation_status_lock:
+            self._compensation_status = status
+
+    def _current_cue_lane(self):
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            return gen.cue_lane, gen.sync_plan
+
+    def _ensure_cue_lane(self):
+        lane, plan = self._current_cue_lane()
+        if lane is not None:
+            return lane, plan
+        if not self._config_bool('speaker_cue_enabled', False):
+            raise self._speaker_sync_error('speaker_cue_disabled')
+        if plan is None:
+            plan, cfg = self._resolve_speaker_sync_plan(None)
+        else:
+            cfg = self._speaker_config()
+        if plan is None:
+            raise self._speaker_sync_error('speaker_cue_disabled')
+        new_lane = self._new_cue_lane(plan, cfg)
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            if gen.cue_lane is not None:
+                lane = gen.cue_lane
+            else:
+                gen.cue_lane = new_lane
+                lane = new_lane
+            if gen.sync_plan is None:
+                gen.sync_plan = plan
+            plan = gen.sync_plan
+        return lane, plan
+
+    @staticmethod
+    def _speaker_sync_error(code):
+        try:
+            from .speaker_sync import SpeakerSyncError
+            return SpeakerSyncError(code)
+        except Exception:
+            return ValueError(code)
+
+    def _speaker_delay_frames(self, plan):
+        if plan is None:
+            return 0
+        if plan.sync_side != 'speaker':
+            return 0
+        try:
+            frames = int(plan.speaker_delay_frames)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if frames <= 0:
+            return 0
+        try:
+            from .speaker_sync import MAX_DELAY_FRAMES
+            return min(frames, int(MAX_DELAY_FRAMES))
+        except Exception:
+            return min(frames, 9600)
+
+    def schedule_speaker_cue(self, left, right, *, start_sample=None,
+                             gain=1.0):
+        """Queue a speaker cue on the current audio generation (control thread)."""
+        if not self._config_bool('speaker_cue_enabled', False):
+            raise self._speaker_sync_error('speaker_cue_disabled')
+        lane, plan = self._ensure_cue_lane()
+        delay_frames = self._speaker_delay_frames(plan)
+        return lane.enqueue(
+            left, right, start_sample=start_sample, gain=gain,
+            delay_frames=delay_frames)
+
+    def cancel_speaker_cue(self, token):
+        """Cancel a queued/playing cue by token; False when disabled/unknown."""
+        if not self._config_bool('speaker_cue_enabled', False):
+            return False
+        lane, _plan = self._current_cue_lane()
+        if lane is None:
+            return False
+        return bool(lane.cancel(token))
+
+    def clear_speaker_cues(self):
+        """Immediately clear all speaker cues on the current generation."""
+        lane, _plan = self._current_cue_lane()
+        if lane is not None:
+            lane.clear_now()
+
+    def speaker_cue_status(self):
+        """Return the fixed 12-field speaker cue status snapshot."""
+        lane, plan = self._current_cue_lane()
+        if lane is not None:
+            status = lane.status()
+            return {key: status.get(key) for key in _SPEAKER_CUE_STATUS_FIELDS}
+        cue_cfg = self._config_bool('speaker_cue_enabled', False)
+        sync_cfg = self._config_bool('speaker_sync_enabled', False)
+        if plan is None:
+            if cue_cfg or sync_cfg:
+                plan, cfg = self._resolve_speaker_sync_plan(None)
+                if plan is not None:
+                    self._speaker_sync_plan = plan
+            else:
+                cfg = {'cue_enabled': cue_cfg, 'sync_enabled': sync_cfg}
+        else:
+            cfg = self._speaker_config()
+        if plan is not None:
+            sync_target = plan.sync_target if sync_cfg else 'none'
+            sync_side = plan.sync_side if sync_cfg else 'none'
+            sync_noop = bool(plan.sync_noop_no_cue) if sync_cfg else False
+            delay_clamped = bool(plan.delay_clamped) if sync_cfg else False
+        else:
+            sync_target = 'none'
+            sync_side = 'none'
+            sync_noop = False
+            delay_clamped = False
+        status = {
+            'cue_enabled': bool(cfg['cue_enabled']),
+            'sync_enabled': bool(cfg['sync_enabled']),
+            'sync_target': sync_target,
+            'sync_side': sync_side,
+            'sync_noop_no_cue': sync_noop,
+            'queued': 0,
+            'playing': 0,
+            'total_frames': 0,
+            'cancelled_queued': 0,
+            'cancelled_playing': 0,
+            'late_cues': 0,
+            'delay_clamped': delay_clamped,
+        }
+        return {key: status[key] for key in _SPEAKER_CUE_STATUS_FIELDS}
+
+    def _refresh_bt_stream_mode(self):
+        bridge = self._current_bridge()
+        uses_bt = self._uses_bt_bridge_for(None)
+        try:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                gen.uses_bt_bridge = bool(uses_bt)
+        except Exception:
+            pass
+        if not uses_bt:
+            # Raw BT fallback / physical USB: never inherit bridge stream
+            # modes (especially IDLE) from configuration alone.
+            self._bt_stream_mode = 'FULL'
+            return
+        if bridge is None:
+            if self._bt_stream_mode not in _AUDIO_MODES:
+                self._bt_stream_mode = 'IDLE'
+            return
+        try:
+            observation = _observe_public_bridge(
+                bridge, include_metrics=True)
+        except Exception:
+            return
+        if not isinstance(observation, dict):
+            return
+        metrics = observation.get('metrics')
+        mode = None
+        if isinstance(metrics, dict):
+            mode = metrics.get('stream_mode')
+        if mode is None:
+            mode = observation.get('stream_mode')
+        if isinstance(mode, str) and mode in _AUDIO_MODES:
+            self._bt_stream_mode = mode
 
     # ---------- device identity / capabilities (ADR-0012) ----------
     def _capabilities_switch_on(self):
@@ -930,22 +2064,804 @@ class Engine:
     def control_snapshot(self):
         return self.control_status()
 
-    def _sync_haptic_bus(self, *, force=False):
-        config = self.config
+    # ---------- P2-09 control task scheduler integration ----------
+    def _control_task_scheduler_matches(self, coordinator):
+        scheduler = self._control_task_scheduler
+        if scheduler is None or coordinator is None:
+            return False
+        scheduler_coordinator = getattr(scheduler, 'coordinator', _UNSET)
+        token = self._control_task_scheduler_coordinator
+        if token is coordinator or token is None:
+            return (scheduler_coordinator is _UNSET
+                    or scheduler_coordinator is coordinator)
+        return False
+
+    def _shutdown_control_task_scheduler_locked(self, errors=None):
+        scheduler = self._control_task_scheduler
+        self._control_task_scheduler = None
+        self._control_task_scheduler_coordinator = None
+        if scheduler is None:
+            return None
         try:
-            enabled = bool(config.sanitize(
-                'waveform_bus_enabled',
-                config.get('waveform_bus_enabled', False)))
-        except Exception:
-            enabled = False
-        if not enabled:
-            self._haptic_bus = None
-            self._haptic_bus_paused = False
+            shutdown = getattr(scheduler, 'shutdown', None)
+            if callable(shutdown):
+                shutdown()
+            else:
+                cancel_all = getattr(scheduler, 'cancel_all', None)
+                if callable(cancel_all):
+                    cancel_all()
+        except Exception as exc:
+            if errors is not None:
+                errors.append(
+                    f'control tasks: {type(exc).__name__}: {exc}')
+        return scheduler
+
+    def _reconcile_control_task_scheduler_locked(
+            self, *, create=False, coordinator=_UNSET):
+        mode = self._control_arbiter_mode()
+        if coordinator is _UNSET:
+            coordinator = (self._current_control_coordinator()
+                           if mode == 'enforce' else None)
+        if mode != 'enforce' or coordinator is None:
+            self._shutdown_control_task_scheduler_locked()
+            return None
+        scheduler = self._control_task_scheduler
+        if scheduler is not None:
+            if not self._control_task_scheduler_matches(coordinator):
+                self._shutdown_control_task_scheduler_locked()
+                scheduler = None
+        if scheduler is None and create:
+            try:
+                clock = getattr(self._routing, 'clock', None)
+                if not callable(clock):
+                    clock = time.monotonic
+                scheduler = control_tasks.ControlTaskScheduler(
+                    coordinator, clock=clock)
+            except Exception:
+                return None
+            self._control_task_scheduler = scheduler
+            self._control_task_scheduler_coordinator = coordinator
+        return scheduler
+
+    @staticmethod
+    def _control_task_start_result_dict(result):
+        as_dict = getattr(result, 'as_dict', None)
+        if callable(as_dict):
+            try:
+                data = as_dict()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                ok = bool(data.get('ok', getattr(result, 'ok', False)))
+                task_id = (data.get(
+                    'task_id', getattr(result, 'task_id', '')) or None)
+                error = (data.get(
+                    'error', data.get(
+                        'error_code', getattr(result, 'error_code', '')))
+                    or None)
+                message = (data.get(
+                    'message', data.get(
+                        'error_message',
+                        getattr(result, 'error_message', ''))) or '')
+                return {
+                    'ok': ok,
+                    'task_id': task_id,
+                    'error': error,
+                    'message': str(message),
+                }
+        ok = bool(getattr(result, 'ok', False))
+        task_id = getattr(result, 'task_id', '') or None
+        error = getattr(result, 'error_code', '') or None
+        message = getattr(result, 'error_message', '') or ''
+        return {
+            'ok': ok,
+            'task_id': task_id,
+            'error': error,
+            'message': str(message),
+        }
+
+    def control_task_start(self, spec):
+        """Start a scheduled control task on the current coordinator."""
+        task_id = None
+        if isinstance(spec, control_tasks.ControlTaskSpec):
+            task_id = spec.task_id
+        with self._control_task_lock:
+            mode = self._control_arbiter_mode()
+            if mode != 'enforce':
+                self._shutdown_control_task_scheduler_locked()
+                return {
+                    'ok': False,
+                    'task_id': task_id,
+                    'error': 'control_mode_not_enforce',
+                    'message': f'control arbiter mode is {mode!r}',
+                }
+            scheduler = self._reconcile_control_task_scheduler_locked(
+                create=True)
+            if scheduler is None:
+                return {
+                    'ok': False,
+                    'task_id': task_id,
+                    'error': 'control_task_unavailable',
+                    'message': 'control task scheduler unavailable',
+                }
+            try:
+                result = scheduler.start(spec)
+            except Exception as exc:
+                return {
+                    'ok': False,
+                    'task_id': task_id,
+                    'error': 'control_task_start_error',
+                    'message': control_sink.sanitize_error_message(
+                        str(exc)),
+                }
+        return self._control_task_start_result_dict(result)
+
+    def control_task_cancel(self, task_id):
+        """Cancel a task; its claim is released on the next host tick."""
+        with self._control_task_lock:
+            scheduler = self._reconcile_control_task_scheduler_locked(
+                create=False)
+            if scheduler is None:
+                return False
+            try:
+                cancel = getattr(scheduler, 'cancel', None)
+                if not callable(cancel):
+                    return False
+                return bool(cancel(task_id))
+            except Exception:
+                return False
+
+    def control_task_cancel_all(self):
+        """Release all scheduler-owned claims in LIFO order (idempotent)."""
+        with self._control_task_lock:
+            scheduler = self._reconcile_control_task_scheduler_locked(
+                create=False)
+            if scheduler is None:
+                return None
+            try:
+                cancel_all = getattr(scheduler, 'cancel_all', None)
+                if callable(cancel_all):
+                    cancel_all()
+                else:
+                    shutdown = getattr(scheduler, 'shutdown', None)
+                    if callable(shutdown):
+                        shutdown()
+            except Exception:
+                pass
+        return None
+
+    def control_task_status(self):
+        """Return the independent fixed-schema control-task status."""
+        with self._control_task_lock:
+            mode = self._control_arbiter_mode()
+            scheduler = self._reconcile_control_task_scheduler_locked(
+                create=False)
+            if scheduler is None:
+                return _default_control_task_status(mode)
+            try:
+                snapshot = scheduler.snapshot()
+            except Exception:
+                return _default_control_task_status(mode)
+            if not isinstance(snapshot, dict):
+                return _default_control_task_status(mode)
+            counters = {key: 0 for key in _CONTROL_TASK_COUNTER_KEYS}
+            raw_counters = snapshot.get('counters')
+            if isinstance(raw_counters, dict):
+                for key in _CONTROL_TASK_COUNTER_KEYS:
+                    try:
+                        counters[key] = int(
+                            raw_counters.get(key, 0) or 0)
+                    except Exception:
+                        counters[key] = 0
+            active = snapshot.get('active_tasks')
+            pending = snapshot.get('pending_release')
+            try:
+                error_count = int(snapshot.get('errors', 0) or 0)
+            except Exception:
+                error_count = 0
+            return {
+                'available': True,
+                'enabled': bool(snapshot.get('enabled', False)),
+                'mode': str(snapshot.get('mode', mode)),
+                'active_tasks': (list(active)
+                                 if isinstance(active, (list, tuple))
+                                 else []),
+                'pending_release': (list(pending)
+                                    if isinstance(pending, (list, tuple))
+                                    else []),
+                'errors': error_count,
+                'last_error_code': str(
+                    snapshot.get('last_error_code', '') or ''),
+                'counters': counters,
+            }
+
+    def _sync_haptic_bus(self, *, force=False):
+        cfg = self._waveform_config()
+        if not cfg['bus_enabled']:
+            if not force:
+                # Preserve the Wave3/startup sync contract: disabling the
+                # bus detaches the active generation references without
+                # touching resources that a retiring audio thread may still
+                # be draining.  The subsequent generation publish/teardown
+                # resets them once the old thread is retired.
+                with self._audio_io_lock:
+                    gen = self._current_generation_locked()
+                    old_bus = gen.haptic_bus
+                    old_player = gen.waveform_player
+                    old_library = gen.waveform_library
+                    if (old_bus is not None or old_player is not None
+                            or old_library is not None):
+                        self._pending_waveform_cleanup.append(
+                            (old_bus, old_player, old_library))
+                    gen.haptic_bus = None
+                    gen.waveform_player = None
+                    gen.waveform_player_attached = False
+                    gen.waveform_library = None
+                    gen.waveform_library_error = None
+                    gen.waveform_library_message = None
+                    gen.waveform_library_key = None
+                    self._haptic_bus = None
+                    self._waveform_player = None
+                    self._haptic_bus_paused = False
+                return
+            old_bus = old_player = old_library = None
+            acquired = self._acquire_process_cleanup(0.05)
+            try:
+                with self._audio_io_lock:
+                    gen = self._current_generation_locked()
+                    old_bus = gen.haptic_bus
+                    old_player = gen.waveform_player
+                    old_library = gen.waveform_library
+                    gen.haptic_bus = None
+                    gen.waveform_player = None
+                    gen.waveform_player_attached = False
+                    gen.waveform_library = None
+                    gen.waveform_library_error = None
+                    gen.waveform_library_message = None
+                    gen.waveform_library_key = None
+                    self._haptic_bus = None
+                    self._waveform_player = None
+                    self._haptic_bus_paused = False
+            finally:
+                self._release_process_lock_once(acquired)
+            if acquired:
+                self._release_waveform_resources(
+                    old_bus, old_player, old_library)
+                self._drain_pending_waveform_cleanup()
+            else:
+                with self._audio_io_lock:
+                    self._pending_waveform_cleanup.append(
+                        (old_bus, old_player, old_library))
             return
-        if force or getattr(self, '_haptic_bus', None) is None:
-            from .haptic_bus import HapticBus
-            self._haptic_bus = HapticBus()
-            self._haptic_bus_paused = False
+
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                gen_bus = gen.haptic_bus
+                gen_player = gen.waveform_player
+                gen_attached = gen.waveform_player_attached
+                active_bus = getattr(self, '_haptic_bus', None)
+
+            if force:
+                new_bus, new_player, new_attached = (
+                    self._build_waveform_generation_resources())
+                old_bus = old_player = old_library = None
+                acquired = self._acquire_process_cleanup(0.05)
+                try:
+                    with self._audio_io_lock:
+                        gen = self._current_generation_locked()
+                        old_bus = gen.haptic_bus
+                        old_player = gen.waveform_player
+                        old_library = gen.waveform_library
+                        gen.haptic_bus = new_bus
+                        gen.waveform_player = new_player
+                        gen.waveform_player_attached = new_attached
+                        gen.waveform_library = None
+                        gen.waveform_library_error = None
+                        gen.waveform_library_message = None
+                        gen.waveform_library_key = None
+                        self._haptic_bus = new_bus
+                        self._waveform_player = new_player
+                        self._haptic_bus_paused = False
+                finally:
+                    self._release_process_lock_once(acquired)
+                if acquired:
+                    self._release_waveform_resources(
+                        old_bus, old_player, old_library)
+                    self._drain_pending_waveform_cleanup()
+                else:
+                    with self._audio_io_lock:
+                        self._pending_waveform_cleanup.append(
+                            (old_bus, old_player, old_library))
+                return
+
+            if gen_bus is None:
+                new_bus, new_player, new_attached = (
+                    self._build_waveform_generation_resources())
+                assigned = False
+                with self._audio_io_lock:
+                    gen = self._current_generation_locked()
+                    if gen.haptic_bus is None:
+                        gen.haptic_bus = new_bus
+                        gen.waveform_player = new_player
+                        gen.waveform_player_attached = new_attached
+                        self._haptic_bus = new_bus
+                        self._waveform_player = new_player
+                        self._haptic_bus_paused = False
+                        assigned = True
+                if not assigned:
+                    self._release_waveform_resources(new_bus, new_player)
+                return
+
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                if gen.haptic_bus is not None:
+                    self._haptic_bus = gen.haptic_bus
+                if gen.waveform_player is not None:
+                    self._waveform_player = gen.waveform_player
+                if gen.waveform_player_attached:
+                    self._haptic_bus_paused = False
+
+            if cfg['waveform_enabled']:
+                if gen_player is None:
+                    from .waveform_player import WaveformPlayer
+                    max_voices = min(int(cfg['max_voices']), 8)
+                    new_player = WaveformPlayer(
+                        max_voices=max_voices, rate=48000)
+                    assigned = False
+                    with self._audio_io_lock:
+                        gen = self._current_generation_locked()
+                        bus = gen.haptic_bus
+                        if bus is not None and gen.waveform_player is None:
+                            if not self._bus_has_source(bus, new_player):
+                                add_source = getattr(
+                                    bus, 'add_source', None)
+                                if callable(add_source):
+                                    try:
+                                        add_source(new_player)
+                                    except Exception:
+                                        pass
+                            gen.waveform_player = new_player
+                            gen.waveform_player_attached = (
+                                self._bus_has_source(bus, new_player)
+                                if bus is not None else False)
+                            self._waveform_player = new_player
+                            assigned = True
+                    if not assigned:
+                        reset = getattr(new_player, 'reset', None)
+                        if callable(reset):
+                            try:
+                                reset()
+                            except Exception:
+                                pass
+                elif not gen_attached and gen_bus is not None:
+                    # Player exists on this generation but is not attached
+                    # (idempotent repair path).
+                    add_source = getattr(gen_bus, 'add_source', None)
+                    if callable(add_source) and not self._bus_has_source(
+                            gen_bus, gen_player):
+                        try:
+                            add_source(gen_player)
+                        except Exception:
+                            pass
+                    with self._audio_io_lock:
+                        gen = self._current_generation_locked()
+                        if gen.waveform_player is gen_player:
+                            gen.waveform_player_attached = (
+                                self._bus_has_source(gen_bus, gen_player))
+            else:
+                if gen_player is not None:
+                    old_player = None
+                    with self._audio_io_lock:
+                        gen = self._current_generation_locked()
+                        if gen.waveform_player is not None:
+                            old_player = gen.waveform_player
+                            bus = gen.haptic_bus
+                            if bus is not None:
+                                remove_source = getattr(
+                                    bus, 'remove_source', None)
+                                if callable(remove_source):
+                                    try:
+                                        remove_source(old_player)
+                                    except Exception:
+                                        pass
+                            gen.waveform_player = None
+                            gen.waveform_player_attached = False
+                            self._waveform_player = None
+                    if old_player is not None:
+                        reset = getattr(old_player, 'reset', None)
+                        if callable(reset):
+                            try:
+                                reset()
+                            except Exception:
+                                pass
+                elif gen_attached:
+                    with self._audio_io_lock:
+                        gen = self._current_generation_locked()
+                        gen.waveform_player_attached = False
+
+    # ---------- Wave4 waveform assets / player (control thread) --------
+    def _ensure_waveform_library_locked(self, cfg, *, force=False):
+        """Lazily construct/refresh the current generation asset library.
+
+        Must be called with ``_waveform_lock`` held.  File I/O and NumPy
+        decoding happen only here on the control thread; the audio thread
+        only ever sees immutable assets via the player queue.
+        """
+        from .haptic_assets import AssetError, HapticAssetLibrary
+        key = self._waveform_library_key(cfg)
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            lib = gen.waveform_library
+            lib_key = gen.waveform_library_key
+            lib_err = gen.waveform_library_error
+            lib_msg = gen.waveform_library_message
+        if not force and lib_key == key and (lib is not None or lib_err):
+            return lib, lib_err, lib_msg
+        old_lib = lib
+        if old_lib is not None:
+            try:
+                old_lib.close()
+            except Exception:
+                pass
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            if gen.waveform_library is old_lib:
+                gen.waveform_library = None
+                gen.waveform_library_error = None
+                gen.waveform_library_message = None
+                gen.waveform_library_key = None
+        new_lib = None
+        err = None
+        msg = None
+        assets_dir = cfg['assets_dir']
+        if not assets_dir:
+            err = 'asset_dir_missing'
+            msg = 'haptic_assets_dir is not configured'
+        else:
+            try:
+                new_lib = HapticAssetLibrary(
+                    assets_dir,
+                    max_file_bytes=cfg['max_file_bytes'],
+                    max_duration_s=cfg['max_duration_s'],
+                    cache_bytes=cfg['cache_bytes'],
+                    max_files=cfg['max_files'],
+                    default_seed=cfg['seed'])
+            except AssetError as exc:
+                err = exc.code
+                msg = exc.message
+            except ValueError as exc:
+                err = 'asset_dir_invalid'
+                msg = str(exc) or err
+            except Exception as exc:
+                err = 'asset_io_error'
+                msg = str(exc) or err
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            old_now = gen.waveform_library
+            gen.waveform_library = new_lib
+            gen.waveform_library_error = err
+            gen.waveform_library_message = msg if err else None
+            gen.waveform_library_key = key
+        if old_now is not None and old_now is not new_lib:
+            try:
+                old_now.close()
+            except Exception:
+                pass
+        return new_lib, err, (msg if err else None)
+
+    @staticmethod
+    def _waveform_error_result(code, message='', *, play_id=None):
+        code = str(code or 'waveform_error')
+        return {
+            'ok': False,
+            'play_id': play_id,
+            'error': code,
+            'message': str(message or code),
+        }
+
+    def waveform_status(self):
+        """Return the fixed-shape waveform/asset status snapshot."""
+        cfg = self._waveform_config()
+        enabled = bool(cfg['waveform_enabled'] and cfg['bus_enabled'])
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                bus = gen.haptic_bus
+                player = gen.waveform_player
+                attached_flag = gen.waveform_player_attached
+            player_attached = bool(
+                player is not None and bus is not None
+                and (attached_flag or self._bus_has_source(bus, player)))
+            assets_ok = False
+            asset_count = 0
+            library_error = None
+            if enabled:
+                lib, lib_err, _lib_msg = (
+                    self._ensure_waveform_library_locked(cfg))
+                if lib is not None and lib_err is None:
+                    try:
+                        assets = lib.list_assets()
+                        asset_count = len(assets)
+                        assets_ok = True
+                    except Exception:
+                        library_error = 'asset_io_error'
+                else:
+                    library_error = str(lib_err or 'asset_dir_missing')
+            player_status = _empty_waveform_player_status()
+            if enabled and player is not None:
+                try:
+                    raw_status = player.status()
+                    if isinstance(raw_status, dict):
+                        for key in _WAVEFORM_PLAYER_STATUS_KEYS:
+                            if key in raw_status:
+                                player_status[key] = raw_status[key]
+                except Exception:
+                    pass
+            result = {
+                'enabled': enabled,
+                'bus_enabled': bool(cfg['bus_enabled']),
+                'player_attached': player_attached,
+                'assets_dir': cfg['assets_dir'],
+                'assets_ok': assets_ok,
+                'asset_count': int(asset_count),
+                'library_error': library_error,
+                'player': player_status,
+            }
+            return {key: result[key] for key in _WAVEFORM_STATUS_FIELDS}
+
+    def waveform_play(self, request_or_asset_id, **kwargs):
+        """Resolve/decode an asset on the control thread and enqueue playback."""
+        cfg = self._waveform_config()
+        if not (cfg['waveform_enabled'] and cfg['bus_enabled']):
+            return self._waveform_error_result(
+                'asset_disabled', 'waveform playback is disabled')
+        try:
+            from .haptic_assets import AssetError
+            from .waveform_player import WaveformError, WaveformRequest
+        except Exception as exc:
+            return self._waveform_error_result('asset_disabled', str(exc))
+        try:
+            if isinstance(request_or_asset_id, WaveformRequest):
+                if kwargs:
+                    return self._waveform_error_result(
+                        'waveform_invalid_request',
+                        'keyword arguments are not accepted with WaveformRequest')
+                request = request_or_asset_id
+            else:
+                allowed = (
+                    'variant', 'loop', 'loop_start_frame', 'loop_end_frame',
+                    'intensity', 'pan', 'priority', 'fade_in_ms',
+                    'fade_out_ms', 'seed')
+                unexpected = [key for key in kwargs if key not in allowed]
+                if unexpected:
+                    return self._waveform_error_result(
+                        'waveform_invalid_request',
+                        f'unexpected keyword argument(s): {unexpected}')
+                request = WaveformRequest(
+                    asset_id=request_or_asset_id, **kwargs)
+        except WaveformError as exc:
+            return self._waveform_error_result(exc.code, exc.message)
+        except (TypeError, ValueError) as exc:
+            return self._waveform_error_result(
+                'waveform_invalid_request', str(exc))
+
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                player = gen.waveform_player
+                bus = gen.haptic_bus
+                attached = gen.waveform_player_attached
+            if player is None or bus is None:
+                return self._waveform_error_result(
+                    'asset_disabled', 'waveform player is not available')
+            if not (attached or self._bus_has_source(bus, player)):
+                return self._waveform_error_result(
+                    'asset_disabled', 'waveform player is not attached')
+            lib, lib_err, lib_msg = (
+                self._ensure_waveform_library_locked(cfg))
+            if lib is None or lib_err is not None:
+                return self._waveform_error_result(
+                    lib_err or 'asset_dir_missing',
+                    lib_msg or lib_err or 'asset directory unavailable')
+            try:
+                asset = lib.resolve(
+                    request.asset_id, variant=request.variant,
+                    seed=request.seed)
+            except AssetError as exc:
+                return self._waveform_error_result(exc.code, exc.message)
+            except Exception as exc:
+                return self._waveform_error_result(
+                    'asset_decode_failed', str(exc))
+            with self._audio_io_lock:
+                gen_now = self._current_generation_locked()
+                player_now = gen_now.waveform_player
+                bus_now = gen_now.haptic_bus
+                attached_now = gen_now.waveform_player_attached
+            if player_now is None or bus_now is None:
+                return self._waveform_error_result(
+                    'asset_disabled', 'waveform player is not available')
+            if not (attached_now or self._bus_has_source(bus_now, player_now)):
+                return self._waveform_error_result(
+                    'asset_disabled', 'waveform player is not attached')
+            try:
+                play_id = player_now.enqueue_start(asset, request)
+            except WaveformError as exc:
+                return self._waveform_error_result(exc.code, exc.message)
+            except Exception as exc:
+                return self._waveform_error_result(
+                    'waveform_invalid_request', str(exc))
+            return {
+                'ok': True,
+                'play_id': int(play_id),
+                'error': None,
+                'message': '',
+            }
+
+    def waveform_stop(self, play_id):
+        """Enqueue stop for one play_id owned by the current generation."""
+        cfg = self._waveform_config()
+        if not (cfg['waveform_enabled'] and cfg['bus_enabled']):
+            return self._waveform_error_result(
+                'asset_disabled', 'waveform playback is disabled')
+        try:
+            from .waveform_player import WaveformError
+        except Exception as exc:
+            return self._waveform_error_result('asset_disabled', str(exc))
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                player = gen.waveform_player
+                bus = gen.haptic_bus
+                attached = gen.waveform_player_attached
+            if player is None or bus is None or not (
+                    attached or self._bus_has_source(bus, player)):
+                return self._waveform_error_result(
+                    'asset_disabled', 'waveform player is not available')
+            try:
+                player.enqueue_stop(play_id)
+            except WaveformError as exc:
+                return self._waveform_error_result(exc.code, exc.message)
+            except Exception as exc:
+                return self._waveform_error_result(
+                    'waveform_invalid_request', str(exc))
+            return {
+                'ok': True,
+                'play_id': play_id,
+                'error': None,
+                'message': '',
+            }
+
+    def waveform_stop_all(self):
+        """Enqueue stop-all on the current generation's waveform player."""
+        cfg = self._waveform_config()
+        if not (cfg['waveform_enabled'] and cfg['bus_enabled']):
+            return self._waveform_error_result(
+                'asset_disabled', 'waveform playback is disabled')
+        try:
+            from .waveform_player import WaveformError
+        except Exception as exc:
+            return self._waveform_error_result('asset_disabled', str(exc))
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                player = gen.waveform_player
+                bus = gen.haptic_bus
+                attached = gen.waveform_player_attached
+            if player is None or bus is None or not (
+                    attached or self._bus_has_source(bus, player)):
+                return self._waveform_error_result(
+                    'asset_disabled', 'waveform player is not available')
+            try:
+                player.enqueue_stop_all()
+            except WaveformError as exc:
+                return self._waveform_error_result(exc.code, exc.message)
+            except Exception as exc:
+                return self._waveform_error_result(
+                    'waveform_invalid_request', str(exc))
+            return {
+                'ok': True,
+                'play_id': None,
+                'error': None,
+                'message': '',
+            }
+
+    def waveform_reload_assets(self):
+        """Re-read and validate the asset manifest/library."""
+        cfg = self._waveform_config()
+        if not (cfg['waveform_enabled'] and cfg['bus_enabled']):
+            return {'ok': False, 'error': 'asset_disabled', 'asset_count': 0}
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                player = gen.waveform_player
+                bus = gen.haptic_bus
+            if player is None or bus is None:
+                return {
+                    'ok': False, 'error': 'asset_disabled', 'asset_count': 0}
+            key = self._waveform_library_key(cfg)
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                lib = gen.waveform_library
+                lib_key = gen.waveform_library_key
+            if lib is not None and lib_key == key:
+                try:
+                    lib.refresh()
+                except Exception as exc:
+                    code = (getattr(exc, 'code', None)
+                            or 'asset_manifest_invalid')
+                    msg = (getattr(exc, 'message', None)
+                           or str(exc) or code)
+                    with self._audio_io_lock:
+                        gen = self._current_generation_locked()
+                        if gen.waveform_library is lib:
+                            gen.waveform_library_error = str(code)
+                            gen.waveform_library_message = str(msg)
+                    return {
+                        'ok': False,
+                        'error': str(code),
+                        'asset_count': 0,
+                    }
+                with self._audio_io_lock:
+                    gen = self._current_generation_locked()
+                    if gen.waveform_library is lib:
+                        gen.waveform_library_error = None
+                        gen.waveform_library_message = None
+                        gen.waveform_library_key = key
+                try:
+                    count = len(lib.list_assets())
+                except Exception:
+                    return {
+                        'ok': False,
+                        'error': 'asset_io_error',
+                        'asset_count': 0,
+                    }
+                return {'ok': True, 'error': None, 'asset_count': count}
+            lib, err, _msg = self._ensure_waveform_library_locked(
+                cfg, force=True)
+            if lib is None or err is not None:
+                return {
+                    'ok': False,
+                    'error': str(err or 'asset_dir_missing'),
+                    'asset_count': 0,
+                }
+            try:
+                count = len(lib.list_assets())
+            except Exception:
+                return {
+                    'ok': False,
+                    'error': 'asset_io_error',
+                    'asset_count': 0,
+                }
+            return {'ok': True, 'error': None, 'asset_count': count}
+
+    def waveform_list_assets(self):
+        """List manifest asset descriptions without reading/decoding WAVs."""
+        cfg = self._waveform_config()
+        if not (cfg['waveform_enabled'] and cfg['bus_enabled']):
+            return {
+                'ok': False, 'assets': [], 'error': 'asset_disabled'}
+        with self._waveform_lock:
+            with self._audio_io_lock:
+                gen = self._current_generation_locked()
+                player = gen.waveform_player
+                bus = gen.haptic_bus
+            if player is None or bus is None:
+                return {
+                    'ok': False, 'assets': [], 'error': 'asset_disabled'}
+            lib, err, _msg = self._ensure_waveform_library_locked(cfg)
+            if lib is None or err is not None:
+                return {
+                    'ok': False,
+                    'assets': [],
+                    'error': str(err or 'asset_dir_missing'),
+                }
+            try:
+                assets = lib.list_assets()
+            except Exception:
+                return {
+                    'ok': False, 'assets': [], 'error': 'asset_io_error'}
+            return {'ok': True, 'assets': assets, 'error': None}
 
     def _bridge_backend_options(self):
         config = self.config
@@ -1003,8 +2919,19 @@ class Engine:
             self.status['event_port'] = st.get('port') if ok else None
             self.status['event_error'] = None if ok else (st.get('error') or '事件服务启动失败')
             if ok:
+                with self._audio_io_lock:
+                    # Never leave a deferred entry pointing at the object about
+                    # to be installed as the current session mixer: purge it
+                    # before installing, so a later drain can neither clear it
+                    # (it is the current object) nor keep a stale entry.
+                    entries = getattr(self, '_deferred_mixer_cleanup', None)
+                    if entries:
+                        self._deferred_mixer_cleanup = [
+                            (entry_token, entry_mixer)
+                            for (entry_token, entry_mixer) in entries
+                            if entry_mixer is not mixer]
+                    self._haptic_mixer = mixer
                 self._event_inbox = inbox
-                self._haptic_mixer = mixer
                 self._event_server = server
             else:
                 try:
@@ -1025,15 +2952,31 @@ class Engine:
     def _stop_event_server(self):
         server, self._event_server = self._event_server, None
         self._event_inbox = None
-        mixer, self._haptic_mixer = self._haptic_mixer, None
+        # Detach and clear-or-defer the session mixer.  Lock order is still
+        # _audio_process_lock -> _audio_io_lock: acquire the process lock
+        # first (non-blocking); holding it proves no audio block is in flight,
+        # so an immediate clear can never race a block that still holds (or
+        # could later reach) the mixer.  When a block is in flight, detach the
+        # mixer under _audio_io_lock and register it in the deferred list,
+        # bound to the current generation token; the process-lock-guarded
+        # deferred drain clears it once no block can still use it.
+        acquired = self._acquire_process_cleanup(0.0)
+        mixer = None
+        try:
+            with self._audio_io_lock:
+                mixer, self._haptic_mixer = self._haptic_mixer, None
+                if mixer is not None and not acquired:
+                    self._enqueue_deferred_mixer_locked(mixer)
+            if mixer is not None and acquired:
+                try:
+                    mixer.clear()
+                except Exception:
+                    pass
+        finally:
+            self._release_process_lock_once(acquired)
         if server is not None:
             try:
                 server.stop()
-            except Exception:
-                pass
-        if mixer is not None:
-            try:
-                mixer.clear()
             except Exception:
                 pass
         self.status['event_port'] = None
@@ -1718,6 +3661,8 @@ class Engine:
             if b is not None:
                 if self._bridge is b:
                     self._bridge = None
+                    if not self._has_bt_bridge_for_mode():
+                        self._bt_stream_mode = 'FULL'
                 self._retain_bridge_for_cleanup_locked(b)
             self.status['bridge'] = 'off'
 
@@ -1956,6 +3901,7 @@ class Engine:
                             or time.monotonic() < self._bridge_retry_at):
                         return
                     self._bridge = b
+                    self._bt_stream_mode = 'IDLE'
                 started = b.start()
                 if started and self.running.is_set():
                     with self._bridge_cond:
@@ -2091,6 +4037,8 @@ class Engine:
                 time.sleep(1.0)
                 continue
             mode = self._control_arbiter_mode()
+            with self._control_task_lock:
+                self._shutdown_control_task_scheduler_locked()
             self._usb_control_coordinator = None
             self._usb_control_claim = None
             self._speaker_claim = None
@@ -2330,7 +4278,21 @@ class Engine:
             return False
         self._sync_haptic_bus(force=False)
         self._retire_audio_thread()
+        built_stage = None
+        built_lane = None
+        built_bus = None
+        built_player = None
+        built_attached = False
+        published = False
         try:
+            if (self._identity_collection_needed()
+                    and self._device_identity is None
+                    and dev is not None):
+                try:
+                    self._collect_device_snapshots(
+                        dev, getattr(self, 'link', None))
+                except Exception:
+                    self._clear_device_snapshots()
             from .audio import list_dualsense_cards
             from .audio_backend import select_backend
             tuning = self._audio_tuning()
@@ -2366,19 +4328,21 @@ class Engine:
                 except Exception:
                     sink = None
             out = backend.open_output(card, sink)
-            # Switching outputs bumps the generation before publishing the new
-            # stream: any in-flight block from the old audio thread observes a
-            # stale token and its write is discarded in _write_audio.  Known
-            # tradeoff: that old block still finishes state advancement under
-            # _audio_process_lock (clock/cursor stay in sync and advance once),
-            # so at most one block of events may be dropped across an audio
-            # reopen; events are never consumed twice.
-            with self._audio_io_lock:
-                self._audio_generation += 1
-                token = self._audio_generation
-                clock = self._sample_clock
-                mixer = self._haptic_mixer
-                self._out = out
+            built_stage, built_lane, plan, uses_bt, built_bus, built_player, \
+                built_attached = self._build_generation_resources(dev)
+            # Switching outputs publishes a fresh generation before the new
+            # stream starts: any in-flight block from the old audio thread
+            # observes a stale token and is discarded.  Known tradeoff: that
+            # old block still finishes state advancement under
+            # _audio_process_lock (clock/cursor stay in sync and advance
+            # once), so at most one block of events may be dropped across an
+            # audio reopen; events are never consumed twice.
+            token, _old_gen, clock, mixer = (
+                self._publish_audio_generation(
+                    built_stage, built_lane, plan, uses_bt, out,
+                    built_bus, built_player, built_attached))
+            published = True
+            self._bt_stream_mode = 'IDLE' if uses_bt else 'FULL'
             if not self.running.is_set():
                 raise RuntimeError('engine stopped while opening audio')
             self._sink = getattr(out, 'sink', None)
@@ -2419,6 +4383,19 @@ class Engine:
                 return False
             return True
         except Exception as exc:
+            if not published:
+                for obj in (built_lane, built_stage):
+                    if obj is None:
+                        continue
+                    clear = getattr(obj, 'clear_now', None)
+                    if callable(clear):
+                        try:
+                            clear()
+                        except Exception:
+                            pass
+                if built_bus is not None or built_player is not None:
+                    self._release_waveform_resources(
+                        built_bus, built_player)
             self.status['error'] = f'audio: {exc}'
             self.status['audio'] = False
             self.status['haptics'] = False
@@ -2764,15 +4741,55 @@ class Engine:
             except Exception:
                 pass
         self._reap_retiring_audio_threads(timeout=0.05)
-        # Detach only after the audio thread has been asked to stop and the
-        # audio I/O lock guarantees no in-flight read/write remains.  Closing
-        # external objects happens after releasing the lock so a slow close
-        # cannot stall the 10 ms audio loop or engine stop().
-        with self._audio_io_lock:
-            self._audio_generation += 1
-            with self._tap_lock:
-                tap, self._tap = self._tap, None
-            out, self._out = self._out, None
+        # Detach only after the audio thread has been asked to stop.  Cleanup
+        # follows the strict _audio_process_lock -> _audio_io_lock order; if
+        # an old audio thread is still stuck after the join timeout we never
+        # hold _audio_io_lock while waiting for the process lock (which could
+        # deadlock a thread waiting in _write_audio).
+        acquired = self._acquire_process_cleanup(0.05)
+        tap = out = None
+        old_bus = None
+        try:
+            with self._audio_io_lock:
+                self._audio_generation += 1
+                old_gen = getattr(self, '_audio_generation_state', None)
+                old_bus = getattr(old_gen, 'haptic_bus', None)
+                self._audio_generation_state = _AudioGeneration(
+                    self._audio_generation)
+                self._waveform_player = None
+                with self._tap_lock:
+                    tap, self._tap = self._tap, None
+                out, self._out = self._out, None
+                if old_gen is not None:
+                    self._enqueue_retired_generation_locked(old_gen)
+                old_mixer = getattr(self, '_haptic_mixer', None)
+                if old_mixer is not None and not acquired:
+                    # Timeout path: an in-flight block may still hold the
+                    # shared mixer.  Register the deferred clear inside this
+                    # _audio_io_lock critical section, bound to the now
+                    # retired generation; the process-lock-guarded drain only
+                    # clears it once it is no longer the current (shared)
+                    # mixer and no block can still use it.
+                    self._enqueue_deferred_mixer_locked(old_mixer)
+            if acquired:
+                self._clear_retired_generation_objects_locked()
+                self._drain_pending_waveform_cleanup()
+                self._clear_deferred_mixers_locked()
+                if old_mixer is not None:
+                    # Process lock held: no audio block is in flight, so the
+                    # retired mixer can no longer be reached by any block.
+                    try:
+                        old_mixer.clear()
+                    except Exception:
+                        pass
+            self._mark_compensation_inactive()
+            old_gen = None
+        finally:
+            self._release_process_lock_once(acquired)
+        if self._has_bt_bridge_for_mode():
+            self._bt_stream_mode = 'IDLE'
+        else:
+            self._bt_stream_mode = 'FULL'
         for closer in (tap, out):
             if closer is not None:
                 try:
@@ -2793,22 +4810,28 @@ class Engine:
         self._monitor_target = ''
         self._tap_channels = 2
         bus = getattr(self, '_haptic_bus', None)
-        if bus is not None:
-            try:
-                bus.reset(clear_sources=True)
-            except Exception:
-                pass
+        if bus is not None and bus is not old_bus:
+            if acquired:
+                try:
+                    bus.reset(clear_sources=True)
+                except Exception:
+                    pass
+            else:
+                with self._audio_io_lock:
+                    self._pending_waveform_cleanup.append(
+                        (bus, None, None))
         self._haptic_bus_paused = False
         self.status['audio'] = False
         self.status['haptics'] = False
         self.status['monitor'] = False
         self.status['monitor_error'] = None
         self.status['audio_backend'] = None
-        if self._haptic_mixer is not None:
-            try:
-                self._haptic_mixer.clear()
-            except Exception:
-                pass
+        # The session mixer itself was already detached/deferred above (bound
+        # to the retired generation): if the process lock was acquirable it
+        # was cleared while no block was in flight; otherwise it is in
+        # _deferred_mixer_cleanup and the process-lock-guarded drain clears it
+        # only once it is no longer the current mixer.  ``_stop_event_server``
+        # detaches it from the live session (and re-defers or clears it).
         if audio_thread is not None and _thread_alive(audio_thread):
             self._track_retiring_audio_thread(audio_thread)
         if getattr(self, '_audio_thread', None) is audio_thread:
@@ -3359,113 +5382,289 @@ class Engine:
             self._safe_mixer_cleanup(mixer)
             return wl, wr
 
+    def _pause_output_stage(self, stage, frames):
+        """Pause/clear an active stage while skipping stage.process."""
+        if stage is None:
+            return
+        pause = getattr(stage, 'pause_modes', None)
+        if callable(pause):
+            try:
+                pause()
+            except Exception:
+                pass
+        ring = getattr(stage, 'delay_ring', None)
+        if ring is None:
+            return
+        try:
+            frames = int(frames)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if frames <= 0:
+            return
+        module = getattr(type(ring), '__module__', '') or ''
+        if not module.endswith('speaker_sync'):
+            return
+        try:
+            zeros = np.zeros(frames, dtype=np.float32)
+            ring.process(zeros, zeros, 0)
+        except Exception:
+            pass
+
+    def _apply_output_stage(self, stage, wl, wr, start_sample, plan,
+                            bt_mode):
+        if stage is None:
+            return wl, wr
+        try:
+            enabled = bool(stage.enabled)
+        except Exception:
+            enabled = True
+        if not enabled:
+            return wl, wr
+        delay_frames = 0
+        delay_enabled = False
+        if plan is not None:
+            try:
+                delay_frames = int(plan.haptic_delay_frames)
+            except (TypeError, ValueError, OverflowError):
+                delay_frames = 0
+            delay_enabled = bool(
+                plan.sync_side == 'haptic'
+                and delay_frames > 0
+                and bt_mode in ('FULL', 'HAPTICS'))
+        processor = getattr(stage, 'process', None)
+        if not callable(processor):
+            return wl, wr
+        try:
+            result = processor(
+                wl, wr, int(start_sample),
+                delay_frames=delay_frames,
+                delay_enabled=delay_enabled)
+        except Exception:
+            return wl, wr
+        if isinstance(result, (tuple, list)) and len(result) == 2:
+            return result[0], result[1]
+        return wl, wr
+
+    def _record_stale_block(self, telemetry=None, tel_enabled=False):
+        self._stale_blocks += 1
+        self.status['stale_blocks'] = self._stale_blocks
+        if tel_enabled and telemetry is not None:
+            clock_stale = getattr(self, '_sample_clock', None)
+            sample_pos = (clock_stale.position
+                          if clock_stale is not None else 0)
+            telemetry.record_block(sample_pos, 0.0, stale=1)
+
+    def _generation_is_current(self, explicit_token):
+        if explicit_token is None:
+            return True
+        with self._audio_io_lock:
+            return explicit_token == self._audio_generation
+
     def _process_block(self, block, token=_UNSET, clock=_UNSET, mixer=_UNSET):
         telemetry = getattr(self, '_telemetry', None)
         tel_enabled = bool(
             telemetry is not None and getattr(telemetry, 'enabled', False))
         t0 = time.perf_counter() if tel_enabled else None
-        with self._audio_process_lock:
-            explicit_token = None if token is _UNSET else token
-            if explicit_token is not None:
+        try:
+            with self._audio_process_lock:
+                explicit_token = (None if token is _UNSET
+                                  else self._token_value(token))
                 with self._audio_io_lock:
-                    current_token = self._audio_generation
-                if explicit_token != current_token:
-                    # Stale audio generation: no state/clock/output changes.
-                    self._stale_blocks += 1
-                    self.status['stale_blocks'] = self._stale_blocks
-                    if tel_enabled:
-                        clock_stale = getattr(self, '_sample_clock', None)
-                        sample_pos = (clock_stale.position
-                                      if clock_stale is not None else 0)
-                        telemetry.record_block(
-                            sample_pos, 0.0, stale=1)
-                    return
-            clock_obj = (getattr(self, '_sample_clock', None)
-                         if clock is _UNSET else clock)
-            mixer_obj = (getattr(self, '_haptic_mixer', None)
-                         if mixer is _UNSET else mixer)
-            bus = getattr(self, '_haptic_bus', None)
-            advance_len = HOP
-            wl = wr = None
-            mixer_ms = None
-            if tel_enabled:
-                local = getattr(self, '_audio_local', None)
-                if local is not None:
-                    local.write_stale = False
-            try:
-                left = block[:, 0].astype(np.float64)
-                right = block[:, 1].astype(np.float64)
-                if (getattr(self, '_calibration_hold', False)
-                        or not self.config.get('haptics_enabled')):
-                    # Disabled/calibration hold: always emit silent HOP zeros.
-                    # The mixer is still invoked with enabled=False for its
-                    # cleanup side effects, but its returned audio must never
-                    # pollute the silent output or the planned sample advance.
-                    if bus is not None:
-                        bus.pause()
-                        self._haptic_bus_paused = True
-                    silent = np.zeros(HOP, np.float32)
-                    if tel_enabled:
-                        m0 = time.perf_counter()
-                        try:
-                            self._apply_mixer(
-                                mixer_obj, silent, silent.copy(), False)
-                        finally:
-                            mixer_ms = (time.perf_counter() - m0) * 1000.0
-                    else:
-                        self._apply_mixer(
-                            mixer_obj, silent, silent.copy(), False)
-                    wl = np.zeros(HOP, np.float32)
-                    wr = np.zeros(HOP, np.float32)
-                    advance_len = HOP
+                    if explicit_token is not None:
+                        current_token = self._audio_generation
+                        if explicit_token != current_token:
+                            # Stale audio generation: no state/clock/output
+                            # changes and no new-generation references
+                            # touched.
+                            self._record_stale_block(telemetry, tel_enabled)
+                            return
+                    generation = self._current_generation_locked()
+                    stage = generation.output_stage
+                    cue_lane = generation.cue_lane
+                    sync_plan = generation.sync_plan
+                    uses_bt_bridge = bool(generation.uses_bt_bridge)
+                    generation_bus = generation.haptic_bus
+                clock_obj = (getattr(self, '_sample_clock', None)
+                             if clock is _UNSET else clock)
+                mixer_obj = (getattr(self, '_haptic_mixer', None)
+                             if mixer is _UNSET else mixer)
+                active_bus = getattr(self, '_haptic_bus', None)
+                if generation_bus is not None:
+                    bus = (generation_bus
+                           if active_bus is generation_bus else None)
                 else:
-                    self._maybe_refresh_dsp_profile()
-                    wl, wr = self._engine.process(left, right)
-                    # Output length follows the actual DSP output samples (HOP
-                    # in production), never the arbitrary input block length.
-                    advance_len = len(wl)
-                    if tel_enabled:
-                        m0 = time.perf_counter()
-                        try:
+                    bus = active_bus
+                advance_len = HOP
+                wl = wr = None
+                mixer_ms = None
+                block_start = (int(clock_obj.position)
+                               if clock_obj is not None else 0)
+                # Only an actual bridge stream has non-FULL stream modes;
+                # raw BT fallback / physical USB always process as FULL.
+                bt_mode = (self._bt_stream_mode
+                           if uses_bt_bridge else 'FULL')
+                if tel_enabled:
+                    local = getattr(self, '_audio_local', None)
+                    if local is not None:
+                        local.write_stale = False
+                        local.cue_drain_ms = None
+                try:
+                    left = block[:, 0].astype(np.float64)
+                    right = block[:, 1].astype(np.float64)
+                    hold_disabled = (
+                        getattr(self, '_calibration_hold', False)
+                        or not self.config.get('haptics_enabled'))
+                    # A generation publish may have raced the state snapshot:
+                    # discard before touching shared bus/stage/mixer/cue state.
+                    if not self._generation_is_current(explicit_token):
+                        self._record_stale_block(
+                            telemetry, tel_enabled)
+                        return
+                    if hold_disabled:
+                        # Disabled/calibration hold: always emit silent HOP
+                        # zeros.  The mixer is still invoked with enabled=False
+                        # for its cleanup side effects, but its returned audio
+                        # must never pollute the silent output or the planned
+                        # sample advance.
+                        if bus is not None:
+                            bus.pause()
+                            self._haptic_bus_paused = True
+                        self._pause_output_stage(stage, HOP)
+                        silent = np.zeros(HOP, np.float32)
+                        # A generation publish can race this hold branch after
+                        # the earlier stale check: enabled=False drops the
+                        # queue and clears synth/timeline/duck of the shared
+                        # (session-wide) mixer, so a stale block must never
+                        # reach that call.  Re-validate under _audio_io_lock so
+                        # the check and the enabled=False call are atomic with
+                        # respect to generation publication; the post-call
+                        # check below is retained as a second line of defense.
+                        with self._audio_io_lock:
+                            if (explicit_token is not None
+                                    and explicit_token
+                                    != self._audio_generation):
+                                self._record_stale_block(
+                                    telemetry, tel_enabled)
+                                return
+                            if tel_enabled:
+                                m0 = time.perf_counter()
+                                try:
+                                    self._apply_mixer(
+                                        mixer_obj, silent, silent.copy(),
+                                        False)
+                                finally:
+                                    mixer_ms = (
+                                        (time.perf_counter() - m0) * 1000.0)
+                            else:
+                                self._apply_mixer(
+                                    mixer_obj, silent, silent.copy(), False)
+                        if not self._generation_is_current(explicit_token):
+                            self._record_stale_block(
+                                telemetry, tel_enabled)
+                            return
+                        wl = np.zeros(HOP, np.float32)
+                        wr = np.zeros(HOP, np.float32)
+                        advance_len = HOP
+                    else:
+                        self._maybe_refresh_dsp_profile()
+                        wl, wr = self._engine.process(left, right)
+                        # Final stale check after DSP and before any shared
+                        # mixer/player/stage/cue/clock advancement.
+                        if not self._generation_is_current(explicit_token):
+                            self._record_stale_block(
+                                telemetry, tel_enabled)
+                            return
+                        # Output length follows the actual DSP output samples
+                        # (HOP in production), never the arbitrary input block
+                        # length.
+                        advance_len = len(wl)
+                        if tel_enabled:
+                            m0 = time.perf_counter()
+                            try:
+                                wl, wr = self._apply_mixer(
+                                    mixer_obj, wl, wr, True)
+                            finally:
+                                mixer_ms = (
+                                    (time.perf_counter() - m0) * 1000.0)
+                        else:
                             wl, wr = self._apply_mixer(
                                 mixer_obj, wl, wr, True)
-                        finally:
-                            mixer_ms = (time.perf_counter() - m0) * 1000.0
+                        if not self._generation_is_current(explicit_token):
+                            self._record_stale_block(
+                                telemetry, tel_enabled)
+                            return
+                        if bus is not None:
+                            if (getattr(self, '_haptic_bus_paused', False)
+                                    or getattr(bus, 'paused', False) is True):
+                                bus.resume()
+                                self._haptic_bus_paused = False
+                            render_waveform = not self._sink_mute
+                            wl, wr = bus.render(
+                                wl, wr, block_start,
+                                render_waveform=render_waveform)
+                        advance_len = len(wl)
+                        if stage is not None:
+                            if self._sink_mute or bt_mode == 'IDLE':
+                                self._pause_output_stage(stage, advance_len)
+                            else:
+                                wl, wr = self._apply_output_stage(
+                                    stage, wl, wr, block_start, sync_plan,
+                                    bt_mode)
+                            advance_len = len(wl)
+                    if advance_len < 0:
+                        advance_len = 0
+                    if cue_lane is not None:
+                        speaker_on = bool(self.config.get('speaker_enabled'))
+                        cue_on = bool(self.config.get('speaker_cue_enabled'))
+                        playable = (
+                            not hold_disabled
+                            and not self._sink_mute
+                            and speaker_on
+                            and cue_on
+                            and (not uses_bt_bridge
+                                 or bt_mode == 'FULL'))
+                        cue_mode = 'active' if playable else 'paused'
+                        self._write_audio(
+                            wl, wr, token=explicit_token,
+                            start_sample=block_start, cue_mode=cue_mode)
                     else:
-                        wl, wr = self._apply_mixer(mixer_obj, wl, wr, True)
-                    if bus is not None:
-                        if (getattr(self, '_haptic_bus_paused', False)
-                                or getattr(bus, 'paused', False) is True):
-                            bus.resume()
-                            self._haptic_bus_paused = False
-                        start_sample = (clock_obj.position
-                                        if clock_obj is not None else 0)
-                        render_waveform = not self._sink_mute
-                        wl, wr = bus.render(
-                            wl, wr, start_sample,
-                            render_waveform=render_waveform)
-                    advance_len = len(wl)
-                if advance_len < 0:
-                    advance_len = 0
-                self._write_audio(wl, wr, token=explicit_token)
-            except BaseException:
-                # DSP/other failure cannot produce audio: clean up tolerantly,
-                # advance exactly once by the planned output length, re-raise.
-                self._safe_mixer_cleanup(mixer_obj)
-                try:
-                    if clock_obj is not None and advance_len > 0:
+                        self._write_audio(wl, wr, token=explicit_token)
+                except BaseException:
+                    # A stale old block must not clear the shared mixer or
+                    # advance the new generation's clock when its DSP fails.
+                    if not self._generation_is_current(explicit_token):
+                        self._record_stale_block(telemetry, tel_enabled)
+                        return
+                    # DSP/other failure cannot produce audio: clean up
+                    # tolerantly, advance exactly once by the planned output
+                    # length, re-raise.
+                    self._safe_mixer_cleanup(mixer_obj)
+                    try:
+                        if clock_obj is not None and advance_len > 0:
+                            clock_obj.advance(int(advance_len))
+                    except Exception:
+                        pass
+                    if tel_enabled:
+                        self._record_block_telemetry(
+                            telemetry, t0, clock_obj, mixer_ms)
+                    raise
+                if clock_obj is not None and advance_len > 0:
+                    if explicit_token is None:
                         clock_obj.advance(int(advance_len))
-                except Exception:
-                    pass
+                    else:
+                        # Keep token validation and clock advancement atomic
+                        # with respect to generation publication.
+                        with self._audio_io_lock:
+                            if explicit_token == self._audio_generation:
+                                clock_obj.advance(int(advance_len))
                 if tel_enabled:
                     self._record_block_telemetry(
                         telemetry, t0, clock_obj, mixer_ms)
-                raise
-            if clock_obj is not None and advance_len > 0:
-                clock_obj.advance(int(advance_len))
-            if tel_enabled:
-                self._record_block_telemetry(
-                    telemetry, t0, clock_obj, mixer_ms)
+        finally:
+            try:
+                self._drain_deferred_generation_cleanup(timeout=0.0)
+            except Exception:
+                pass
 
     def _record_block_telemetry(self, telemetry, t0, clock_obj, mixer_ms):
         total_ms = (time.perf_counter() - t0) * 1000.0
@@ -3490,7 +5689,8 @@ class Engine:
             stale=1 if write_stale else 0,
             dropped_events=0, inbox_due_rejected=0)
 
-    def _write_audio(self, wl, wr, token=None):
+    def _write_audio(self, wl, wr, token=None, *, start_sample=None,
+                     cue_mode=None):
         local = getattr(self, '_audio_local', None)
         telemetry = getattr(self, '_telemetry', None)
         tel_enabled = bool(
@@ -3498,13 +5698,18 @@ class Engine:
         if tel_enabled and local is None:
             local = threading.local()
             self._audio_local = local
+        if local is not None:
+            local.cue_drain_ms = None
         t0 = time.perf_counter() if tel_enabled else None
         try:
             stop_event = getattr(local, 'stop_event', None)
             write_error = None
             out = None
             with self._audio_io_lock:
-                if token is not None and token != self._audio_generation:
+                token_value = (None if token is None
+                               else self._token_value(token))
+                if (token_value is not None
+                        and token_value != self._audio_generation):
                     self._stale_blocks += 1
                     self.status['stale_blocks'] = self._stale_blocks
                     if local is not None:
@@ -3516,12 +5721,78 @@ class Engine:
                 if out is None:
                     return
                 n = len(wl)
-                # Speaker channels stay silent here: the pad speaker is fed only
-                # by the system output stream when the user selects the DualSense sink.
                 buf = np.zeros((n, 4), np.float32)
                 if not self._sink_mute:
                     buf[:, 2] = np.clip(wl, -1, 1)
                     buf[:, 3] = np.clip(wr, -1, 1)
+                if cue_mode is not None:
+                    valid_start = (
+                        isinstance(start_sample, (int, np.integer))
+                        and not isinstance(start_sample, (bool, np.bool_)))
+                    if cue_mode == 'active' and not valid_start:
+                        raise self._speaker_sync_error(
+                            'speaker_cue_invalid_render')
+                    gen = self._current_generation_locked()
+                    lane = gen.cue_lane
+                    if cue_mode == 'active':
+                        if lane is not None:
+                            start_int = int(start_sample)
+                            if (bool(getattr(lane, '_paused', False))
+                                    or bool(getattr(lane, 'paused', False))):
+                                setter = getattr(lane, 'set_enabled', None)
+                                if callable(setter):
+                                    try:
+                                        setter(True)
+                                    except Exception:
+                                        pass
+                            if n > 0:
+                                render = getattr(lane, 'render_at', None)
+                                cue_l = cue_r = None
+                                drain_t0 = (time.perf_counter()
+                                            if tel_enabled else None)
+                                if callable(render):
+                                    cue_l, cue_r = render(start_int, n)
+                                if tel_enabled and local is not None:
+                                    drain_ns = None
+                                    try:
+                                        drain_ns = lane.last_drain_ns
+                                    except Exception:
+                                        drain_ns = None
+                                    if (isinstance(drain_ns, (int, float))
+                                            and not isinstance(drain_ns, bool)
+                                            and np.isfinite(drain_ns)):
+                                        local.cue_drain_ms = max(
+                                            0.0, float(drain_ns) / 1e6)
+                                    elif drain_t0 is not None:
+                                        local.cue_drain_ms = max(
+                                            0.0,
+                                            (time.perf_counter() - drain_t0)
+                                            * 1000.0)
+                                if cue_l is not None and cue_r is not None:
+                                    cl = np.asarray(cue_l, dtype=np.float32)
+                                    cr = np.asarray(cue_r, dtype=np.float32)
+                                    if cl.shape[0] == n and cr.shape[0] == n:
+                                        buf[:, 0] += cl
+                                        buf[:, 1] += cr
+                                        np.clip(buf[:, 0], -1, 1,
+                                                out=buf[:, 0])
+                                        np.clip(buf[:, 1], -1, 1,
+                                                out=buf[:, 1])
+                    elif cue_mode == 'paused':
+                        if lane is not None:
+                            lane.pause_clear()
+                            if tel_enabled and local is not None:
+                                local.cue_drain_ms = 0.0
+                            module = getattr(
+                                type(lane), '__module__', '') or ''
+                            if module.endswith('speaker_sync') and n > 0:
+                                paused_start = (
+                                    int(start_sample)
+                                    if valid_start else 0)
+                                try:
+                                    lane.render_at(paused_start, n)
+                                except Exception:
+                                    pass
                 try:
                     out.write_floats(buf)
                 except Exception as exc:
@@ -3534,7 +5805,19 @@ class Engine:
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 if local is not None:
                     local.write_ms = elapsed
-                    local.cue_drain_ms = 0.0
+                    cue_value = getattr(local, 'cue_drain_ms', None)
+                    if cue_value is None:
+                        local.cue_drain_ms = 0.0
+                    else:
+                        try:
+                            cue_value = float(cue_value)
+                            if not np.isfinite(cue_value) or cue_value < 0.0:
+                                cue_value = 0.0
+                            if cue_value > elapsed:
+                                cue_value = elapsed
+                            local.cue_drain_ms = cue_value
+                        except (TypeError, ValueError, OverflowError):
+                            local.cue_drain_ms = 0.0
 
     # ---------- speaker / trigger cleanup ----------
     def _apply_triggers_off(self, link=None):
@@ -3577,38 +5860,49 @@ class Engine:
             errors.append(f'{label}: release failed{detail}')
 
     def _release_control_on_close(self):
-        errors = []
-        usb_coordinator = getattr(self, '_usb_control_coordinator', None)
-        self._release_coordinator_in_close(
-            usb_coordinator, 'usb control', errors)
-        bridge = self._current_bridge()
-        bridge_coordinator = None
-        if bridge is not None:
-            try:
-                bridge_coordinator = getattr(
-                    bridge, 'control_coordinator', None)
-            except Exception:
-                bridge_coordinator = None
-        if (bridge_coordinator is not None
-                and bridge_coordinator is not usb_coordinator):
+        with self._control_task_lock:
+            errors = []
+            self._shutdown_control_task_scheduler_locked(errors)
+            usb_coordinator = getattr(self, '_usb_control_coordinator', None)
             self._release_coordinator_in_close(
-                bridge_coordinator, 'bridge control', errors)
-        self._usb_control_coordinator = None
-        self._usb_control_claim = None
-        self._speaker_claim = None
-        self._speaker_claim_coordinator = None
-        self._usb_observed_app = {}
-        self._speaker_sig = None
-        if errors:
-            message = '; '.join(errors)
-            self.status['control_error'] = message
-            self._record_status_error(f'control: {message}')
+                usb_coordinator, 'usb control', errors)
+            bridge = self._current_bridge()
+            bridge_coordinator = None
+            if bridge is not None:
+                try:
+                    bridge_coordinator = getattr(
+                        bridge, 'control_coordinator', None)
+                except Exception:
+                    bridge_coordinator = None
+            if (bridge_coordinator is not None
+                    and bridge_coordinator is not usb_coordinator):
+                self._release_coordinator_in_close(
+                    bridge_coordinator, 'bridge control', errors)
+            self._usb_control_coordinator = None
+            self._usb_control_claim = None
+            self._speaker_claim = None
+            self._speaker_claim_coordinator = None
+            self._usb_observed_app = {}
+            self._speaker_sig = None
+            if errors:
+                message = '; '.join(errors)
+                self.status['control_error'] = message
+                self._record_status_error(f'control: {message}')
 
     def _close_link(self, link=None):
         if link is None:
             link = self.link
         if link is None:
+            if self._control_arbiter_mode() == 'enforce':
+                with self._control_task_lock:
+                    self._shutdown_control_task_scheduler_locked()
             self._clear_device_snapshots()
+            if self._has_bt_bridge_for_mode():
+                self._bt_stream_mode = 'IDLE'
+            try:
+                self._reconcile_actuator_compensation()
+            except Exception:
+                pass
             return
         # Cancel any in-progress calibration while the hidraw link is still
         # open so the controller can be reset out of calibration mode.
@@ -3620,6 +5914,9 @@ class Engine:
         if self._control_arbiter_mode() == 'enforce':
             self._release_control_on_close()
         else:
+            with self._control_task_lock:
+                if self._control_task_scheduler is not None:
+                    self._shutdown_control_task_scheduler_locked()
             try:
                 self._apply_triggers_off(link)
             except Exception:
@@ -3632,6 +5929,14 @@ class Engine:
         if self.link is link:
             self.link = None
             self._clear_device_snapshots()
+            if self._has_bt_bridge_for_mode():
+                self._bt_stream_mode = 'IDLE'
+            else:
+                self._bt_stream_mode = 'FULL'
+            try:
+                self._reconcile_actuator_compensation()
+            except Exception:
+                pass
         try:
             self._debug.clear_input()
         except Exception:
@@ -3745,36 +6050,55 @@ class Engine:
             if (stop_event is not None
                     and getattr(self, '_audio_thread', None) is not None):
                 stop_event.set()
-        with self._audio_io_lock:
-            if expected is not None and self._out is not expected:
-                return False
-            if error is not None:
-                self.status['error'] = str(error)
-            if expected is not None:
-                stop_event = getattr(self, '_audio_stop', None)
-                if (stop_event is not None
-                        and getattr(self, '_audio_thread', None) is not None):
-                    stop_event.set()
-            self._audio_generation += 1
-            out, self._out = self._out, None
-            with self._tap_lock:
-                tap, self._tap = self._tap, None
-            self._sink = None
-            self._using_pw = False
-            self._sink_vol = 1.0
-            self._sink_mute = False
-            self._haptic_comp = 1.0
-            self._expose_sink_status()
-            reset_needed = True
-            self._tap_channels = 2
-            self._default_sink = ''
-            self._capture_mode = ''
-            self._monitor_target = ''
-            self._audio_retry_at = time.monotonic() + 1.0
-            self.status['audio'] = False
-            self.status['haptics'] = False
-            self.status['monitor'] = False
-            self.status['monitor_error'] = None
+        acquired = self._acquire_process_cleanup(0.05)
+        try:
+            with self._audio_io_lock:
+                if expected is not None and self._out is not expected:
+                    return False
+                if error is not None:
+                    self.status['error'] = str(error)
+                if expected is not None:
+                    stop_event = getattr(self, '_audio_stop', None)
+                    if (stop_event is not None
+                            and getattr(self, '_audio_thread', None) is not None):
+                        stop_event.set()
+                self._audio_generation += 1
+                old_gen = getattr(self, '_audio_generation_state', None)
+                self._audio_generation_state = _AudioGeneration(
+                    self._audio_generation)
+                self._waveform_player = None
+                if old_gen is not None:
+                    self._enqueue_retired_generation_locked(old_gen)
+                out, self._out = self._out, None
+                with self._tap_lock:
+                    tap, self._tap = self._tap, None
+                self._sink = None
+                self._using_pw = False
+                self._sink_vol = 1.0
+                self._sink_mute = False
+                self._haptic_comp = 1.0
+                self._expose_sink_status()
+                reset_needed = True
+                self._tap_channels = 2
+                self._default_sink = ''
+                self._capture_mode = ''
+                self._monitor_target = ''
+                self._audio_retry_at = time.monotonic() + 1.0
+                self.status['audio'] = False
+                self.status['haptics'] = False
+                self.status['monitor'] = False
+                self.status['monitor_error'] = None
+            if acquired:
+                self._clear_retired_generation_objects_locked()
+                self._drain_pending_waveform_cleanup()
+                self._clear_deferred_mixers_locked()
+            self._mark_compensation_inactive()
+        finally:
+            self._release_process_lock_once(acquired)
+        if self._has_bt_bridge_for_mode():
+            self._bt_stream_mode = 'IDLE'
+        else:
+            self._bt_stream_mode = 'FULL'
         if reset_needed:
             # Reset shared routing state outside _audio_io_lock; the epoch
             # bump cancels any in-flight observe from overwriting these
@@ -3822,13 +6146,44 @@ class Engine:
         with self._audio_io_lock:
             return self._out is out
 
+    def _tick_control_tasks(self):
+        try:
+            with self._control_task_lock:
+                scheduler = self._reconcile_control_task_scheduler_locked(
+                    create=False)
+                if scheduler is None:
+                    return
+                try:
+                    scheduler.tick()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _tick(self):
         telemetry = getattr(self, '_telemetry', None)
         if telemetry is not None:
             telemetry.enabled = bool(
                 self.config.get('latency_telemetry_enabled', False))
-        if not self.running.is_set() or self.link is None:
+        if not self.running.is_set():
             return
+        if self.link is None:
+            try:
+                with self._control_task_lock:
+                    self._reconcile_control_task_scheduler_locked(
+                        create=False)
+            except Exception:
+                pass
+            if self._has_bt_bridge_for_mode():
+                self._bt_stream_mode = 'IDLE'
+            else:
+                self._bt_stream_mode = 'FULL'
+            try:
+                self._reconcile_actuator_compensation()
+            except Exception:
+                pass
+            return
+        self._refresh_bt_stream_mode()
         if self._out is None:
             self._discard_pending_events()
         if self.link.battery:
@@ -3851,3 +6206,8 @@ class Engine:
                 self._refresh_virtual_capabilities(dev)
         except Exception:
             pass
+        try:
+            self._reconcile_actuator_compensation()
+        except Exception:
+            pass
+        self._tick_control_tasks()

@@ -103,17 +103,27 @@ for arg in "$@"; do
 done
 if [ "$LIGHT_REQUEST" -eq 0 ]; then
     COMMAND=""
+    SUBCOMMAND=""
     for arg in "$@"; do
         case "$arg" in
             -*) ;;
             *)
-                COMMAND="$arg"
-                break
+                if [ -z "$COMMAND" ]; then
+                    COMMAND="$arg"
+                elif [ -z "$SUBCOMMAND" ]; then
+                    SUBCOMMAND="$arg"
+                fi
                 ;;
         esac
     done
     case "$COMMAND" in
         status) NEEDS_DEPS=1 ;;
+        waveform)
+            case "$SUBCOMMAND" in
+                play) NEEDS_DEPS=1 ;;
+                *) NEEDS_DEPS=0 ;;
+            esac
+            ;;
         *) NEEDS_DEPS=0 ;;
     esac
 fi

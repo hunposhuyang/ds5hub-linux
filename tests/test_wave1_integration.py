@@ -1178,12 +1178,15 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         self.assertEqual(eng.status['stale_blocks'], 1)
         self.assertEqual(snap['stale_blocks'], 1)
         self.assertEqual(snap['blocks'], 1)
-        self.assertEqual(snap['sample_pos'], HOP)
-        self.assertIsNotNone(snap['write_ms'])
+        # Stale detection now happens after DSP and before mixer/stage/write
+        # or SampleClock advancement, so neither clock nor write occurred.
+        self.assertEqual(snap['sample_pos'], 0)
+        self.assertEqual(eng._sample_clock.position, 0)
+        self.assertIsNone(snap['write_ms'])
         self.assertIsNotNone(snap['block_process_ms']['last'])
         haptics = eng.runtime_status().haptics()
         self.assertEqual(haptics['stale_blocks'], 1)
-        self.assertEqual(haptics['sample_pos'], HOP)
+        self.assertEqual(haptics['sample_pos'], 0)
         self.assertIsNone(out.buf)
 
         eng._engine = _FakeDsp()
