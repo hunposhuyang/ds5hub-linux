@@ -424,3 +424,30 @@ SpeakerCueLane/HapticDelayRing/真值表/时基，以及 `HapticOutputStage` 输
   `docs/adr/0015-quality-bt-downsampler-latency-telemetry-config.md`、
   `docs/adr/0018-actuator-response-calibration.md`
 - `docs/roadmap-issues.md`（P0-01、P1-05、P1-06、P1-08）
+
+## 实现状态（0.3.12，P0-01 HapticBus 离线部分）
+
+- **`ds5/haptic_bus.py`（新增）**：
+  - `WaveformSource` 协议与 `HapticBus`：240 帧逐帧 `m` 交叉淡化、raw
+    residual 状态机、全路径单次 limiter、safety tail、active↔inactive
+    连续性；短块（按帧累计）、高幅值、NaN/Inf/形状异常回退 bed；多 source
+    聚合、`pause`/`resume`、`reset(clear_sources)`；无源且尾部耗尽时原样
+    返回 bed（对象/逐样本/零拷贝）。
+  - `PcmStreamSource`：40 ms 预分配 ring、短锁仅保护指针/复制、溢出
+    drop-oldest、`finish`、partial 块线性 de-click ramp、underrun 计数。
+- **Engine 集成（`ds5/engine.py`）**：默认 `waveform_bus_enabled=False`
+  不创建/不调用 bus，逐样本与旧路径一致；启用时在 start 与音频重开按配置
+  创建，`_process_block` 在 DSP→mixer 之后、`_write_audio` 之前以块起始
+  `SampleClock.position` 调用 `bus.render`；`haptics_enabled=False`/校准
+  hold 时 `pause` 不消费 source；`_sink_mute` 以 `render_waveform=False`
+  不消费；默认关闭无额外开销。
+- **测试与范围**：新增 `tests/test_haptic_bus.py`、
+  `tests/test_haptic_bus_limiter_once.py`、
+  `tests/test_haptic_bus_ramp_short_blocks.py`、
+  `tests/test_haptic_bus_source_end.py` 与
+  `tests/test_wave3_engine_integration.py`（38 项）；默认关闭逐样本不变。
+  全量 unittest **2009 tests OK（skipped=5；本机 venv 复跑 skipped=13，
+  差异为 PyGObject/可选硬件 smoke 跳过）**，`git diff --check` 通过；原验收
+  checkbox 保持 `[ ]`。**P1-05 素材播放/`WaveformPlayer` 与 P1-08
+  扬声器 cue 仍 Wave4 未实现**；真机 USB/BT 实录、延迟与听感仍 pending。
+  本 ADR 状态保持 Proposed。

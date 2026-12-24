@@ -150,3 +150,6 @@
   `RuntimeStatus.telemetry()`）、静态预算（`ds5/latency_budget.py`）与
   `tools/latency_probe.py` 已交付并完成配置/引擎/桥接接线；真机 USB/BT 端到端
   p50/p95 目标仍 pending，不宣称数值达标。
+- **注记（0.3.12，P1-07）**：纯 PipeWire 采集策略/目标解析已离线落地
+  （见 [ADR-0017](0017-audio-capture-policy-pure-pipewire.md)），但真实
+  PipeWire 采集 target/4 声道与端到端延迟仍未实测，延迟目标保持 pending。

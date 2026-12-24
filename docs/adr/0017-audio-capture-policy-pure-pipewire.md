@@ -427,3 +427,73 @@
   `docs/adr/0015-quality-bt-downsampler-latency-telemetry-config.md`
 - `docs/roadmap-issues.md`（P1-07、P0-03）
 - 本机验证记录：PipeWire 1.6.12，`pw-dump`/`pw-cat` 2ch 只读验证（4ch pending）
+
+## 实现状态（0.3.12，P1-07 离线部分）
+
+- **策略/目标/计划（`ds5/audio_capture.py`，新增）**：
+  - `resolve_monitor_target(mode, tuning, *, engine_sink=None,
+    routing_default='', pw_default='')` 为唯一目标解析：优先级
+    `capture_sink > engine_sink > 模式默认`（pulse 用 routing default，
+    pipewire 用 `pw_default`）；pulse 循环去除所有尾随 `.monitor`（幂等、
+    唯一所有者），pipewire 节点名原样；`tuning=None` 安全，空/非法 target
+    返回 `''`。
+  - `resolve_capture_monitor_plan(target, *, sink_channels_fn=None)` 经
+    `audio.resolve_monitor_plan(target, target, fn)` 统一 `AudioError`：
+    空 target 沿用旧错误，防御性拒绝 `.monitor` 源，默认使用
+    `audio.pulse_sink_channels`，要求 `plan.target == target`；DualSense
+    <4 声道沿用拒绝 2 声道下混文案。
+  - `open_pulse_monitor_policy` / `open_pure_pipewire_monitor`：失败时
+    `close()`/清理后重抛，仅 `start()` 成功后设置 `capture_mode`/`target`；
+    DualSense 双声道、未知布局拒绝下混，非 DualSense 保持 2 声道，4 声道
+    固定 `FL,FR,RL,RR`；`monitor_plan_for_mode` / `capture_default_sink`
+    为 Engine open/refresh 共用 helper。
+- **纯 PipeWire 查询与 MonitorTap（`ds5/audio.py`）**：新增
+  `PwSinkLayout`、`pw_list_sinks`、`pw_default_sink`、`pw_sink_layout`、
+  `pw_sink_node_id`；`pw_default_sink` 解析 `pw-dump` WirePlumber metadata
+  `default.audio.sink`（值 `{"name": "<node-name>"}`），`pw_sink_layout`
+  读取 Audio/Sink 节点 `info.props` 的 `audio.channels`/`audio.position`。
+  `MonitorTap` 新增 `pure_pipewire` 分支：不追加 `.monitor`，`_spawn_pwcat`
+  追加 `-P stream.capture.sink=true` 并以节点名为 `--target`；旧非 pure
+  命令与旧默认 argv 逐字不变；latency/process 校验与 telemetry 钩子保持。
+- **后端分派与 probe（`ds5/audio_backend.py`、`ds5/audio_probe.py`）**：
+  `monitor_policy_capability` / `open_monitor_policy` 落地；`legacy` 完全
+  走旧 `open_monitor`；pulse/pipewire/auto 按策略分派，auto 仅一次跨模式
+  回退；`PipeWireBackend.sink_channels` 保持旧返回 2，policy pulse 与
+  refresh 统一使用 `audio.pulse_sink_channels`；`select_backend` 输出选择
+  不变。`audio_probe` 旧 `monitor` 键/值/文案不变，新增
+  `monitor_pipewire`（opt-in、真机 4 声道待验证文案）。
+- **MicBridge 采集策略（`ds5/mic.py`）**：新增
+  `capture_policy='legacy'|'auto'|'pulse'|'pipewire'` 与
+  `source_pipewire`；`legacy` 旧代码/旧守卫/旧 argv 逐字不变；`pipewire`
+  仅 `pw-cat` 且绕过 Pulse 输出 backend 的旧守卫；`pulse` 仅 `parec`；
+  `auto` 一次回退且 pwcat 优先 `source_pipewire`；默认 20/10 argv 不变，
+  默认 pwcat 无 `--latency`，仅非默认 latency 才在 `--target` 前插入。
+- **Engine 接线（`ds5/engine.py`）**：非 legacy `_try_open_monitor` /
+  `_refresh_tap_if_needed` 使用 policy capability/`open_monitor_policy`、
+  同一 target 表达式与已保存的实际 `_capture_mode`（auto 回退后为
+  pipewire），pulse plan/refresh 统一 `audio.pulse_sink_channels`，同步
+  `_monitor_target`/`_default_sink`/`_tap_channels`，连续 tick 不重开；
+  legacy 与旧 fake backend 完全保留旧分支。`_sync_mic` 按
+  legacy/pulse/pipewire/auto 解析源并构造 `MicBridge`（legacy 旧构造不变）。
+- **本机只读验证事实（PipeWire 1.6.12）**：`pw-dump` 实际 metadata
+  `default.audio.sink` 值为 `{"name": "<node-name>"}`，Audio/Sink 节点
+  `info.props` 含 `audio.channels`/`audio.position`（本机 2 声道为
+  `[ FL, FR ]`）；2 声道命令
+  `pw-cat --record --raw --format=f32 --rate=48000 --channels=2
+  --channel-map=FL,FR --latency=20ms -P stream.capture.sink=true
+  --target=<sink> -` 实测被接受并产出原始 f32 数据。记录见
+  `docs/spikes/p1-07-pipewire-capture.md`。**4 声道 DualSense sink、真实
+  端到端延迟、纯 ALSA/Pulse 真机回归与真实 `pw-dump` fixture 固化仍
+  pending**；按应用/Wine 插件仅研究记录，未实现，不纳入 0.4.0 功能完成。
+- **测试与默认**：新增 `tests/test_audio_capture_policy.py`、
+  `tests/test_pw_select_backend_policy.py`、`tests/test_pw_monitor.py`、
+  `tests/test_micbridge_pwcat_pulse_backend.py`、
+  `tests/test_monitor_target_default_priority.py`、
+  `tests/test_audio_capture_sink_override.py` 与
+  `tests/test_wave3_engine_integration.py`（38 项）；旧默认 argv/golden/
+  键集合/行为不变。全量 unittest **2009 tests OK（skipped=5；本机 venv
+  复跑 skipped=13，差异为 PyGObject/可选硬件 smoke 跳过）**，
+  `git diff --check` 通过。默认 `audio_capture_backend='legacy'`，关闭新
+  策略即回退旧路径。
+- 本 ADR 状态保持 Proposed（离线部分实现，不代表真机验收完成）；原验收
+  checkbox 保持 `[ ]`。

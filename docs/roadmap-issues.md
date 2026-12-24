@@ -54,19 +54,26 @@
 
 #### v0.4.0 状态
 
-- **离线部分（0.4.0 目标）**：按 ADR-0014 实现 `HapticBus`（位于
-  `_apply_mixer()` 之后、`_write_audio()` 之前），采用**两层优先级
-  `WaveformSource > legacy mixed bed`**；不重写 `HapticMixer`；包含单次
-  limiter + raw residual 状态机、240 帧精确淡入淡出、safety tail、高幅值/
-  短块/异常/pause/reset 契约、`PcmStreamSource` 有界 ring/短锁/partial
-  de-click；`WaveformPlayer`（P1-05）作为 `WaveformSource` 挂在 bus 上；
-  `tools/haptic_probe.py` 合成扫频/离线 fake sink 校验；离线 golden/单测与
-  baseline 新旧对比。**默认 `waveform_bus_enabled=False`、新路径默认关**，
-  不构造/不调用 bus，旧 DSP/事件输出与 v0.3.8 逐样本一致（原验收中的
-  v0.3.0 对比以当前 0.3.8 基线继续跟踪）。
+- **离线部分（0.3.12 Wave3 已实现，默认关）**：按 ADR-0014 落地
+  `ds5/haptic_bus.py`：`WaveformSource`、`HapticBus`（位于
+  `_apply_mixer()` 之后、`_write_audio()` 之前，两层优先级
+  **`WaveformSource > legacy mixed bed`**；不重写 `HapticMixer`；包含
+  240 帧逐帧 `m`、raw residual/单次 limiter/safety tail、active↔inactive
+  连续性、短块/高幅值/NaN 异常回退、多源、pause/resume/
+  `reset(clear_sources)`、无源原样返回 bed 零拷贝）与 `PcmStreamSource`
+  （40 ms ring/短锁/drop-oldest/finish/partial de-click ramp/underrun
+  计数）。Engine 在 start/音频重开按配置创建，`_process_block` 在
+  DSP→mixer 之后、`_write_audio` 前以块起始 `SampleClock.position` 调用
+  `bus.render`；禁用/校准 hold pause 与 `_sink_mute` `render_waveform=False`
+  不消费 source。**默认 `waveform_bus_enabled=False`**，不创建/不调用
+  bus，旧 DSP/事件输出与 v0.3.8 逐样本一致（原验收中的 v0.3.0 对比以
+  当前 0.3.8 基线继续跟踪）；`tests/test_haptic_bus*.py` 与
+  `tests/test_wave3_engine_integration.py`（38 项）覆盖。**P1-05 素材
+  播放/`WaveformPlayer` 与 P1-08 扬声器 cue 仍 Wave4 未实现**；
+  `tools/haptic_probe.py` 与离线 golden/baseline 对比随 Wave4 补齐。
 - **验收口径修订（v0.4.0）**：原验收第 1 条“真实素材经 USB 与 BT 正常输出”为
-  **真机 pending**；0.4.0 离线仅验证合成扫频/合成素材经 fake sink 与离线
-  probe 的输出路径，不宣称真机无爆音/丢帧。
+  **真机 pending**；0.4.0 离线仅以合成/fake source 单测验证 HapticBus 与
+  Engine 集成输出路径，不宣称真机无爆音/丢帧。
 - **真机 pending（不勾选原 checkbox）**：48 kHz 扫频与真实素材经 USB/BT 实录
   与听感、无爆音/丢帧、真实延迟；长跑/省电门控。
 - **延期项**：无（素材播放细节归 P1-05）。
@@ -185,7 +192,7 @@
 
 #### v0.4.0 状态
 
-- **离线部分（0.4.0 目标）**：
+- **离线部分（0.4.0；P0-04a 0.3.11、P0-04b 0.3.12 已实现）**：
   - **P0-04a（0.3.11 已实现，协议/时间线/inbox/能力协商）**：按 ADR-0016 落地
     `Event.due_sample=None` 尾部字段、旧 pickle 回落、wire 校验顺序
     `event→variant→intensity→pan→seq→due_sample` 且 `due_sample:null` 接受；
@@ -196,16 +203,28 @@
     clear cutoff、容量拒绝计数）；时钟原点四路径；`scheduler_enabled` 条件
     status 键；`RuntimeStatus.telemetry()` 拒绝/迟到计数。默认
     `event_scheduler_enabled=False`，旧形状/旧键保持。
-  - **P0-04b（尚未实现，归 Wave3）**：输出所有权/仲裁（ADR-0013）：逐字段
-    所有权矩阵、`ControlSink`（`claim/write/release/release_all/snapshot`）、
-    `control_arbiter_mode='off'|'observe'|'enforce'`（默认 `off`）；BT
-    `common47` base + `_control_overlay`/`_effective_common47()` 全路径；
-    `observe` 记录 app intent 与 host-side differing write（BT）、USB
-    advisory/kernel 不可观测；`enforce` 精确归因与只释放自有 claim；默认旧
-    trigger-off 保留；`LightState`/valid flags/`RELEASE_LEDS`；
-    `ControlTaskScheduler` 20 ms host tick；有界释放重试与快照 schema；无外部
-    wire。该输出仲裁/`ControlSink`/`observe`/`enforce` 部分在 0.3.11 尚未
-    实现，故 P0-04 仅部分完成。
+  - **P0-04b（0.3.12 Wave3 已实现，输出所有权/ControlSink）**：按
+    ADR-0013 落地 `ds5/control_sink.py`（`ControlClaim`/`TriggerPayload`
+    原始 11B/`LightState`/`ControlSink` ABC/Memory、Bt、Hidraw sink；
+    `ControlCoordinator` `off`/`observe`/`enforce`、重叠拒绝、token 不复用、
+    有界重试 `release_all(max_attempts=2, retry_delay_ms=5)`/
+    `release_pending`、固定快照 schema/冲突/失败脱敏、单侧 trigger
+    `effect_off`、LED 组 `RELEASE_LEDS` 0x08、speaker `base_seen` 恢复、
+    失败不污染）；`BridgeBackend` `control_arbiter_mode` 与
+    `control_write`/`_control_overlay`/`_effective_common47()` 全路径
+    （`on_hid_out` 即时 `0x31`、`stream_step`、fallback）；`observe`
+    记录 app intent 与 host-side differing write（BT，不宣称精确 kernel
+    归因）、USB `hidraw_advisory`/`kernel_observable=False`；`enforce`
+    精确归因、只释放自有 claim、`_apply_speaker` 经内部 speaker claim；
+    `stop_all`/`_close_link` 在 enforce 先释放且不发旧 trigger off，
+    off/observe 保持旧 mic off + 左右 trigger off；`_cleanup_done`/
+    `_finish_close` 后拒绝；`RuntimeStatus.telemetry()['control']` 与
+    `Engine.control_status()/control_snapshot()` 固定 schema（17/9/六视图/
+    `SCHEMA_VERSION=1` 不变）；默认 `control_arbiter_mode='off'` 零变化。
+    `tests/test_control_sink*.py`、`test_control_observe_bt_app_intent.py`、
+    `test_bridge_control_paths.py` 与 `test_wave3_engine_integration.py`
+    （38 项）覆盖。**P0-04 离线部分至此完成（P0-04a+P0-04b）**；P2-09
+    控制任务/灯效/扳机 raw payload 调度仍 Wave4 未实现。
 - **验收口径修订（v0.4.0）**：原“先旁路观测，再接管事件/DSP 混合，控制字段
   写入需显式启用”落为默认 `off`、`observe`/`enforce` 均 opt-in；0.4.0 默认
   行为仍不抢占内核/游戏控制字段，旧停止 trigger-off 保留；`observe` 对 BT
@@ -327,37 +346,52 @@
 
 #### v0.4.0 状态
 
-- **离线部分（0.4.0 目标）**：按 ADR-0017 实现 opt-in 采集策略：
-  - `ds5/audio_capture.py`（legacy/auto/pulse/pipewire；`AudioTuning`）；
-    `select_backend` 只负责输出 backend 不变；`AudioBackend.
-    monitor_policy_capability/open_monitor_policy`；legacy 旧 `open_monitor`
+- **离线部分（0.3.12 Wave3 已实现，opt-in）**：按 ADR-0017 落地
+  opt-in 采集策略：
+  - `ds5/audio_capture.py`（legacy/auto/pulse/pipewire；`AudioTuning`；
+    `resolve_monitor_target` 优先级 `capture_sink > engine_sink > 模式默认`，
+    pulse 循环去 `.monitor`、pipewire 原样；`resolve_capture_monitor_plan`
+    经 `audio.resolve_monitor_plan(target, target, fn)` 统一 `AudioError`、
+    默认 `audio.pulse_sink_channels`、拒绝 `.monitor`、`plan.target==target`；
+    `open_pulse_monitor_policy`/`open_pure_pipewire_monitor` 失败清理、仅成功
+    后设置 `capture_mode`/`target`，双声道/未知布局拒绝下混；
+    `monitor_plan_for_mode`/`capture_default_sink` helper）；
+  - `ds5/audio.py`：`PwSinkLayout`、`pw_list_sinks`/`pw_default_sink`/
+    `pw_sink_layout`/`pw_sink_node_id`（`pw-dump` metadata
+    `default.audio.sink`、Node `audio.channels`/`audio.position`）；
+    `MonitorTap` `pure_pipewire` 不追加 `.monitor`，`_spawn_pwcat` 加
+    `-P stream.capture.sink=true`，旧非 pure 命令/旧 argv 不变；
+  - `select_backend` 只负责输出 backend 不变；`AudioBackend`
+    `monitor_policy_capability`/`open_monitor_policy`；legacy 旧 `open_monitor`
     逐字不变（`PulseBackend` parec/`fallback=False`、`PipeWireBackend` 旧方法/
-    `sink_channels` 不变、`AlsaBackend` 旧错误）；
-  - 纯 PW `open_pure_pipewire_monitor`/`MonitorTap` `pure_pipewire`（node name
-    不追加 `.monitor`、argv 含 `-P stream.capture.sink=true`）；
-  - 唯一 `resolve_monitor_target`：优先级 `capture_sink > engine_sink > 模式
-    默认`（pulse routing default/pw pw_default），pulse 循环去 `.monitor` 后缀；
-    `resolve_capture_monitor_plan` 使用 `audio.resolve_monitor_plan(target,
-    target, fn)` 统一 `AudioError`，默认 `audio.pulse_sink_channels`；
+    `sink_channels` 仍返回 2、`AlsaBackend` 旧错误）；auto 仅一次跨模式回退；
   - Pulse open/refresh 统一 `audio.pulse_sink_channels`（不使用
-    `PipeWireBackend.sink_channels` 的 2）；Engine open/refresh 同 target/
-    capture_mode/channels 不反复重开；legacy 旧路由/argv 逐字不变；
+    `PipeWireBackend.sink_channels` 的 2）；Engine open/refresh 同一 target
+    表达式与已保存实际 `_capture_mode`（auto 回退后为 pipewire），连续 tick
+    不重开；legacy/旧 fake backend 完全旧分支；`_sync_mic` 按
+    legacy/pulse/pipewire/auto 解析源与 `MicBridge` policy；
   - `MicBridge` `capture_policy=legacy/auto/pulse/pipewire`、
-    `source_pipewire`、纯 PW 在 Pulse 输出 backend 下可达；
+    `source_pipewire`、pure PW 在 Pulse 输出 backend 下可达（绕过旧守卫）；
+    默认 20/10 argv 与默认 pwcat 无 `--latency` 不变；
   - `audio_probe` 新增 `monitor_pipewire`（旧 `monitor` 键/文案/值不变）；
-  - 本机 PipeWire 1.6.12 已记录 `pw-dump` metadata `default.audio.sink` 结构
-    （`{"name": ...}`）与 2ch `pw-cat` 命令只读验证（4ch pending）；
-  - 默认 `audio_capture_backend='legacy'`，旧路径逐字不变。
+  - 本机 PipeWire 1.6.12 只读验证 `pw-dump` metadata `default.audio.sink`
+    `{"name": "<node-name>"}`、Node `audio.channels`/`audio.position` 与
+    2ch `pw-cat ... -P stream.capture.sink=true --target=<sink> -` 接受并产出
+    原始数据；记录见 `docs/spikes/p1-07-pipewire-capture.md`（4ch/延迟/
+    ALSA-Pulse 回归/真实 fixture pending）；
+  - **默认 `audio_capture_backend='legacy'`**，旧路径逐字不变。
 - **验收口径修订（v0.4.0）**：原验收第 2 条“按应用/流采集可行性与 PoC 结论
-  成文”在 0.4.0 仅作为 **spike**（研究记录与 PoC 门禁，不纳入功能完成）；
-  纯 PW 为 opt-in，`legacy` 默认与旧路径不变；4 声道真实 DualSense 与端到端
-  延迟需真机。
+  成文”在 0.4.0 仅作为 **spike**（`docs/spikes/p1-07-pipewire-capture.md`
+  研究记录与 PoC 门禁，未实现按应用/Wine，不纳入功能完成）；纯 PW 为
+  opt-in，`legacy` 默认与旧路径不变；4 声道真实 DualSense 与端到端延迟需
+  真机。
 - **真机 pending（不勾选原 checkbox）**：真实 PipeWire 采集（含 DualSense 4ch
   sink、非 DualSense 2ch、layout 未知拒绝下混）、采集端到端延迟基线与评审
   目标、USB/BT 两条输出延迟、ALSA/纯 Pulse 回归、真实 `pw-dump` fixture
   跨版本、4ch `pw-cat` 接受性确认。
 - **延期项**：按应用/流采集（PipeWire 流元数据、Wine/Proton/插件层）仅
-  spike，不纳入 0.4.0 功能完成；未来 libpipewire 另立 ADR。
+  研究记录（`docs/spikes/p1-07-pipewire-capture.md`），未实现，可行性/权限/
+  兼容性 PoC 仍 pending，不纳入 0.4.0 功能完成；未来 libpipewire 另立 ADR。
 
 ### P1-08 · 扬声器 × 触觉同步
 

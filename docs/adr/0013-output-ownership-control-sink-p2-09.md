@@ -308,3 +308,49 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
 - `docs/adr/0003-output-arbitration.md`、`docs/adr/0005-bt-stream-pipeline-boundary.md`、
   `docs/adr/0006-runtime-status-projection.md`、`docs/adr/0012-v040-offline-acceptance-device-identity-capabilities.md`
 - `docs/roadmap-issues.md`（P0-04、P2-09）
+
+## 实现状态（0.3.12，P0-04b 离线部分）
+
+- **ControlSink 与协调器（`ds5/control_sink.py`，新增）**：
+  - `ControlClaim`、`TriggerPayload`（仅校验/透传原始 11 字节，不解释模式）、
+    `LightState`（`lightbar_rgb`/`led_brightness`/`player_leds`/
+    `lightbar_setup` + `MISSING`）、`ControlSink` ABC、`MemoryControlSink`/
+    `BtControlSink`/`HidrawControlSink`（USB
+    `observability='hidraw_advisory'`、`kernel_observable=False`）。
+  - `ControlCoordinator`：支持 `off`/`observe`/`enforce`；`claim` 重叠拒绝、
+    token 不复用、`write` 仅允许 claim 子集并校验 valid flags、失败不污染
+    overlay；`release` 触发单侧 `effect_off()`、LED 组释放
+    `VALID_FLAG1_RELEASE_LEDS`（0x08）、speaker 等字段按 `base_seen` 恢复；
+    有界重试
+    `release_all(max_attempts=2, retry_delay_ms=5)` / `release_pending`；
+    `snapshot()` 固定 schema（`mode`/`claims`/`foreign_write_conflicts`/
+    `pending_unreleased`/`release_failures`），失败信息截断/脱敏。
+- **BridgeBackend（`ds5/bridge.py`）**：`control_arbiter_mode`
+  `off`/`observe`/`enforce` 与 `configure_control_arbiter`；enforce 下
+  `control_write`/`_control_overlay`/`_effective_common47()` 覆盖
+  `on_hid_out` 即时 `0x31`、`stream_step` `prepare_write` 与 fallback 全路径；
+  observe 经 `note_app_control_write` + `_observe_lock` 记录 host-side
+  differing write（不宣称精确 kernel 归因）；`stop_all` 在 enforce 先
+  `release_all` 再清理并跳过旧左右 trigger off，off/observe 保持旧 mic off
+  + trigger off；`_cleanup_done`/`_finish_close` 后拒绝写入；`Bridge` 委托
+  `control_snapshot`/`control_status`/`note_app_control_write`；`observe()` 9
+  键与 `debug_metrics()` 17 键不变。
+- **Engine（`ds5/engine.py`）**：创建 Bridge 时传 `control_arbiter_mode`
+  （旧 fake 签名回退）；USB enforce 创建 `HidrawControlSink` coordinator；
+  observe 安装 `ObservedLink` 记录 intent 并原样转发（输出字节不变）；
+  enforce `_apply_speaker` 经内部 speaker claim；`_close_link` 在 enforce
+  `release_all` 且不发旧 trigger off，off/observe 旧行为逐字保持；新增
+  `control_status()`/`control_snapshot()`；`RuntimeStatus.telemetry()['control']`
+  提供固定默认 schema 并保留未知键（17/9/六视图/`SCHEMA_VERSION=1` 不变）；
+  默认 `control_arbiter_mode='off'` 零变化。
+- **测试与范围**：新增 `tests/test_control_sink.py`、
+  `tests/test_control_sink_lifecycle.py`、
+  `tests/test_control_observe_bt_app_intent.py`、
+  `tests/test_bridge_control_paths.py`、`tests/test_wave3_engine_integration.py`
+  （38 项）与 `tests/test_runtime_status.py` 控制快照用例；旧默认路径/旧
+  golden/键集合不变。全量 unittest **2009 tests OK（skipped=5；本机 venv
+  复跑 skipped=13，差异为 PyGObject/可选硬件 smoke 跳过）**，
+  `git diff --check` 通过。**P0-04 离线部分至此完成（P0-04a + P0-04b）**；真机
+  并发/内核 FF/灯效/扳机共存仍 pending；P2-09 控制任务/灯效/扳机 raw payload
+  调度仍 Wave4 未实现。本 ADR 状态保持 Proposed，原验收 checkbox 保持
+  `[ ]`。

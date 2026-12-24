@@ -31,6 +31,8 @@ docs/*
 !docs/adr/**
 !docs/agents/
 !docs/agents/**
+!docs/spikes/
+!docs/spikes/**
 !docs/roadmap-issues.md
 
 # Local tool state and secrets
