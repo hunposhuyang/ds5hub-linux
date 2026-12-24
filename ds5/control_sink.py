@@ -1159,6 +1159,19 @@ class ControlCoordinator:
             raise ValueError('control claim is not active')
         return active
 
+    def claim_active(self, claim: ControlClaim) -> bool:
+        """Return whether *claim* is still held by this coordinator.
+
+        Read-only helper for schedulers that need to distinguish a live claim
+        from one released externally (for example by ``Bridge.stop_all()``).
+        It does not mutate claims, failures or snapshot state.
+        """
+        if not isinstance(claim, ControlClaim):
+            return False
+        with self._lock:
+            active = self._claims.get(claim.token)
+            return active is not None and active == claim
+
     def write(self, claim: ControlClaim, values, valid_flags=None) -> bool:
         with self._lock:
             active = self._require_active_locked(claim)
