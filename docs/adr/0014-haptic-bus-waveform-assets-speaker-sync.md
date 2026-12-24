@@ -451,3 +451,224 @@ SpeakerCueLane/HapticDelayRing/真值表/时基，以及 `HapticOutputStage` 输
   checkbox 保持 `[ ]`。**P1-05 素材播放/`WaveformPlayer` 与 P1-08
   扬声器 cue 仍 Wave4 未实现**；真机 USB/BT 实录、延迟与听感仍 pending。
   本 ADR 状态保持 Proposed。
+
+## 实现状态（0.3.13，P1-05/P1-06/P1-08 离线部分）
+
+- **实际新增文件**：
+  - 核心模块：`ds5/wav_asset.py`、`ds5/haptic_assets.py`、
+    `ds5/waveform_player.py`、`ds5/speaker_sync.py`、
+    `ds5/haptic_output_stage.py`、`ds5/actuator_compensation.py`、
+    `ds5/actuator_profiles.py`、`ds5/control_tasks.py`。
+  - 工具：`tools/haptic_probe.py`、`tools/fit_actuator_model.py`。
+  - 测试：新增 `tests/test_wav_asset.py`、`tests/test_haptic_assets.py`、
+    `tests/test_waveform_player.py`、`tests/test_waveform_cli.py`、
+    `tests/test_waveform_engine_integration.py`、
+    `tests/test_speaker_sync.py`、`tests/test_speaker_cue_lane.py`、
+    `tests/test_haptic_delay_ring.py`、`tests/test_haptic_output_stage.py`、
+    `tests/test_actuator_compensation.py`、`tests/test_actuator_profiles.py`、
+    `tests/test_fit_actuator_model.py`、`tests/test_haptic_probe.py`、
+    `tests/test_control_tasks.py`、
+    `tests/test_wave4_control_engine_integration.py`、
+    `tests/test_wave4_output_stage_integration.py`、
+    `tests/test_wave4_speaker_engine_integration.py`、
+    `tests/test_worst_case_perf.py`；扩展 `tests/test_baseline_measure.py`、
+    `tests/test_ui_logic.py`、`tests/test_engine_events.py`、
+    `tests/test_wave1_integration.py`。
+
+- **manifest 与素材路径安全（冻结）**：
+  - `manifest.json` 必须存在；不做无 manifest 的目录扫描（仅有 WAV 无
+    manifest → `asset_manifest_missing`）。
+  - schema 固定为 `1`，≤64 KiB（65536 B）；固定结构
+    `{schema:1, assets:[{id, variants:[{name, file}]}]}`，顶层/asset/variant
+    键集合精确匹配；未知 key、重复 JSON key、NaN/Inf、重复 asset id/变体名、
+    空 variants、缺少 `default` 变体、绝对/空段/`.`/`..`/控制字符/超长/过深
+    路径一律拒绝。
+  - 缺失/损坏/非法路径/未知 key/重复/超限对**整库 fail-closed**（清空状态与
+    缓存并抛 `asset_*` 错误）；`refresh()` 失败同样清空。
+  - 根目录 `realpath`，`O_DIRECTORY|O_NOFOLLOW` 打开并 `fstat` 校验目录、
+    owner=euid、无 group/other 写权限；中间目录同样校验；文件相对 root dirfd
+    打开（`O_NOFOLLOW`），`fstat` 校验 regular/owner/无 group/other 写权限，
+    读取受 `max_file_bytes` 有界限制并检测读中大小变化；符号链接/TOCTOU/
+    权限不符拒绝。
+  - 解码缓存按解码 float32 字节有界 LRU，淘汰不影响已持有 `WaveformAsset`
+    引用；模块导入与 `list_assets()` 不导入 NumPy。
+
+- **严格 WAV 解析（`ds5/wav_asset.py`，冻结）**：仅标准库（不导入
+  NumPy）；仅 PCM16/24/32 与 IEEE float32、48 kHz stereo（fit 可显式
+  mono）；EXTENSIBLE 校验 GUID/valid bits/channel mask；拒绝
+  truncated/chunk 越界/奇数 pad 错误/重复 fmt 或 data/尾随数据/未知格式，
+  未知 chunk 安全跳过；24-bit 符号扩展正确；float 非有限或 `abs(x)>1.0`
+  拒绝；稳定 `asset_*` 错误码。
+
+- **WaveformPlayer（冻结）**：
+  - 本地游标只在 `render_at(start_sample, n)` 实际调用时推进；`start_sample`
+    不用于对时。HapticBus `pause`、Engine disabled/校准 hold、`_sink_mute`
+    （`render_waveform=False`）不调用 source，播放位置与循环相位冻结，恢复
+    不跳帧。
+  - 请求字段/校验：`asset_id` 非空；`variant ∈ default|random|auto`；
+    `loop` bool；`loop_start_frame/loop_end_frame` 非负 int，loop 时
+    `0 ≤ start < end ≤ frames` 且长度 ≥480 帧；`intensity 0..1`、
+    `pan -1..1`、`priority int 0..10`、`fade_in_ms/fade_out_ms 0..1000`、
+    `seed None 或 0..2^32-1`；asset 1-D 等长、有限、`[-1,1]`、48 kHz、
+    frames>0 且 asset_id 一致；稳定错误码 `waveform_invalid_request`/
+    `waveform_invalid_asset`/`waveform_queue_full`。
+  - 变体确定性：`sha256(f"{effective_seed}:{asset_id}")` 取大端整数对按
+    字典序排序的变体名取模；`effective_seed = seed if seed is not None else
+    default_seed`；`default` 选 default，`auto` 单变体直选否则同 random。
+  - forward loop 接缝 240 帧（5 ms）线性交叉淡化 loop 尾与头；首次回绕后
+    有效周期 `L - 240`，游标从 `loop_start + 240` 继续；短块/多回绕与块
+    大小无关。
+  - priority 抢占严格高于当前最低优先级才发生，同优先级不抢；最低优先级中
+    取最旧；8 voice 硬上限（配置 `min(cfg, 8)`）+ 4 个抢占/淡出 tail；
+    每块 start cap 2（独立于事件 cap）与 drain cap 8；命令队列 64 满返回
+    `waveform_queue_full` 且不淘汰已排队命令；stop/stop_all 走淡出 tail；
+    tail 超限丢最旧并计数；play_id 单调递增、reset 不复用。
+  - raised-cosine fade-in/out、balance-law pan（同 `event_synth`）、线性
+    intensity；自然结束 5 ms de-click（`fade_out=0` 仍保底）。
+  - 音频线程稳态零分配：预分配 float64 scratch/累加器/flag 与 float32 输出池
+    （引用计数复用，调用方持有时不覆盖）；float64 混音后与 float32 窄化后均
+    校验有限性与安全幅值（`MAX_SAFE_OUTPUT=64`），非有限/越界计 `errors`、
+    清空 voices/tails 并返回 `None`。
+
+- **CLI/UI（冻结）**：
+  - `ds5ctl waveform list`：离线读取/校验 manifest 并列出 asset，不导入
+    NumPy 或 Engine；仅需 `haptic_waveform_enabled=True` 与
+    `haptic_assets_dir`（不要求 bus）；错误 JSON 使用
+    `asset_disabled`/`asset_dir_missing`/`asset_manifest_*` 等稳定码。
+  - `ds5ctl waveform play`：前台临时 Engine，只读取配置，**不临时覆盖**任何
+    开关；必须配置已启用 `haptic_waveform_enabled=True` 且
+    `waveform_bus_enabled=True`，否则不构造 Engine 返回 `asset_disabled`；
+    等待 ready 后播放 `--duration-ms`（默认 3000），Ctrl-C 仍执行
+    stop_all，并在成功/失败路径都 stop/close 清理。
+  - `ds5ctl waveform stop|status`：0.4.0 无守护进程/本地 IPC，不能控制或查询
+    其他进程，返回 `waveform_cli_no_daemon` JSON + 退出码 2；跨进程控制
+    延期（使用 UI 或前台 `waveform play --duration-ms`）。
+  - `ds5ctl` 包装：waveform 子命令中仅 `waveform play` 需要依赖（顶层
+    `status` 仍按既有规则需要依赖）；`waveform list`/`stop`/`status` 不要求
+    numpy/scipy。
+  - UI：仅当 `waveform_status()['enabled']` 时在第二组“声音触觉体验”内条件
+    创建“素材试听”行（下拉/播放/停止，只调 Engine
+    `waveform_list_assets/waveform_play/waveform_stop_all/waveform_status`）；
+    不新增顶层分组（仍 4 组），禁用时不创建该行。
+  - `tools/haptic_probe.py`：`--generate sweep|pulse` 生成确定性 48k stereo
+    PCM16 合成 WAV（20–1000/1500 Hz，线性/对数，无版权）；`--offline` 经
+    严格解析 + HapticBus/WaveformPlayer 输出确定性 JSON；离线输入使用
+    `O_NOFOLLOW|O_NONBLOCK` 单次打开、fstat regular、≤64 MiB 有界读、
+    ≤30 s/帧数上限、尾部渲染块/帧硬上限与读中变化检测；退出码 0/2/3/4。
+
+- **SpeakerCueLane/DelayRing/真值表（冻结）**：
+  - `DelayRing` 固定最大 200 ms（9600 帧@48k），仅正向延迟；负延迟
+    `speaker_cue_invalid_delay`，超界 clamp 并计 `delay_clamped`；`pause()`
+    5 ms fade-out 后清 ring，`clear_now()` 立即清，`reset()` 同时清 clamp
+    计数；`HapticDelayRing` 为同实现子类。
+  - `SpeakerCueLane` 有界：单条 ≤2 s（96000 帧）、总容量 480000 帧、命令
+    队列 64、块首 drain ≤4、gain 0..4；支持 int16（/32768）与有限
+    float32/64；错误码 `speaker_cue_too_long`/`speaker_cue_memory_full`/
+    `speaker_cue_queue_full`/`speaker_cue_invalid_*`/
+    `speaker_cue_non_finite`/`speaker_cue_disabled`。
+  - `speaker_cue_status()` 固定 12 字段：`cue_enabled, sync_enabled,
+    sync_target, sync_side, sync_noop_no_cue, queued, playing, total_frames,
+    cancelled_queued, cancelled_playing, late_cues, delay_clamped`。
+  - token 从 1 递增永不复用；cancel 非阻塞：staged/queued 直接移除并计
+    `cancelled_queued`（无 fade），playing 5 ms fade-out 后移除并计
+    `cancelled_playing`，重复/未知返回 False；`clear_now()` 立即清并 bump
+    generation，`reset()` 额外清累计计数器但保留 token；`pause_clear()`
+    5 ms fade-out 后清队列/状态，恢复/`set_enabled(True)` 5 ms fade-in 并
+    丢弃已过期（`resolved_start < start_sample`）cue 计 `late_cues`。
+  - 渲染提交前二次校验 generation：`clear_now()` 与 `render_at`（含 paused
+    路径）竞争时丢弃旧快照并把输出置零，不写回已清空的 lane；渲染期间不持
+    锁混音（短锁只做 drain/snapshot/commit）。
+  - 目标侧/手动覆盖/auto/clamp：`speaker_sync_enabled=False` 时不施加延迟并
+    忽略 delay（target/transport/lookahead 仍校验）；`target=haptic` 固定
+    延迟触觉；`target=speaker` 有 cue 时延迟 cue，无 cue 时
+    `sync_side='none'`、`sync_noop_no_cue=True`；`target=auto`：USB 有 cue
+    选 speaker、无 cue 选 haptic（差 0）；BT 以 `speaker_ms = lookahead +
+    10.667 ms 节拍` 与 `haptic_ms = quality 群延迟 5.323 ms`（legacy 未知
+    按 0 并 warning）比较，延迟较快侧（speaker 慢→延迟 haptic；haptic 慢→
+    延迟 speaker；相等时有 cue 选 speaker 否则 haptic）；手动
+    `speaker_cue_delay_ms>0` 覆盖 auto 差值；超过 200 ms clamp 并计
+    `delay_clamped`，帧数 `round(ms*48)` 上限 9600。Engine 当前以
+    `opus_lookahead_ms=0.0, libopus_available=False` 调用离线解析
+    （45k/Opus 校准 pending）。
+  - 真值表保持第 5 节四组合；`sync_side`/`sync_noop_no_cue` 由
+    `resolve_sync_plan()` 固定。
+  - 45k/Opus 离线 `speaker_timebase()`：48 kHz 输入 / 45 kHz reservoir /
+    480 帧包 10.667 ms 节拍 / 标称 48 kHz 480 样本 10 ms / Opus 包率 /
+    `opus_lookahead_ms`（可选、有限 0..1000 ms）/ quality 群延迟 5.323 ms
+    （legacy 延迟未知 None）；`measured=False`、`pending_hardware=True`；
+    `SpeakerReservoir`/Opus 编码路径未修改。
+  - BT 模式缓存规则：USB/无活跃 bridge 固定 `FULL`（不继承配置或残留
+    bridge 模式）；BT bridge 初始/断连/音频重开为 `IDLE`；
+    `_refresh_bt_stream_mode()` 从活跃 bridge `observe()` 的
+    `metrics.stream_mode` 更新，缺失/非法值/observe 异常保留上次有效值；
+    仅 generation `uses_bt_bridge=True` 时使用 `FULL/HAPTICS/IDLE`，否则按
+    `FULL` 处理。只有实际活动 bridge（物理 USB 优先、raw BT 需 live bridge、
+    virtual USB 走 bridge）参与。
+
+- **输出 stage 固定顺序与生命周期（冻结）**：
+  - Engine 链固定：`DSP → HapticMixer → HapticBus（启用时）→
+    HapticOutputStage（ActuatorCompensator → 最终 limiter 仅 applied 时 →
+    HapticDelayRing）→ _write_audio（ch2/3 clip）→ SpeakerCueLane 加性混入
+    ch0/1 后 clip[-1,1]`。
+  - `HapticOutputStage.process`：只有 compensator 返回 `applied=True` 才执行
+    最终 limiter `tanh(x/0.95)*0.95`；`applied=False`、无 compensator、仅
+    delay ring 均不经过 limiter；limiter 输出非有限时清补偿器状态、计
+    `compensation_error` 并回退原始输入块。
+  - hold/disabled/`_sink_mute`/BT IDLE 调用 `pause_modes()`（ring.pause +
+    compensator.reset）并对 ring 做 5 ms 淡出推进；FULL↔HAPTICS 保留
+    haptic delay ring（两者都经 stage 且 delay enabled），IDLE 暂停/清空；
+    音频重开/teardown 清 stage；重新启用从空 ring 起步。
+  - 晚到 profile：`_reconcile_actuator_compensation()` 仅在 stage 上
+    `replace_compensator()`，保留 delay ring 引用与状态；移除补偿器仅置
+    None；不重建/重置 ring。
+  - generation 归属：每次音频 generation 独立持有
+    output_stage/cue_lane/sync_plan/haptic_bus/waveform_player/library；
+    音频块入口快照 generation token，入口、DSP 后、hold 分支
+    （`_audio_io_lock` 内二次校验）、mixer 后与 `_write_audio` 内均校验；
+    stale 块不推进新 generation 的时钟/mixer/stage/cue/player，不触碰共享
+    状态并计 `_stale_blocks`；发布/teardown 超时把旧
+    generation/mixer/waveform 清理延迟到持 `_audio_process_lock` 的块退出
+    后，且绝不清理当前/新 mixer。
+  - 锁序：控制线程的 waveform/发布/清理路径先取 `_waveform_lock`，发布/
+    清理取 `_audio_process_lock`，再短取 `_audio_io_lock`；补偿器替换在
+    `_audio_io_lock` 内替换引用；音频线程整块持 `_audio_process_lock`，仅
+    短取 `_audio_io_lock`/cue/player 队列锁；deferred 清理只在
+    `_audio_process_lock` 下执行，避免与控制线程 publish 反向嵌套。
+
+- **性能基线（本机实测，2026-12-24 UTC）**：
+  - 命令：`PYTHONPATH=/usr/lib/python3.14/site-packages ./.venv/bin/python3
+    tools/baseline_measure.py --section worst_case`（`profile=loose`，
+    `DS5_PERF_STRICT=''`）。
+  - 环境：AMD Ryzen 5 7500F 6-Core Processor，12 CPUs，Linux
+    7.3.7-2-cachyos x86_64（glibc 2.44），Python 3.14.10，NumPy 2.5.5，
+    SciPy 1.18.1；load_average `[5.104, 4.487, 3.833]`（仅本机本次，不跨
+    环境比较）。
+  - 默认关闭（2000×480 帧，20 s 等效）：p50 0.2496 ms / p95 0.3569 ms /
+    p99 0.4556 ms（max 4.6056 ms），RSS 53520 KB，drops=0；`write_ms`
+    p50/p95/p99=0.0101/0.0152/0.0185，`cue_drain_ms` 0/0/0；对照 loose
+    阈值 9.5/20.0 ms 通过。
+  - 全 opt-in（24 event + 8 waveform + 4 tails + 8 layers + 最大补偿 profile
+    4 biquad/128 FIR/1024 delay + haptic delay ring + speaker cue）：p50
+    2.9218 ms / p95 3.2876 ms / p99 3.7235 ms（max 5.1041 ms），RSS
+    122744 KB，drops=0；`write_ms` p50/p95/p99=0.0495/0.0687/0.0866，
+    `cue_drain_ms` p50/p95/p99=0.0019/0.0027/0.0045；对照 loose 9.5/20.0 ms
+    通过；strict 阈值保持 default 4.0/10.0、opt-in 6.0/10.0（本次未设
+    `DS5_PERF_STRICT=1`）。
+  - `degraded=False`（测试组合维持默认 voice 8，未走 8→4 降级；未放宽
+    阈值）；数据来自 fake sink/时钟、单线程、无真实音频/后台线程/硬件，
+    不宣称真机延迟。
+
+- **测试与范围（0.3.13）**：
+  - 全量 unittest **2379 tests OK（skipped=5）**；
+    `tests/test_worst_case_perf.py` 在全量运行中通过（loose，
+    degraded=False）；`git diff --check` 通过。
+  - 原离线/真机验收 checkbox 全部保持 `[ ]`；真机素材听感/欠载/省电门控、
+    USB/BT 端到端延迟、系统音频与触觉同步、45k/Opus 校准、长漂移仍
+    pending。
+  - 0.4.0 离线完成范围：P1-05 素材解析/安全/manifest/播放器/Engine API/
+    CLI/UI 试听/探针；P1-06 profile schema/存储/选择/补偿器/输出 stage/
+    拟合工具（不生成 hardware profile）；P1-08 cue lane/haptic delay ring/
+    离线 timebase 模型与 Engine 接线；P2-09 控制任务调度/Engine API（见
+    ADR-0013）。延期：CLI 跨进程控制/守护进程、外部校准证据、未核实扳机
+    命名模式、3k→48k profile 反卷积、系统音频同步真机阈值。本 ADR 状态
+    保持 Proposed。

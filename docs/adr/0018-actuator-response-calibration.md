@@ -254,3 +254,96 @@
   `docs/adr/0014-haptic-bus-waveform-assets-speaker-sync.md`、
   `docs/adr/0015-quality-bt-downsampler-latency-telemetry-config.md`
 - `docs/roadmap-issues.md`（P1-06、P1-05、P1-08）
+
+## 实现状态（0.3.13，P1-06 离线部分）
+
+- **实际新增文件**：`ds5/actuator_profiles.py`、
+  `ds5/actuator_compensation.py`、`ds5/haptic_output_stage.py`、
+  `tools/fit_actuator_model.py`；测试
+  `tests/test_actuator_profiles.py`、`tests/test_actuator_compensation.py`、
+  `tests/test_haptic_output_stage.py`、`tests/test_fit_actuator_model.py`、
+  `tests/test_wave4_output_stage_integration.py`（另涉及
+  `tests/test_worst_case_perf.py` 的最大补偿 profile 全 opt-in 场景）。
+
+- **schema1 与 provenance（冻结）**：
+  - schema1 必有 `provenance` 对象，键集合精确固定为
+    `{kind, absolute_calibrated, research_pending}`；`kind ∈
+    {'synthetic', 'external_wav'}`，后两者严格 bool；未知 key/缺失/类型错误
+    拒绝（`unknown_field`/`missing_field`/`invalid_provenance_kind`/
+    `invalid_boolean`）。
+  - 0.4.0 external evidence fail-closed：`ProfileStore.load/save` 与
+    `select_profile` 默认 `external_evidence=False`；
+    `provenance.absolute_calibrated=True`（或 profile/sensitivity
+    `absolute_calibrated=True`）无外部证据时拒绝
+    `absolute_calibration_requires_external_evidence`（profile 与 provenance
+    不一致报 `absolute_calibration_unsupported`）；仅显式传
+    `external_evidence=True` 才放行，而 0.4.0 无证据来源，默认路径始终拒绝。
+  - `fit_actuator_model.py --external-evidence` 与
+    `fit_document(external_evidence=True)` 返回
+    `external_evidence_not_supported` 且不写输出；正常拟合输出
+    `provenance.absolute_calibrated=false`、
+    `sensitivity.absolute_calibrated=false`；BT/虚拟 USB 拟合
+    `provenance.research_pending=True`。
+
+- **transport 匹配与 fit（冻结）**：
+  - identity `usb` 仅匹配 profile `usb`；identity `bt` 仅匹配 profile `bt`；
+    identity `bt_bridge_virtual_usb` 匹配 `{bt, bt_bridge_virtual_usb}`
+    （同时存在两个候选仍按 `ambiguous_profile` 拒绝，不自动选一）；profile
+    `bt_bridge_virtual_usb` 不被 identity `bt` 接受。
+  - `tools/fit_actuator_model.py --transport usb|bt|bt_bridge_virtual_usb`
+    （默认 `usb`）；扫频频带 USB 20–1500 Hz、BT/virtual 20–1000 Hz；BT 类
+    （含 virtual）`research_pending=True`、biquad ≤2、禁 FIR；USB biquad
+    ≤4、FIR ≤128。
+  - 仅 48 kHz host 域（`--domain 48000`；3 kHz/其他值显式报错，不做
+    3k→48k 转换）；扫频 1–3 s、raised-cosine 20–50 ms、peak ≤0.12 FS、
+    abort >0.15 FS、总活跃 ≤5 s、冷却 ≥30 s、DC=0；测量期间强制旁路补偿；
+    失败不改/不删旧 profile。
+
+- **频响校验与 BT Q/headroom（冻结）**：
+  - 全频带 20 Hz–Nyquist 密集网格（1025 点 log + 10 Hz 线性 + 关键频点），
+    并叠加每个 biquad 极/零点邻域按 `1-r` 缩放的双向扫描（跨度
+    `24×(1-r)`，64 步）防止窄峰/陷波漏检。
+  - 每声道全频带最大提升 ≤ `min(config max_boost, profile max_boost, 6 dB)
+    - headroom`，最大衰减 ≤ `min(24 dB, profile max_cut)`；配置
+    `max_boost_db`/`headroom_db` 与 profile `max_boost_db` 均在 `[0,12]`
+    严格校验，越界拒绝不 clamp；超限以 `boost_exceeds_limit`/
+    `cut_exceeds_limit` 拒绝。
+  - BT（含 virtual）：≤2 biquad、无 FIR、1 kHz 以上响应 ≤0 dB（+0.01 dB
+    容差）且 ≥1.4 kHz 相对 1 kHz ≤ +0 dB；Q 始终从分母系数推导，>2.0
+    拒绝 `bt_q_exceeds_limit`；若自报 `q` 与推导不一致按容差
+    `max(0.05, 0.20×max)` 拒绝 `bt_q_mismatch`，不能用自报 Q 绕过。
+
+- **存储安全与原子写（冻结）**：
+  - 目录 `actuator_profiles/` 0700（owner=euid 校验，非 0700 则 fchmod）；
+    文件 `<device_key>.json`（device_key 32 lowercase hex）0600；单文件
+    ≤256 KiB；JSON 禁 NaN/Inf/重复 key、未知 key；损坏/越界/非法权限隔离
+    为 `.corrupt[.N]` 并返回空结果+原因，不部分加载；原始身份不落盘。
+  - 保存：目录 fd 相对操作（`dir_fd`）、临时文件
+    `O_CREAT|O_EXCL|O_NOFOLLOW`（0600）、`fchmod(fd, 0600)`、写满、
+    `fsync(fd)`、`os.replace(tmp, target, src_dir_fd=dir_fd,
+    dst_dir_fd=dir_fd)`；失败清理临时文件且不覆盖旧有效文件。
+  - 加载：`stat`/打开后 `fstat` 校验 regular、owner=euid、mode **精确
+    `0600`**（严格权限；非 0600 按 `unsafe_permissions` 隔离）；读后再次
+    校验 dev/ino/size/字节数一致；符号链接隔离不跟随。
+
+- **外部 WAV 输入（fit 与探针，冻结）**：
+  - fit 外部 WAV：单次 `O_NOFOLLOW` 打开（`O_CLOEXEC`），`fstat` 校验
+    regular 且 ≤64 MiB；有界分块读取并核对读后 dev/ino/size/mtime 未变；
+    时长/帧数 ≤5 s；复用 `ds5/wav_asset.py` 严格 RIFF/WAVE 解析（mono
+    48 kHz、PCM16/24/32/float32），拒绝 3 kHz/其他采样率与多声道；float
+    非有限或幅值 >1.0 拒绝（`non_finite`/`out_of_range`）；失败不写输出。
+  - `tools/haptic_probe.py --offline` 采用 `O_NOFOLLOW|O_NONBLOCK` 单次
+    打开、fstat regular、≤64 MiB 有界读取、≤30 s/帧数上限、尾部渲染块/帧
+    硬上限与确定性 JSON 摘要；错误退出码 2/3/4 固定。
+
+- **测试与范围（0.3.13）**：
+  - 测试覆盖 schema/provenance/极零邻域窄峰/自报 Q/headroom/权限/原子写/
+    隔离/transport 匹配/fit 合成与外部 WAV/external evidence fail-closed/
+    顶层不导入 NumPy；`tests/test_wave4_output_stage_integration.py` 覆盖
+    Engine 输出链位置、limiter 仅 applied、NaN bypass、无 inbox、virtual
+    USB BT 模型、晚到 profile 保留 delay ring、hold/disabled/reopen 重置、
+    generation/stale 隔离与 deferred cleanup。
+  - 全量 unittest **2379 tests OK（skipped=5）**；`git diff --check` 通过；
+    原验收 checkbox 保持 `[ ]`；真机频响/补偿前后对比/热/削波/左右一致性、
+    真实 BT 3 kHz 链路与 3k→48k 反卷积/群延迟补偿研究、真实手柄测量协议
+    验证仍 pending；**未生成 hardware profile**；本 ADR 状态保持 Proposed。

@@ -354,3 +354,64 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
   并发/内核 FF/灯效/扳机共存仍 pending；P2-09 控制任务/灯效/扳机 raw payload
   调度仍 Wave4 未实现。本 ADR 状态保持 Proposed，原验收 checkbox 保持
   `[ ]`。
+
+## 实现状态（0.3.13，P2-09 控制任务调度离线部分）
+
+- **新增/改动文件**：新增 `ds5/control_tasks.py`（`ControlTaskError`、
+  `TaskStep`、`ControlTaskSpec`、`TaskStartResult`、
+  `ControlTaskScheduler`）；`ds5/control_sink.py` 新增只读
+  `ControlCoordinator.claim_active(claim)`；`ds5/engine.py` 接入
+  scheduler 与控制任务 API；新增测试 `tests/test_control_tasks.py`、
+  `tests/test_wave4_control_engine_integration.py`。
+- **ControlTaskScheduler 接入 Engine（冻结）**：
+  - 仅在 `control_arbiter_mode='enforce'` 且存在 coordinator 时惰性创建
+    （`control_task_start` 首次创建；`off`/`observe`/无 coordinator 不创建、
+    不写、不写设备）；coordinator 变更/关闭/停止时丢弃旧 scheduler 与任务，
+    不迁移到新 coordinator。
+  - `Engine._tick` 约 20 ms host tick 调用 `scheduler.tick()`（显式 clock
+    取 `self._routing.clock`，否则 `time.monotonic`）；任务开始只 claim 全部
+    声明字段，首次 tick 立即写入 `at_ms=0` 步骤（`start()` 本身不写设备）；
+    明确为 host control 粒度，不宣称样本级。
+  - 步骤值先经 `control_sink.normalize_write_values` 校验且仅允许 claim
+    子集；重复 task_id、字段重叠冲突、任务数上限、非 enforce 明确返回稳定
+    错误码且不产生半状态。
+  - `cancel()` 标记后下一 tick 释放（幂等）；`cancel_all()/shutdown()` 以
+    LIFO 释放且**只释放本 scheduler 自有 claim**，不调用 coordinator 全局
+    `release_all()`/`release_pending()`；释放失败仅保留自有 claim 在
+    release stack 重试；外部释放（如 Bridge `stop_all()`）使 claim 失活时
+    经 `claim_active()` 检测为 stale，不再写设备、计 `stale_claims` 并报
+    `control_task_stale_claim`；Bridge 先停后 Engine tick 零写入。
+  - `tick()` 异常隔离：单任务推进/写入/释放异常被捕获记录
+    （`control_task_tick_error`/`control_task_write_failed`/
+    `control_task_release_failed` 等）并清理或保留待释放，不向
+    `Engine._tick` 抛出；Engine 调用处再包裹防御。
+  - task_id 规则：1..64 字符，仅 ASCII `[A-Za-z0-9_.:-]`；非法或被篡改的
+    spec 在 claim 前拒绝（`control_task_invalid_id`），不生成任务/claim。
+  - 不新增外部 wire/TCP/CLI/事件服务协议；无看门狗（进程异常退出依赖 OS
+    关闭句柄与既有清理路径，不承诺断电级恢复）；调度器本身不创建线程。
+- **Engine API 固定结构（冻结）**：
+  - `control_task_start(spec)` 返回固定 4 键
+    `{'ok', 'task_id', 'error', 'message'}`；非 enforce 返回
+    `control_mode_not_enforce`，无 scheduler 返回
+    `control_task_unavailable`，scheduler 错误码（`control_task_conflict`/
+    `control_task_duplicate`/`control_task_invalid_id` 等）原样透传。
+  - `control_task_cancel(task_id) -> bool`；
+    `control_task_cancel_all() -> None`；`control_task_status()` 固定键
+    `available, enabled, mode, active_tasks, pending_release, errors,
+    last_error_code, counters`；`counters` 固定 7 键 `started, cancelled,
+    finished, writes, releases, release_failures, stale_claims`；任务项固定
+    `task_id/fields/owner`；无 scheduler 时返回固定零值状态并保留 mode；
+    每次调用返回独立副本，外部修改不污染内部状态。
+- **P2-09 规范门禁不变**：未核实扳机模式（feedback/resistance/weapon/bow/
+  vibration 等）仍无命名 API；唯一内置效果为
+  `triggers.effect_off() = [0x05] + 10×0`，其余只接受调用方原始 11 字节
+  （长度/字节范围校验，不解释语义）；路线图“常见效果模式覆盖”保持
+  `[ ]`。
+- **测试与范围（0.3.13）**：`tests/test_control_tasks.py` 与
+  `tests/test_wave4_control_engine_integration.py` 覆盖 20 ms fake clock、
+  首 tick `at_ms=0`、多步/时长、LIFO 释放、取消幂等、claim 冲突/上限、
+  写/释放失败重试（仅自有 claim）、Bridge-first stale、coordinator 切换
+  不迁移、tick 异常隔离、固定状态 schema、无未核实命名 API 等。全量
+  unittest **2379 tests OK（skipped=5）**；`git diff --check` 通过。原验收
+  checkbox 保持 `[ ]`；真机灯效/扳机共存、内核 FF 冲突与异常退出恢复仍
+  pending；本 ADR 状态保持 Proposed。

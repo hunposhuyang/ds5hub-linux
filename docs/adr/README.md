@@ -44,15 +44,24 @@
 并记录当前 `libopus` 的 `opus_version`；`info.wall_time_ms` 仅为信息字段，不参与
 确定性对比。`timeline` 段使用 `SampleClock`/`Timeline` 运行确定性样本域场景（无
 墙钟），记录尽快播放与 `due_sample` 调度的 offset、半开块边界、迟到钳制/统计、
-零长度块、容量拒绝与 `clear`/会话 cutoff，所有字段均为样本域确定性输出。脚本
-`--help` 的 `--section` 列表为 `dsp`/`mixer`/`downsample`/`stream`/`latency`/
-`timeline`，可用 `--section <name>` 单独运行。ADR 与路线图 Issue 中引用的“现状
-数据”应注明来自该脚本的哪一次输出，并在改造前后用同一命令对比。
+零长度块、容量拒绝与 `clear`/会话 cutoff，所有字段均为样本域确定性输出。
+`downsample-quality` 段记录质量降采样器频响与确定性摘要；`waveform` 段记录
+素材播放器稳态/抢占/队列边界与确定性输出；`speaker` 段记录 45k/Opus 离线时基与
+同步计划代表组合（`measured=False`，不宣称真机同步）；`worst_case` 段在 fake
+输出/单线程下测完整 `Engine._process_block` 的默认关闭与全 opt-in 组合，并记录
+环境、阈值、活跃计数与降级标记。脚本 `--help` 的 `--section` 列表为
+`dsp`/`mixer`/`downsample`/`downsample-quality`/`stream`/`latency`/`timeline`/
+`waveform`/`speaker`/`worst_case`，可用 `--section <name>` 单独运行；默认 `all`
+包含全部段。ADR 与路线图 Issue 中引用的“现状数据”应注明来自该脚本的哪一次
+输出，并在改造前后用同一命令对比。
 
 ```sh
 ./.venv/bin/python3 tools/baseline_measure.py --json build/baseline.json
 ./.venv/bin/python3 tools/baseline_measure.py --section stream
 ./.venv/bin/python3 tools/baseline_measure.py --section timeline
+./.venv/bin/python3 tools/baseline_measure.py --section waveform
+./.venv/bin/python3 tools/baseline_measure.py --section speaker
+./.venv/bin/python3 tools/baseline_measure.py --section worst_case
 ```
 
 ## 关联路线图
