@@ -38,6 +38,7 @@ from .btstream import (
 )
 from .device import HidDevice, enumerate_devices, find_device
 from .mic import MicDenoise
+from .usbip import uac as _uac
 from .usbip import vhci
 from .usbip.server import DeviceBackend, UsbipServer
 FEATURE_CACHE = pathlib.Path(__file__).parent / 'usbip' / 'feature_cache.json'
@@ -74,10 +75,14 @@ BTN_DPAD_UP = 0x220
 BTN_DPAD_RIGHT = 0x223
 BTN_TRIGGER_HAPPY = 0x2C0
 BTN_TRIGGER_HAPPY_MAX = 0x2E7
-UAC_MUTE = 0x01
-UAC_VOLUME = 0x02
-UAC_PLAYBACK_UNIT = 2
-UAC_MIC_UNIT = 5
+# Re-exported UAC constants (single definition in ds5.usbip.uac).
+UAC_MUTE = _uac.UAC_MUTE
+UAC_VOLUME = _uac.UAC_VOLUME
+UAC_PLAYBACK_UNIT = _uac.UAC_PLAYBACK_UNIT
+UAC_MIC_UNIT = _uac.UAC_MIC_UNIT
+UAC_AUDIO_UNITS = _uac.UAC_AUDIO_UNITS
+UAC_VOLUME_RANGES = dict(_uac.UAC_VOLUME_RANGES)
+UAC_SAMPLING_FREQ = _uac.UAC_SAMPLING_FREQ
 DEFAULT_LOCAL_MAC = bytes((0x01, 0x00, 0x00, 0x00, 0x00, 0x00))
 
 log = logging.getLogger(__name__)
@@ -500,6 +505,7 @@ class BridgeBackend(DeviceBackend):
 
     def __init__(self, bt: HidDevice, clock=None, sleep=None, *,
                  pipeline=None, reservoir=None, downsampler=None):
+        super().__init__()
         self.bt = bt
         self.debug = None
         self._clock = clock
@@ -507,7 +513,6 @@ class BridgeBackend(DeviceBackend):
         self.lock = threading.Lock()
         self.ioctl_lock = threading.Lock()
         self._feature_lock = threading.Lock()
-        self.audio_lock = threading.Lock()
         self._iso_out_cv = threading.Condition(self.lock)
         self.common47 = bytearray(47)
         self.hid_in = None
@@ -536,7 +541,6 @@ class BridgeBackend(DeviceBackend):
         self._local_features = {}
         self.error = None
         self.feature_error = None
-        self.audio_values = {}
         self.stop = threading.Event()
         self.threads = []
         self._cleanup_done = False
@@ -790,23 +794,29 @@ class BridgeBackend(DeviceBackend):
             self.iso_out_queue.append(data)
             self._iso_out_cv.notify()
 
-    def _audio_value(self, unit, selector, channel=0, default=0):
-        with self.audio_lock:
-            return self.audio_values.get((int(unit), int(selector), int(channel)), default)
-
     def _speaker_gain(self):
-        if self._audio_value(UAC_PLAYBACK_UNIT, UAC_MUTE, 0, 0):
-            return 0.0
-        volume = self._audio_value(UAC_PLAYBACK_UNIT, UAC_VOLUME, 0, 0)
-        db = max(-100.0, min(0.0, float(volume) / 256.0))
-        return 10.0 ** (db / 20.0)
+        state = self.uac_state
+        mute, volume = state.read_mute_volume(UAC_PLAYBACK_UNIT, 0)
+        return _uac.speaker_gain(mute, volume)
 
     def _mic_gain(self):
-        if self._audio_value(UAC_MIC_UNIT, UAC_MUTE, 0, 0):
-            return 0.0
-        volume = self._audio_value(UAC_MIC_UNIT, UAC_VOLUME, 0, 0)
-        db = max(0.0, min(48.0, float(volume) / 256.0))
-        return 10.0 ** (db / 20.0)
+        state = self.uac_state
+        mute, volume = state.read_mute_volume(UAC_MIC_UNIT, 0)
+        return _uac.mic_gain(mute, volume)
+
+    def speaker_gain(self):
+        """Public reverse delegation to the patched _speaker_gain seam."""
+        return self._speaker_gain()
+
+    def mic_gain(self):
+        """Public reverse delegation to the patched _mic_gain seam."""
+        return self._mic_gain()
+
+    def gain(self, unit=UAC_PLAYBACK_UNIT):
+        """Public gain helper (playback by default, microphone for FU5)."""
+        if unit == UAC_MIC_UNIT:
+            return self.mic_gain()
+        return self.speaker_gain()
 
     @staticmethod
     def _scale_s16(samples, gain):
@@ -930,13 +940,15 @@ class BridgeBackend(DeviceBackend):
                 self.stop.set()
 
     def on_audio_control(self, unit, selector, channel, value):
-        with self.audio_lock:
-            self.audio_values[(int(unit), int(selector), int(channel))] = int(value)
+        self.uac_state.set(
+            (int(unit), int(selector), int(channel)), int(value)
+        )
         return None
 
     def get_audio_control(self, unit, selector, channel):
-        with self.audio_lock:
-            return self.audio_values.get((int(unit), int(selector), int(channel)))
+        return self.uac_state.get_optional(
+            (int(unit), int(selector), int(channel))
+        )
 
     # --- feature reports (proxied to the BT device, local stable fallback) ---
     def _local_mac_bytes(self):

@@ -24,6 +24,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import descriptors as descriptor_mod
+from . import uac as _uac
+from .ports import (
+    BackendHookError,
+    DeviceBackend,
+    UacControlState,
+    _DuckBackendAdapter,
+)
 from .protocol import (
     CMD_SUBMIT,
     CMD_UNLINK,
@@ -56,15 +63,16 @@ from .protocol import (
 
 log = logging.getLogger(__name__)
 
-UAC_MUTE = 0x01
-UAC_VOLUME = 0x02
-UAC_AUDIO_UNITS = (2, 5)
-# (min, max, resolution) for volume controls in signed Q8.8 dB.
-UAC_VOLUME_RANGES = {
-    2: (-25600, 0, 256),
-    5: (0, 12288, 122),
-}
-UAC_SAMPLING_FREQ = 48000
+# Re-exported UAC constants (single definition in ds5.usbip.uac).  The volume
+# range table is copied so external mutation of this module's name cannot
+# alter the shared definition.
+UAC_MUTE = _uac.UAC_MUTE
+UAC_VOLUME = _uac.UAC_VOLUME
+UAC_PLAYBACK_UNIT = _uac.UAC_PLAYBACK_UNIT
+UAC_MIC_UNIT = _uac.UAC_MIC_UNIT
+UAC_AUDIO_UNITS = _uac.UAC_AUDIO_UNITS
+UAC_VOLUME_RANGES = dict(_uac.UAC_VOLUME_RANGES)
+UAC_SAMPLING_FREQ = _uac.UAC_SAMPLING_FREQ
 
 # Pacing queue bounds: a single connection must not be able to make the
 # server accumulate an unbounded number of full ISO replies (each reply may
@@ -138,66 +146,6 @@ def _normalize_loopback_host(host: Any) -> tuple[str, int]:
             return address, socket.AF_INET
     family, address = resolved[0]
     return address, socket.AF_INET6
-
-
-class DeviceBackend:
-    """Callback interface for the emulated DualSense.
-
-    Subclass and override the methods you need.  The default implementation
-    is silent and returns no HID input reports, which lets the server run
-    standalone.
-    """
-
-    def on_hid_out(self, report: bytes) -> None:
-        """Host sent an output report (0x02) on interrupt EP 0x03."""
-
-    def take_hid_in(self, maxlen: int) -> bytes | None:
-        """Return the next input report (0x01) for interrupt EP 0x84.
-
-        Returning None causes a zero-length successful completion.
-        """
-        return None
-
-    def on_iso_out(self, frames: bytes) -> None:
-        """Host sent 4ch S16LE 48 kHz audio on ISO OUT EP 0x01."""
-
-    def submit_iso_out(self, frames: bytes) -> None:
-        """Queue or run an ISO OUT frame for EP 0x01.
-
-        The default runs on_iso_out inline. Backends with expensive ISO OUT
-        processing override this method to decouple it from the URB loop.
-        """
-        self.on_iso_out(frames)
-
-    def fill_iso_in(self, max_bytes: int) -> bytes:
-        """Return 2ch S16LE 48 kHz microphone audio for ISO IN EP 0x82."""
-        return bytes(max(0, max_bytes))
-
-    def on_audio_control(
-        self, unit: int, selector: int, channel: int, value: int
-    ) -> Any:
-        """UAC1 SET_CUR/GET_CUR on feature unit 2 or 5.
-
-        selector 1 = mute (value 0/1), selector 2 = volume (signed Q8.8 dB).
-        The return value is ignored for SET_CUR; for GET_CUR a non-None
-        return value overrides the server's cached value.
-        """
-        return None
-
-    def get_audio_control(self, unit: int, selector: int, channel: int) -> Any:
-        """Optional GET_CUR override; return None to use the cached value."""
-        return None
-
-    def get_feature_report(self, report_id: int, length: int) -> bytes | None:
-        """HID feature GET_REPORT (0x05 calibration, 0x09 pairing, 0x20 info).
-
-        Return None to stall the control request.
-        """
-        return None
-
-    def set_feature_report(self, report_id: int, data: bytes) -> bool:
-        """HID feature SET_REPORT; return True to ACK, False to stall."""
-        return False
 
 
 @dataclass
@@ -355,6 +303,9 @@ class UsbipServer:
         # authentication and exposes a virtual USB device to whoever can
         # reach the port.
         self._bind_host, self._bind_family = _normalize_loopback_host(host)
+        self._backend_lock = threading.Lock()
+        self._backend_original: Any = None
+        self._backend_adapter: DeviceBackend = DeviceBackend()
         self.backend = backend if backend is not None else DeviceBackend()
         self.host = host
         self.port = port
@@ -389,8 +340,6 @@ class UsbipServer:
         self._client_threads: list[threading.Thread] = []
         self._session_lock = threading.Lock()
         self._active_session: socket.socket | None = None
-        self._audio_state: dict[tuple[int, int, int], int] = {}
-        self._audio_lock = threading.Lock()
         self._pace_cv = threading.Condition()
         self._pace_heap: list = []
         self._pace_seq = 0
@@ -406,6 +355,26 @@ class UsbipServer:
         self._pacer: threading.Thread | None = None
         self._error_lock = threading.Lock()
         self._last_error: str | None = None
+
+    @property
+    def backend(self) -> Any:
+        """The original backend object passed by the caller."""
+        with self._backend_lock:
+            return self._backend_original
+
+    @backend.setter
+    def backend(self, backend: Any) -> None:
+        if isinstance(backend, DeviceBackend):
+            adapter = backend
+        else:
+            adapter = _DuckBackendAdapter(backend)
+        with self._backend_lock:
+            self._backend_original = backend
+            self._backend_adapter = adapter
+
+    def _current_backend_adapter(self) -> DeviceBackend:
+        with self._backend_lock:
+            return self._backend_adapter
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -820,9 +789,15 @@ class UsbipServer:
 
     # -- URB loop ----------------------------------------------------------
 
-    def _reset_alternates(self, session: _Session) -> bool:
+    def _reset_alternates(
+        self, session: _Session, backend: DeviceBackend | None = None
+    ) -> bool:
         session.alternate_settings = {0: 0, 1: 0, 2: 0, 3: 0}
-        ok, _ = self._backend_call_result("on_alt_setting", 2, 0)
+        if backend is None:
+            backend = self._current_backend_adapter()
+        ok, _ = self._call_backend_hook(
+            "on_alt_setting", backend.on_alt_setting, 2, 0
+        )
         return ok
 
     def _urb_loop(
@@ -842,7 +817,12 @@ class UsbipServer:
             # A zombie handler from an earlier generation must not reset the
             # alternate setting of a newer session after a restart.
             if self._run_token is run_token or self._run_token is None:
-                self._reset_alternates(session)
+                try:
+                    self._reset_alternates(session)
+                except Exception as exc:
+                    # A reset failure during disconnect must not escape or
+                    # mask the exception that ended the session.
+                    self._record_hook_failure("on_alt_setting", exc)
 
     def _urb_loop_body(
         self,
@@ -1387,25 +1367,48 @@ class UsbipServer:
         with self._error_lock:
             return self._last_error
 
-    def _backend_call_result(self, name: str, *args: Any) -> tuple[bool, Any]:
-        fn = getattr(self.backend, name, None)
-        if fn is None:
-            return True, None
+    def _record_hook_failure(self, name: str, cause: BaseException) -> None:
+        message = f"backend.{name} failed: {cause}"
+        with self._error_lock:
+            self._last_error = message
+        if self._trace:
+            log.exception("backend.%s failed", name)
+        else:
+            log.warning("backend.%s failed: %s", name, cause)
+
+    def _call_backend_hook(
+        self, name: str, fn: Any, *args: Any
+    ) -> tuple[bool, Any]:
+        """Call one backend hook, recording failures against *name*.
+
+        ``BackendHookError`` carries the inner hook name (for UAC
+        orchestration); direct hook exceptions use the call-point *name*.
+        """
         try:
             return True, fn(*args)
+        except BackendHookError as exc:
+            hook_name = exc.hook or name
+            self._record_hook_failure(hook_name, exc.cause)
+            return False, None
         except Exception as exc:
-            message = f"backend.{name} failed: {exc}"
-            with self._error_lock:
-                self._last_error = message
-            if self._trace:
-                log.exception("backend.%s failed", name)
-            else:
-                log.warning("backend.%s failed: %s", name, exc)
+            self._record_hook_failure(name, exc)
             return False, None
 
-    def _backend_call(self, name: str, *args: Any) -> Any:
-        _ok, value = self._backend_call_result(name, *args)
-        return value
+    def _call_uac_orchestrator(
+        self, name: str, fn: Any, *args: Any
+    ) -> tuple[bool, Any]:
+        """Call UAC orchestration; only BackendHookError is a hook failure.
+
+        Validation/coercion/encoding errors (notably OverflowError escaping
+        ``coerce_audio_value``) must retain their historical escape boundary
+        and never be recorded as hook failures.
+        """
+        try:
+            return True, fn(*args)
+        except BackendHookError as exc:
+            hook_name = exc.hook or name
+            self._record_hook_failure(hook_name, exc.cause)
+            return False, None
 
     @staticmethod
     def _normalize_iso_chunks(chunks: Any, count: int) -> list[bytes]:
@@ -1433,6 +1436,10 @@ class UsbipServer:
         out_data: bytes,
         iso_packets: list[IsoPacket],
     ) -> bytes:
+        # Capture the current backend adapter once per request; replacement
+        # via server.backend takes effect on the next request and disconnect
+        # resets resolve the then-current adapter separately.
+        backend = self._current_backend_adapter()
         ep_number = submit.ep & 0x0F
         direction = submit.direction
         packets = submit.number_of_packets
@@ -1441,7 +1448,7 @@ class UsbipServer:
         if ep_number == 0:
             status, in_data = self._handle_control(
                 session, submit.setup, out_data, submit.transfer_buffer_length,
-                direction=direction,
+                direction=direction, backend=backend,
             )
             if status != STATUS_OK:
                 return encode_ret_submit(
@@ -1469,7 +1476,9 @@ class UsbipServer:
 
         # ISO OUT: EP 0x01, 4ch S16LE 48 kHz.
         if endpoint_address == 0x01 and direction == USBIP_DIR_OUT:
-            self._backend_call("submit_iso_out", bytes(out_data))
+            self._call_backend_hook(
+                "submit_iso_out", backend.submit_iso_out, bytes(out_data)
+            )
             status = STATUS_OK
             actual = len(out_data)
             iso_reply = (
@@ -1499,8 +1508,10 @@ class UsbipServer:
                     size = min(max(0, int(packet.length)), remaining)
                     sizes.append(size)
                     remaining -= size
-                chunks = self._backend_call("fill_iso_in_packets", sizes)
-                if chunks is not None:
+                _packets_ok, chunks = self._call_backend_hook(
+                    "fill_iso_in_packets", backend.fill_iso_in_packets, sizes
+                )
+                if _packets_ok and chunks is not None:
                     normalized = self._normalize_iso_chunks(
                         chunks, len(iso_packets)
                     )
@@ -1527,7 +1538,9 @@ class UsbipServer:
                     )
             _dbg('iso_in_fallback', f'is_iso={submit.is_iso} n={len(iso_packets)} len={submit.transfer_buffer_length}')
             requested = max(0, submit.transfer_buffer_length)
-            ok, filled = self._backend_call_result("fill_iso_in", requested)
+            ok, filled = self._call_backend_hook(
+                "fill_iso_in", backend.fill_iso_in, requested
+            )
             if not ok or filled is None:
                 filled = bytes(requested)
             try:
@@ -1560,7 +1573,9 @@ class UsbipServer:
 
         # HID interrupt OUT: EP 0x03, report 0x02.
         if endpoint_address == 0x03 and direction == USBIP_DIR_OUT:
-            ok, _ = self._backend_call_result("on_hid_out", bytes(out_data))
+            ok, _ = self._call_backend_hook(
+                "on_hid_out", backend.on_hid_out, bytes(out_data)
+            )
             if not ok:
                 return encode_ret_submit(
                     submit.seqnum,
@@ -1578,7 +1593,9 @@ class UsbipServer:
         # HID interrupt IN: EP 0x84, report 0x01.
         if endpoint_address == 0x84 and direction == USBIP_DIR_IN:
             requested = max(0, submit.transfer_buffer_length)
-            ok, report = self._backend_call_result("take_hid_in", requested)
+            ok, report = self._call_backend_hook(
+                "take_hid_in", backend.take_hid_in, requested
+            )
             if not ok:
                 return encode_ret_submit(
                     submit.seqnum,
@@ -1626,7 +1643,10 @@ class UsbipServer:
         out_data: bytes,
         transfer_length: int,
         direction: int | None = None,
+        backend: DeviceBackend | None = None,
     ) -> tuple[int, bytes]:
+        if backend is None:
+            backend = self._current_backend_adapter()
         if len(setup) != 8:
             return STATUS_STALL, b""
         bm_request_type, request, w_value, w_index, w_length = struct.unpack(
@@ -1667,7 +1687,7 @@ class UsbipServer:
                 if value not in (0, 1):
                     return STATUS_STALL, b""
                 session.configuration = value
-                if not self._reset_alternates(session):
+                if not self._reset_alternates(session, backend):
                     return STATUS_STALL, b""
                 return STATUS_OK, b""
 
@@ -1682,8 +1702,11 @@ class UsbipServer:
                 allowed = {0: (0,), 1: (0, 1), 2: (0, 1), 3: (0,)}.get(interface)
                 if allowed is None or alternate not in allowed:
                     return STATUS_STALL, b""
-                ok, _ = self._backend_call_result(
-                    "on_alt_setting", interface, alternate
+                ok, _ = self._call_backend_hook(
+                    "on_alt_setting",
+                    backend.on_alt_setting,
+                    interface,
+                    alternate,
                 )
                 if not ok:
                     return STATUS_STALL, b""
@@ -1732,6 +1755,7 @@ class UsbipServer:
                         dir_in,
                         out_data,
                         limit,
+                        backend=backend,
                     )
 
                 if interface == 0x00:
@@ -1743,6 +1767,7 @@ class UsbipServer:
                         dir_in,
                         out_data,
                         limit,
+                        backend=backend,
                     )
 
                 if interface in (0x01, 0x02):
@@ -1789,7 +1814,10 @@ class UsbipServer:
         dir_in: bool,
         out_data: bytes,
         limit: int,
+        backend: DeviceBackend | None = None,
     ) -> tuple[int, bytes]:
+        if backend is None:
+            backend = self._current_backend_adapter()
         if request == 0x06 and dir_in:
             # HID class GET_DESCRIPTOR
             desc_type = (w_value >> 8) & 0xFF
@@ -1807,15 +1835,18 @@ class UsbipServer:
             report_type = (w_value >> 8) & 0xFF
             report_id = w_value & 0xFF
             if report_type == 0x03:
-                call_ok, ok = self._backend_call_result(
-                    "set_feature_report", report_id, bytes(out_data)
+                call_ok, ok = self._call_backend_hook(
+                    "set_feature_report",
+                    backend.set_feature_report,
+                    report_id,
+                    bytes(out_data),
                 )
                 if not call_ok or not ok:
                     return STATUS_STALL, b""
                 return STATUS_OK, b""
             if report_type == 0x02:
-                call_ok, _ = self._backend_call_result(
-                    "on_hid_out", bytes(out_data)
+                call_ok, _ = self._call_backend_hook(
+                    "on_hid_out", backend.on_hid_out, bytes(out_data)
                 )
                 if not call_ok:
                     return STATUS_STALL, b""
@@ -1831,8 +1862,11 @@ class UsbipServer:
             length = max(0, int(limit))
             if length == 0:
                 return STATUS_OK, b""
-            call_ok, report = self._backend_call_result(
-                "get_feature_report", report_id, length
+            call_ok, report = self._call_backend_hook(
+                "get_feature_report",
+                backend.get_feature_report,
+                report_id,
+                length,
             )
             if not call_ok or report is None:
                 return STATUS_STALL, b""
@@ -1862,42 +1896,10 @@ class UsbipServer:
 
         return STATUS_STALL, b""
 
-    @staticmethod
-    def _decode_audio_value(selector: int, raw: bytes) -> int:
-        if selector == UAC_MUTE:
-            if len(raw) < 1:
-                raise ValueError("mute value is 1 byte")
-            return 1 if raw[0] else 0
-        if selector == UAC_VOLUME:
-            if len(raw) < 2:
-                raise ValueError("volume value is 2 bytes")
-            return int.from_bytes(raw[:2], "little", signed=True)
-        raise ValueError("unsupported UAC selector")
-
-    @staticmethod
-    def _encode_audio_value(selector: int, value: Any) -> bytes:
-        if selector == UAC_MUTE:
-            return bytes((1 if int(value) else 0,))
-        if selector == UAC_VOLUME:
-            return int(value).to_bytes(2, "little", signed=True)
-        raise ValueError("unsupported UAC selector")
-
-    def _coerce_audio_value(self, selector: int, value: Any) -> int:
-        if isinstance(value, (bytes, bytearray)):
-            return self._decode_audio_value(selector, bytes(value))
-        if isinstance(value, bool):
-            return int(value)
-        return int(value)
-
-    def _get_cached_audio(self, unit: int, selector: int, channel: int) -> int:
-        with self._audio_lock:
-            return self._audio_state.get((unit, selector, channel), 0)
-
-    def _set_cached_audio(
-        self, unit: int, selector: int, channel: int, value: int
-    ) -> None:
-        with self._audio_lock:
-            self._audio_state[(unit, selector, channel)] = value
+    # Compatibility aliases for the codec helpers that now live in uac.py.
+    _decode_audio_value = staticmethod(_uac.decode_audio_value)
+    _encode_audio_value = staticmethod(_uac.encode_audio_value)
+    _coerce_audio_value = staticmethod(_uac.coerce_audio_value)
 
     def _handle_uac_ac(
         self,
@@ -1908,7 +1910,10 @@ class UsbipServer:
         dir_in: bool,
         out_data: bytes,
         limit: int,
+        backend: DeviceBackend | None = None,
     ) -> tuple[int, bytes]:
+        if backend is None:
+            backend = self._current_backend_adapter()
         # AudioControl interface (IF0): wIndex = entity ID << 8 | interface.
         unit = (w_index >> 8) & 0xFF
         selector = (w_value >> 8) & 0xFF
@@ -1925,39 +1930,29 @@ class UsbipServer:
                 value = self._decode_audio_value(selector, raw)
             except ValueError:
                 return STATUS_STALL, b""
-            call_ok, _ = self._backend_call_result(
-                "on_audio_control", unit, selector, channel, value
+            call_ok, _ = self._call_uac_orchestrator(
+                "uac_set_cur",
+                backend.uac_set_cur,
+                unit,
+                selector,
+                channel,
+                value,
             )
             if not call_ok:
                 return STATUS_STALL, b""
-            self._set_cached_audio(unit, selector, channel, value)
             return STATUS_OK, b""
 
         if request == 0x81 and dir_in:
             # GET_CUR
-            value = self._get_cached_audio(unit, selector, channel)
-            call_ok, override = self._backend_call_result(
-                "get_audio_control", unit, selector, channel
+            call_ok, value = self._call_uac_orchestrator(
+                "uac_get_cur",
+                backend.uac_get_cur,
+                unit,
+                selector,
+                channel,
             )
             if not call_ok:
                 return STATUS_STALL, b""
-            if override is not None:
-                try:
-                    value = self._coerce_audio_value(selector, override)
-                except (TypeError, ValueError):
-                    pass
-            # Let the callback observe/override GET as well.
-            call_ok, result = self._backend_call_result(
-                "on_audio_control", unit, selector, channel, value
-            )
-            if not call_ok:
-                return STATUS_STALL, b""
-            if result is not None:
-                try:
-                    value = self._coerce_audio_value(selector, result)
-                    self._set_cached_audio(unit, selector, channel, value)
-                except (TypeError, ValueError):
-                    pass
             try:
                 raw = self._encode_audio_value(selector, value)
             except (OverflowError, ValueError):
