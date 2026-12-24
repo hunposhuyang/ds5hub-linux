@@ -4303,9 +4303,7 @@ def _write_json(path: str, report: Dict[str, Any]) -> None:
     if target.parent and str(target.parent) not in ("", "."):
         target.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(_jsonable(report), ensure_ascii=False, indent=2, allow_nan=False)
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(payload)
-        handle.write("\n")
+    target.write_text(payload + "\n", encoding="utf-8")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

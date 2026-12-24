@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -110,8 +111,8 @@ class HapticConfigTests(unittest.TestCase):
             self.assertEqual(_sanitize_value('haptic_low_boost', -2), 0.0)
             self.assertEqual(_sanitize_value('haptic_preset', 'soft'), 'default')
             self.assertEqual(_sanitize_value('haptic_detail_boost', float('nan')), 1.0)
-            with open(path, 'w') as fh:
-                fh.write('{"haptic_intensity": 9.0, "haptic_preset": "soft"}')
+            Path(path).write_text(
+                '{"haptic_intensity": 9.0, "haptic_preset": "soft"}')
             loaded = Config(path)
             self.assertEqual(loaded.get('haptic_intensity'), 1.5)
             self.assertEqual(loaded.get('haptic_preset'), 'default')

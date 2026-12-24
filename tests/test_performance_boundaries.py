@@ -155,8 +155,7 @@ def _make_config(testcase: unittest.TestCase, values=None):
     testcase.addCleanup(tmp.cleanup)
     path = os.path.join(tmp.name, 'config.json')
     if values is not None:
-        with open(path, 'w', encoding='utf-8') as handle:
-            json.dump(values, handle)
+        Path(path).write_text(json.dumps(values), encoding='utf-8')
     return Config(path=path), tmp.name
 
 
@@ -1005,16 +1004,15 @@ class AudioConfigBoundaryTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix='ds5-config-')
         self.addCleanup(tmp.cleanup)
         path = os.path.join(tmp.name, 'config.json')
-        with open(path, 'w', encoding='utf-8') as handle:
-            json.dump({
-                'connection': 'usb',
-                'speaker_volume': -5,
-                'speaker_preamp': 99,
-                'speaker_output': '耳机',
-                'mic_denoise_strength': 5,
-                'mic_gate_threshold_db': 12,
-                'unknown_key': 'ignored',
-            }, handle)
+        Path(path).write_text(json.dumps({
+            'connection': 'usb',
+            'speaker_volume': -5,
+            'speaker_preamp': 99,
+            'speaker_output': '耳机',
+            'mic_denoise_strength': 5,
+            'mic_gate_threshold_db': 12,
+            'unknown_key': 'ignored',
+        }), encoding='utf-8')
         cfg = Config(path=path)
         self.assertEqual(cfg.get('connection'), 'usb')
         self.assertEqual(cfg.get('speaker_volume'), 0)
@@ -1031,8 +1029,7 @@ class AudioConfigBoundaryTests(unittest.TestCase):
                      '{not-json}', '[]'):
             with self.subTest(text=text):
                 bad_path = os.path.join(tmp.name, 'bad.json')
-                with open(bad_path, 'w', encoding='utf-8') as handle:
-                    handle.write(text)
+                Path(bad_path).write_text(text, encoding='utf-8')
                 bad_cfg = Config(path=bad_path)
                 self.assertEqual(bad_cfg.get('speaker_volume'),
                                  DEFAULTS['speaker_volume'])

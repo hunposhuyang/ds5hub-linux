@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import math
 import os
@@ -274,7 +275,7 @@ class DefaultCatalogTests(unittest.TestCase):
         self.assertEqual(Layer.__module__, 'ds5.haptic_catalog')
         for value in (ev, pos, due, layer):
             with self.subTest(value=value):
-                restored = pickle.loads(pickle.dumps(value))
+                restored = pickle.Unpickler(io.BytesIO(pickle.dumps(value))).load()
                 self.assertIs(type(restored), type(value))
                 self.assertEqual(restored, value)
                 self.assertEqual(hash(restored), hash(value))
@@ -292,7 +293,7 @@ class DefaultCatalogTests(unittest.TestCase):
         })
         self.assertNotIn('due_sample', legacy.__dict__)
         payload = pickle.dumps(legacy, protocol=4)
-        restored = pickle.loads(payload)
+        restored = pickle.Unpickler(io.BytesIO(payload)).load()
         self.assertIs(type(restored), Event)
         self.assertNotIn('due_sample', restored.__dict__)
         self.assertIsNone(restored.due_sample)

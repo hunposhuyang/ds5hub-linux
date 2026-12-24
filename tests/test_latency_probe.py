@@ -75,9 +75,7 @@ def _write_pcm_raw(path, samples, bits, *, channels=2, rate=48000):
         b'RIFF', 36 + len(data), b'WAVE',
         b'fmt ', 16, 1, channels, rate, rate * block_align, block_align,
         bits, b'data', len(data))
-    with open(path, 'wb') as handle:
-        handle.write(header)
-        handle.write(data)
+    Path(path).write_bytes(header + data)
 
 
 class LatencyProbeGenerateTests(unittest.TestCase):

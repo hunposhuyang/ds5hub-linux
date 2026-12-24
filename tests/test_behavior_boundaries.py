@@ -539,11 +539,10 @@ class ConfigBoundaryTests(unittest.TestCase):
     def _cfg(self, text=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        path = os.path.join(tmp.name, 'config.json')
+        path = Path(tmp.name) / 'config.json'
         if text is not None:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(text)
-        return Config(path=path)
+            path.write_text(text, encoding='utf-8')
+        return Config(path=str(path))
 
     def test_defaults_and_lookup_fallback(self):
         self.assertEqual(DEFAULTS, {

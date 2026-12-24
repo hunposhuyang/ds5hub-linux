@@ -33,6 +33,7 @@ import argparse
 from array import array
 import json
 import math
+from pathlib import Path
 import struct
 import sys
 
@@ -161,9 +162,7 @@ def _write_wav_pcm16(path, samples, rate=RATE, channels=CHANNELS):
         b'RIFF', 36 + len(data), b'WAVE',
         b'fmt ', 16, 1, channels, rate, byte_rate, block_align, 16,
         b'data', len(data))
-    with open(path, 'wb') as handle:
-        handle.write(header)
-        handle.write(data)
+    Path(path).write_bytes(header + data)
 
 
 def generate_wav(out_wav, markers_json, *, duration_s=DURATION_S,
@@ -172,9 +171,9 @@ def generate_wav(out_wav, markers_json, *, duration_s=DURATION_S,
     samples, metadata = generate_probe_data(
         duration_s=duration_s, seed=seed)
     _write_wav_pcm16(out_wav, samples)
-    with open(markers_json, 'w', encoding='utf-8') as handle:
-        json.dump(metadata, handle, ensure_ascii=False, indent=2)
-        handle.write('\n')
+    Path(markers_json).write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + '\n',
+        encoding='utf-8')
     return metadata
 
 

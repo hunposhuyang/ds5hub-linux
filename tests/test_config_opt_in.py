@@ -2,6 +2,7 @@
 import json
 import math
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
@@ -428,8 +429,7 @@ class OptInLoadTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = os.path.join(tmp.name, 'config.json')
-        with open(path, 'w', encoding='utf-8') as f:
-            f.write(json.dumps(payload))
+        Path(path).write_text(json.dumps(payload), encoding='utf-8')
         return path, Config(path=path)
 
     def test_load_sanitizes_opt_in_keys_and_ignores_unknown(self):
@@ -501,14 +501,13 @@ class OptInLoadTests(unittest.TestCase):
     def test_load_rejects_surrogates_and_saves_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'config.json')
-            with open(path, 'w', encoding='utf-8') as f:
-                # ensure_ascii=True escapes lone surrogates, so the input file
-                # itself is valid ASCII JSON.
-                f.write(json.dumps({
-                    'audio_capture_sink': '\ud800',
-                    'haptic_assets_dir': '/tmp/\ud800',
-                    'waveform_bus_enabled': True,
-                }))
+            # ensure_ascii=True escapes lone surrogates, so the input file
+            # itself is valid ASCII JSON.
+            Path(path).write_text(json.dumps({
+                'audio_capture_sink': '\ud800',
+                'haptic_assets_dir': '/tmp/\ud800',
+                'waveform_bus_enabled': True,
+            }), encoding='utf-8')
             cfg = Config(path=path)
             self.assertEqual(cfg.get('audio_capture_sink'), '')
             self.assertEqual(cfg.get('haptic_assets_dir'), '')
@@ -551,8 +550,7 @@ class OptInLegacyMigrationTests(unittest.TestCase):
                 'mic_denoise': False,
                 'unknown_key': 'ignored',
             })
-            with open(legacy_path, 'w', encoding='utf-8') as f:
-                f.write(payload)
+            Path(legacy_path).write_text(payload, encoding='utf-8')
             with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': xdg}):
                 cfg = self._migrate(new_path, legacy_path)
             self.assertEqual(cfg.get('speaker_volume'), 42)
@@ -585,8 +583,7 @@ class OptInLegacyMigrationTests(unittest.TestCase):
                 'haptic_asset_max_duration_s': 500,
                 'unknown_key': 'ignored',
             })
-            with open(legacy_path, 'w', encoding='utf-8') as f:
-                f.write(payload)
+            Path(legacy_path).write_text(payload, encoding='utf-8')
             with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': xdg}):
                 cfg = self._migrate(new_path, legacy_path)
             self.assertTrue(os.path.isfile(new_path))

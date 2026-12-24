@@ -102,8 +102,7 @@ class IdentityStoreTests(unittest.TestCase):
             first = store.device_key('usb_serial', 'ABC12345')
             salt_path = os.path.join(directory, 'salt')
             os.chmod(salt_path, 0o600)
-            with open(salt_path, 'wb') as handle:
-                handle.write(b'short')
+            Path(salt_path).write_bytes(b'short')
             store2 = IdentityStore(directory)
             second = store2.device_key('usb_serial', 'ABC12345')
             self.assertTrue(second)
@@ -115,8 +114,7 @@ class IdentityStoreTests(unittest.TestCase):
             with open(corrupt, 'rb') as handle:
                 self.assertEqual(handle.read(), b'short')
             # A second corruption must not overwrite the existing quarantine.
-            with open(salt_path, 'wb') as handle:
-                handle.write(b'x' * 10)
+            Path(salt_path).write_bytes(b'x' * 10)
             store3 = IdentityStore(directory)
             third = store3.device_key('usb_serial', 'ABC12345')
             self.assertTrue(third)
@@ -176,8 +174,7 @@ class IdentityStoreTests(unittest.TestCase):
                     self.assertNotIn(raw_mac, name)
             # Broken directory path must not raise or echo the raw value.
             blocked = os.path.join(tmp, 'not-a-dir')
-            with open(blocked, 'w', encoding='ascii') as handle:
-                handle.write('x')
+            Path(blocked).write_text('x', encoding='ascii')
             broken = IdentityStore(blocked)
             error = None
             try:
