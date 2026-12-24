@@ -6,6 +6,7 @@ This module intentionally depends only on numpy + the Python standard library
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import glob
 import json
 import os
@@ -36,6 +37,35 @@ CHANNELS = 4
 # offline latency baseline model).
 AUDIO_LATENCY_MS = 20
 AUDIO_PROCESS_TIME_MS = 10
+
+
+@dataclass(frozen=True)
+class AudioTuning:
+    """Immutable audio latency/capture tuning snapshot (ADR-0015)."""
+
+    output_latency_ms: int = AUDIO_LATENCY_MS
+    capture_latency_ms: int = AUDIO_LATENCY_MS
+    capture_process_time_ms: int = AUDIO_PROCESS_TIME_MS
+    capture_sink: str = ''
+    capture_policy: str = 'legacy'
+
+    def __post_init__(self):
+        bounds = (
+            ('output_latency_ms', self.output_latency_ms, 0, 10000),
+            ('capture_latency_ms', self.capture_latency_ms, 1, 10000),
+            ('capture_process_time_ms', self.capture_process_time_ms,
+             1, 10000),
+        )
+        for name, value, low, high in bounds:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f'{name} must be an integer, got {value!r}')
+            if not low <= value <= high:
+                raise ValueError(
+                    f'{name} must be in {low}..{high}, got {value}')
+        process = min(self.capture_process_time_ms, self.capture_latency_ms)
+        if process != self.capture_process_time_ms:
+            object.__setattr__(self, 'capture_process_time_ms', process)
+
 
 # ALSA enum values (stable ABI).
 SND_PCM_STREAM_PLAYBACK = 0
@@ -1404,7 +1434,9 @@ class MonitorTap:
     }
 
     def __init__(self, sink=None, source=None, rate=48000, channels=2,
-                 backend='auto', fallback=True, channel_map=None):
+                 backend='auto', fallback=True, channel_map=None,
+                 latency_ms=AUDIO_LATENCY_MS,
+                 process_time_ms=AUDIO_PROCESS_TIME_MS):
         if source and sink:
             raise ValueError('pass either sink or source, not both')
         self.sink = sink
@@ -1412,6 +1444,19 @@ class MonitorTap:
         self.channels = int(channels)
         self.backend = backend
         self.fallback = bool(fallback)
+        if isinstance(latency_ms, bool) or not isinstance(latency_ms, int) \
+                or latency_ms <= 0:
+            raise ValueError(
+                f'latency_ms must be a positive integer, got {latency_ms!r}')
+        if isinstance(process_time_ms, bool) \
+                or not isinstance(process_time_ms, int) \
+                or process_time_ms < 1:
+            raise ValueError(
+                'process_time_ms must be a positive integer, '
+                f'got {process_time_ms!r}')
+        self.latency_ms = latency_ms
+        self.process_time_ms = min(process_time_ms, latency_ms)
+        self._telemetry = None
         if channel_map is None:
             channel_map = self.DEFAULT_CHANNEL_MAPS.get(self.channels)
         self.channel_map = channel_map
@@ -1436,6 +1481,11 @@ class MonitorTap:
             proc = self._proc
             return proc is not None and proc.poll() is None
 
+    def set_telemetry(self, telemetry):
+        """Attach (or detach with ``None``) a latency telemetry collector."""
+        self._telemetry = telemetry
+        return self
+
     def _spawn_parec(self, source, env=None):
         cmd = [
             'parec', '--raw', '--format=float32le',
@@ -1445,8 +1495,8 @@ class MonitorTap:
             cmd.append(f'--channel-map={self.channel_map}')
         cmd += [
             f'--device={source}',
-            f'--latency-msec={AUDIO_LATENCY_MS}',
-            f'--process-time-msec={AUDIO_PROCESS_TIME_MS}',
+            f'--latency-msec={self.latency_ms}',
+            f'--process-time-msec={self.process_time_ms}',
         ]
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1462,7 +1512,7 @@ class MonitorTap:
             names = [self._PW_CHANNEL_NAMES.get(n.strip(), n.strip())
                      for n in self.channel_map.split(',')]
             cmd.append(f'--channel-map={",".join(names)}')
-        cmd += [f'--latency={AUDIO_LATENCY_MS}ms', f'--target={source}', '-']
+        cmd += [f'--latency={self.latency_ms}ms', f'--target={source}', '-']
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0,
@@ -1786,6 +1836,11 @@ class MonitorTap:
             take = avail * frame_bytes
             raw = bytes(self._buf[:take])
             del self._buf[:take]
+        telemetry = self._telemetry
+        if (telemetry is not None and getattr(telemetry, 'enabled', False)
+                and avail < n_frames):
+            telemetry.record_monitor(
+                underrun_block=True, short_samples=n_frames - avail)
         if avail:
             frames = np.frombuffer(raw, dtype='<f4').reshape(avail, self.channels)
             frames = frames.astype(np.float32, copy=True)
@@ -2346,6 +2401,11 @@ class PwOut:
     def __init__(self, sink, rate=RATE, channels=CHANNELS,
                  latency_ms=AUDIO_LATENCY_MS, env=None, transport='auto'):
         sink = validate_sink_target(sink)
+        if any(isinstance(value, bool)
+               for value in (rate, channels, latency_ms)):
+            raise AudioError(
+                f'invalid PwOut audio parameters: rate={rate!r} '
+                f'channels={channels!r} latency_ms={latency_ms!r}')
         try:
             rate = int(rate)
             channels = int(channels)

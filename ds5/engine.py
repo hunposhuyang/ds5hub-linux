@@ -10,6 +10,7 @@ import numpy as np
 
 from . import config as cfgmod
 from . import haptic_catalog, hidproto, triggers
+from .audio import AudioTuning
 from .audio_routing import (
     DEFAULT_SINK_RESTORE_WINDOW,
     AudioModuleSinkCommands,
@@ -19,7 +20,9 @@ from .audio_routing import (
     is_virtual_mic_sink,
     select_switch_default_sink,
 )
+from .btcodec import QualityHapticDownsampler
 from .device import HidDevice, enumerate_devices, find_device
+from .latency_telemetry import LatencyTelemetry
 from .runtime_status import RuntimeSources, RuntimeStatus
 from .sample_clock import SampleClock
 
@@ -290,6 +293,8 @@ class PadLink:
 class Engine:
     def __init__(self, config: cfgmod.Config, manage_bridge=True, clock=None):
         self.config = config
+        self._telemetry = LatencyTelemetry(
+            enabled=bool(self.config.get('latency_telemetry_enabled', False)))
         self.manage_bridge = bool(manage_bridge)
         self.link = None
         self.running = threading.Event()
@@ -375,6 +380,79 @@ class Engine:
         self._calibration_lock = threading.RLock()
         self._calibration_session = None
         self._history = None
+
+    # ---------- latency tuning / bridge options (ADR-0015) ----------
+    def _audio_tuning(self):
+        config = self.config
+        output_latency_ms = config.sanitize(
+            'audio_output_latency_ms',
+            config.get('audio_output_latency_ms', 20))
+        capture_latency_ms = config.sanitize(
+            'audio_capture_latency_ms',
+            config.get('audio_capture_latency_ms', 20))
+        capture_process_time_ms = config.sanitize(
+            'audio_capture_process_time_ms',
+            config.get('audio_capture_process_time_ms', 10))
+        capture_policy = config.sanitize(
+            'audio_capture_backend',
+            config.get('audio_capture_backend', 'legacy'))
+        capture_sink = config.sanitize(
+            'audio_capture_sink', config.get('audio_capture_sink', ''))
+        try:
+            capture_latency_ms = int(capture_latency_ms)
+        except (TypeError, ValueError, OverflowError):
+            capture_latency_ms = 20
+        try:
+            capture_process_time_ms = int(capture_process_time_ms)
+        except (TypeError, ValueError, OverflowError):
+            capture_process_time_ms = 10
+        try:
+            output_latency_ms = int(output_latency_ms)
+        except (TypeError, ValueError, OverflowError):
+            output_latency_ms = 20
+        capture_process_time_ms = max(
+            1, min(capture_process_time_ms, capture_latency_ms))
+        return AudioTuning(
+            output_latency_ms=output_latency_ms,
+            capture_latency_ms=capture_latency_ms,
+            capture_process_time_ms=capture_process_time_ms,
+            capture_sink=capture_sink,
+            capture_policy=capture_policy)
+
+    def _bridge_backend_options(self):
+        config = self.config
+        downsampler = config.sanitize(
+            'bt_haptics_downsampler',
+            config.get('bt_haptics_downsampler', 'legacy'))
+        dither = config.sanitize(
+            'bt_haptics_dither', config.get('bt_haptics_dither', 'none'))
+        noise_shaping = config.sanitize(
+            'bt_haptics_noise_shaping',
+            config.get('bt_haptics_noise_shaping', 'none'))
+        silence_level = config.sanitize(
+            'bt_haptic_silence_level',
+            config.get('bt_haptic_silence_level', 255))
+        max_pending = config.sanitize(
+            'bt_max_pending_packets',
+            config.get('bt_max_pending_packets', 3))
+        latency_byte = config.sanitize(
+            'bt_stream_latency_byte',
+            config.get('bt_stream_latency_byte', 32))
+        iso_queue_max = config.sanitize(
+            'bt_iso_out_queue_max',
+            config.get('bt_iso_out_queue_max', 4))
+        downsampler_obj = None
+        if downsampler == 'quality':
+            downsampler_obj = QualityHapticDownsampler(
+                dither=dither, noise_shaping=noise_shaping)
+        return {
+            'downsampler': downsampler_obj,
+            'haptic_silence_level': int(silence_level),
+            'max_pending_packets': int(max_pending),
+            'latency_byte': int(latency_byte),
+            'iso_out_queue_max': int(iso_queue_max),
+            'telemetry': self._telemetry,
+        }
 
     # ---------- event server ----------
     def _start_event_server(self):
@@ -554,8 +632,13 @@ class Engine:
             sample_pos=lambda: self._sample_clock.position,
             stale_blocks=lambda: self._stale_blocks,
             calibration_session=lambda: self._calibration_session,
+            telemetry=lambda: self._telemetry.snapshot(),
         )
         return RuntimeStatus(sources)
+
+    def telemetry_snapshot(self):
+        """Return the independent schema-1 latency telemetry snapshot."""
+        return self._telemetry.snapshot()
 
     def haptic_status(self):
         view = self.runtime_status().haptics()
@@ -1289,7 +1372,13 @@ class Engine:
             if bt is not None and not self.running.is_set():
                 return
             if bt is not None:
-                b = Bridge()
+                try:
+                    b = Bridge(backend_options=self._bridge_backend_options)
+                except TypeError as exc:
+                    if 'backend_options' not in str(exc):
+                        raise
+                    # Legacy/zero-argument Bridge test doubles.
+                    b = Bridge()
                 b.debug_state = self._debug
                 if hasattr(b, 'set_mic_controls'):
                     b.set_mic_controls(*self._mic_controls())
@@ -1638,13 +1727,28 @@ class Engine:
         self.status.update(snapshot.status_fields())
 
     def _open_audio(self, dev):
+        telemetry = getattr(self, '_telemetry', None)
+        if telemetry is not None:
+            telemetry.enabled = bool(
+                self.config.get('latency_telemetry_enabled', False))
         if not self.running.is_set():
             return False
         self._retire_audio_thread()
         try:
             from .audio import list_dualsense_cards
             from .audio_backend import select_backend
-            backend = select_backend()
+            tuning = self._audio_tuning()
+            if tuning == AudioTuning():
+                backend = select_backend()
+            else:
+                try:
+                    backend = select_backend(tuning=tuning)
+                except TypeError as exc:
+                    if 'tuning' not in str(exc):
+                        raise
+                    backend = select_backend()
+            if telemetry is not None:
+                telemetry.reset_clock_window()
             self._backend = backend
             self.status['audio_backend'] = backend.name
             card = None
@@ -1770,6 +1874,12 @@ class Engine:
             return False
         default = self._routing.current_default(
             BackendSinkCommands(backend))
+        setter = getattr(tap, 'set_telemetry', None)
+        if callable(setter):
+            try:
+                setter(self._telemetry)
+            except Exception:
+                pass
         self._swap_tap(tap)
         self._default_sink = default
         self._tap_channels = int(getattr(tap, 'channels', 2))
@@ -2277,9 +2387,17 @@ class Engine:
             return
         try:
             from .mic import MicBridge
-            mic = MicBridge(source=source, strength=strength,
-                            threshold_db=threshold, rnnoise=rnnoise_on,
-                            backend=backend, routing=self._routing)
+            tuning = self._audio_tuning()
+            mic_kwargs = dict(
+                source=source, strength=strength,
+                threshold_db=threshold, rnnoise=rnnoise_on,
+                backend=backend, routing=self._routing)
+            if (tuning.capture_latency_ms != 20
+                    or tuning.capture_process_time_ms != 10):
+                mic_kwargs['capture_latency_ms'] = tuning.capture_latency_ms
+                mic_kwargs['capture_process_time_ms'] = (
+                    tuning.capture_process_time_ms)
+            mic = MicBridge(**mic_kwargs)
             self._mic = mic
             self._apply_mic_controls(mic, denoise_on, strength, threshold,
                                      rnnoise_on)
@@ -2339,6 +2457,7 @@ class Engine:
         local.stop_event = stop_event
         period = HOP / 48000.0
         next_deadline = time.monotonic()
+        telemetry_expected_start = None
         while (self.running.is_set()
                and (stop_event is None or not stop_event.is_set())):
             link = self.link
@@ -2382,12 +2501,32 @@ class Engine:
                 return
             if not self.running.is_set():
                 return
+            telemetry = getattr(self, '_telemetry', None)
+            late_ms = None
+            if (telemetry is not None
+                    and getattr(telemetry, 'enabled', False)):
+                actual_start = time.monotonic()
+                if telemetry_expected_start is None:
+                    late_ms = 0.0
+                    telemetry_expected_start = actual_start + period
+                else:
+                    late_ms = max(
+                        0.0,
+                        (actual_start - telemetry_expected_start) * 1000.0)
+                    telemetry_expected_start = max(
+                        telemetry_expected_start, actual_start) + period
+                local.deadline_late_ms = late_ms
+            else:
+                telemetry_expected_start = None
             try:
                 self._process_block(block, token=token, clock=clock,
                                     mixer=mixer)
             except Exception as exc:
                 self.status['error'] = f'dsp: {exc}'
                 time.sleep(0.005)
+            finally:
+                if late_ms is not None:
+                    local.deadline_late_ms = None
             next_deadline += period
             now = time.monotonic()
             if now < next_deadline:
@@ -2428,6 +2567,10 @@ class Engine:
             return wl, wr
 
     def _process_block(self, block, token=_UNSET, clock=_UNSET, mixer=_UNSET):
+        telemetry = getattr(self, '_telemetry', None)
+        tel_enabled = bool(
+            telemetry is not None and getattr(telemetry, 'enabled', False))
+        t0 = time.perf_counter() if tel_enabled else None
         with self._audio_process_lock:
             explicit_token = None if token is _UNSET else token
             if explicit_token is not None:
@@ -2437,6 +2580,12 @@ class Engine:
                     # Stale audio generation: no state/clock/output changes.
                     self._stale_blocks += 1
                     self.status['stale_blocks'] = self._stale_blocks
+                    if tel_enabled:
+                        clock_stale = getattr(self, '_sample_clock', None)
+                        sample_pos = (clock_stale.position
+                                      if clock_stale is not None else 0)
+                        telemetry.record_block(
+                            sample_pos, 0.0, stale=1)
                     return
             clock_obj = (getattr(self, '_sample_clock', None)
                          if clock is _UNSET else clock)
@@ -2444,6 +2593,11 @@ class Engine:
                          if mixer is _UNSET else mixer)
             advance_len = HOP
             wl = wr = None
+            mixer_ms = None
+            if tel_enabled:
+                local = getattr(self, '_audio_local', None)
+                if local is not None:
+                    local.write_stale = False
             try:
                 left = block[:, 0].astype(np.float64)
                 right = block[:, 1].astype(np.float64)
@@ -2454,7 +2608,16 @@ class Engine:
                     # cleanup side effects, but its returned audio must never
                     # pollute the silent output or the planned sample advance.
                     silent = np.zeros(HOP, np.float32)
-                    self._apply_mixer(mixer_obj, silent, silent.copy(), False)
+                    if tel_enabled:
+                        m0 = time.perf_counter()
+                        try:
+                            self._apply_mixer(
+                                mixer_obj, silent, silent.copy(), False)
+                        finally:
+                            mixer_ms = (time.perf_counter() - m0) * 1000.0
+                    else:
+                        self._apply_mixer(
+                            mixer_obj, silent, silent.copy(), False)
                     wl = np.zeros(HOP, np.float32)
                     wr = np.zeros(HOP, np.float32)
                     advance_len = HOP
@@ -2464,7 +2627,15 @@ class Engine:
                     # Output length follows the actual DSP output samples (HOP
                     # in production), never the arbitrary input block length.
                     advance_len = len(wl)
-                    wl, wr = self._apply_mixer(mixer_obj, wl, wr, True)
+                    if tel_enabled:
+                        m0 = time.perf_counter()
+                        try:
+                            wl, wr = self._apply_mixer(
+                                mixer_obj, wl, wr, True)
+                        finally:
+                            mixer_ms = (time.perf_counter() - m0) * 1000.0
+                    else:
+                        wl, wr = self._apply_mixer(mixer_obj, wl, wr, True)
                     advance_len = len(wl)
                 if advance_len < 0:
                     advance_len = 0
@@ -2478,39 +2649,84 @@ class Engine:
                         clock_obj.advance(int(advance_len))
                 except Exception:
                     pass
+                if tel_enabled:
+                    self._record_block_telemetry(
+                        telemetry, t0, clock_obj, mixer_ms)
                 raise
             if clock_obj is not None and advance_len > 0:
                 clock_obj.advance(int(advance_len))
+            if tel_enabled:
+                self._record_block_telemetry(
+                    telemetry, t0, clock_obj, mixer_ms)
+
+    def _record_block_telemetry(self, telemetry, t0, clock_obj, mixer_ms):
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        local = getattr(self, '_audio_local', None)
+        late = (getattr(local, 'deadline_late_ms', None)
+                if local is not None else None)
+        deadline_late_ms = 0.0 if late is None else float(late)
+        write_ms = (getattr(local, 'write_ms', None)
+                    if local is not None else None)
+        cue_drain_ms = (getattr(local, 'cue_drain_ms', None)
+                        if local is not None else None)
+        write_stale = (bool(getattr(local, 'write_stale', False))
+                       if local is not None else False)
+        if local is not None:
+            local.write_stale = False
+        sample_pos = clock_obj.position if clock_obj is not None else 0
+        telemetry.record_block(
+            sample_pos=sample_pos, process_ms=total_ms,
+            deadline_late_ms=deadline_late_ms,
+            mixer_ms=mixer_ms, write_ms=write_ms,
+            cue_drain_ms=cue_drain_ms,
+            stale=1 if write_stale else 0,
+            dropped_events=0, inbox_due_rejected=0)
 
     def _write_audio(self, wl, wr, token=None):
         local = getattr(self, '_audio_local', None)
-        stop_event = getattr(local, 'stop_event', None)
-        write_error = None
-        out = None
-        with self._audio_io_lock:
-            if token is not None and token != self._audio_generation:
-                self._stale_blocks += 1
-                self.status['stale_blocks'] = self._stale_blocks
-                return
-            if stop_event is not None and stop_event.is_set():
-                return
-            out = self._out
-            if out is None:
-                return
-            n = len(wl)
-            # Speaker channels stay silent here: the pad speaker is fed only by
-            # the system output stream when the user selects the DualSense sink.
-            buf = np.zeros((n, 4), np.float32)
-            if not self._sink_mute:
-                buf[:, 2] = np.clip(wl, -1, 1)
-                buf[:, 3] = np.clip(wr, -1, 1)
-            try:
-                out.write_floats(buf)
-            except Exception as exc:
-                write_error = exc
-        if write_error is not None:
-            self._drop_audio_output(
-                expected=out, error=f'alsa: {write_error}')
+        telemetry = getattr(self, '_telemetry', None)
+        tel_enabled = bool(
+            telemetry is not None and getattr(telemetry, 'enabled', False))
+        if tel_enabled and local is None:
+            local = threading.local()
+            self._audio_local = local
+        t0 = time.perf_counter() if tel_enabled else None
+        try:
+            stop_event = getattr(local, 'stop_event', None)
+            write_error = None
+            out = None
+            with self._audio_io_lock:
+                if token is not None and token != self._audio_generation:
+                    self._stale_blocks += 1
+                    self.status['stale_blocks'] = self._stale_blocks
+                    if local is not None:
+                        local.write_stale = True
+                    return
+                if stop_event is not None and stop_event.is_set():
+                    return
+                out = self._out
+                if out is None:
+                    return
+                n = len(wl)
+                # Speaker channels stay silent here: the pad speaker is fed only
+                # by the system output stream when the user selects the DualSense sink.
+                buf = np.zeros((n, 4), np.float32)
+                if not self._sink_mute:
+                    buf[:, 2] = np.clip(wl, -1, 1)
+                    buf[:, 3] = np.clip(wr, -1, 1)
+                try:
+                    out.write_floats(buf)
+                except Exception as exc:
+                    write_error = exc
+            if write_error is not None:
+                self._drop_audio_output(
+                    expected=out, error=f'alsa: {write_error}')
+        finally:
+            if tel_enabled:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                if local is not None:
+                    local.write_ms = elapsed
+                    local.cue_drain_ms = 0.0
 
     # ---------- speaker / trigger cleanup ----------
     def _apply_triggers_off(self, link=None):
@@ -2667,6 +2883,10 @@ class Engine:
             return self._out is out
 
     def _tick(self):
+        telemetry = getattr(self, '_telemetry', None)
+        if telemetry is not None:
+            telemetry.enabled = bool(
+                self.config.get('latency_telemetry_enabled', False))
         if not self.running.is_set() or self.link is None:
             return
         if self._out is None:

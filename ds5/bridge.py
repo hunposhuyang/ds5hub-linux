@@ -504,7 +504,9 @@ class BridgeBackend(DeviceBackend):
     REAPER_POLL_INTERVAL = 0.05
 
     def __init__(self, bt: HidDevice, clock=None, sleep=None, *,
-                 pipeline=None, reservoir=None, downsampler=None):
+                 pipeline=None, reservoir=None, downsampler=None,
+                 haptic_silence_level=None, max_pending_packets=None,
+                 latency_byte=None, iso_out_queue_max=None, telemetry=None):
         super().__init__()
         self.bt = bt
         self.debug = None
@@ -518,14 +520,39 @@ class BridgeBackend(DeviceBackend):
         self.hid_in = None
         self.hid_in_queue = deque()
         self.iso_out_queue = deque()
+        self._iso_out_meta = deque()
+        self.telemetry = telemetry
+        if iso_out_queue_max is None:
+            self.ISO_OUT_QUEUE_MAX = type(self).ISO_OUT_QUEUE_MAX
+        else:
+            if isinstance(iso_out_queue_max, bool):
+                raise ValueError('iso_out_queue_max must be a positive int')
+            try:
+                limit = int(iso_out_queue_max)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(
+                    'iso_out_queue_max must be a positive int') from None
+            if not 1 <= limit <= 16:
+                raise ValueError(
+                    'iso_out_queue_max must be in 1..16, got '
+                    f'{iso_out_queue_max!r}')
+            self.ISO_OUT_QUEUE_MAX = limit
         if pipeline is not None:
             if reservoir is not None or downsampler is not None:
                 raise ValueError(
                     'pipeline cannot be combined with reservoir/downsampler')
+            if (haptic_silence_level is not None
+                    or max_pending_packets is not None
+                    or latency_byte is not None):
+                raise ValueError(
+                    'pipeline cannot be combined with pipeline options')
             self.pipeline = pipeline
         else:
             self.pipeline = BtStreamPipeline(
-                reservoir=reservoir, downsampler=downsampler)
+                reservoir=reservoir, downsampler=downsampler,
+                haptic_silence_level=haptic_silence_level,
+                max_pending_packets=max_pending_packets,
+                latency_byte=latency_byte)
         self.seq = 0
         self.rx_bt = 0
         self.rx_usb_out = 0
@@ -788,11 +815,52 @@ class BridgeBackend(DeviceBackend):
         if not data:
             return
         with self._iso_out_cv:
-            if len(self.iso_out_queue) >= self.ISO_OUT_QUEUE_MAX:
-                self.iso_out_queue.popleft()
+            telemetry = self.telemetry
+            tel_enabled = bool(
+                telemetry is not None
+                and getattr(telemetry, 'enabled', False))
+            queue = self.iso_out_queue
+            meta = self._iso_out_meta
+            consistent = True
+            if tel_enabled:
+                consistent = len(meta) == len(queue)
+                if not consistent:
+                    meta.clear()
+            if len(queue) >= self.ISO_OUT_QUEUE_MAX:
+                queue.popleft()
+                if tel_enabled and consistent and meta:
+                    meta.popleft()
                 self.pipeline.record_iso_out_drop()
-            self.iso_out_queue.append(data)
+            queue.append(data)
+            if tel_enabled:
+                if len(meta) == len(queue) - 1:
+                    meta.append((self._now(), len(data)))
+                telemetry.record_iso_queue(
+                    len(queue), age_ms=None,
+                    available=(len(meta) == len(queue)))
             self._iso_out_cv.notify()
+
+    def refresh_telemetry(self):
+        """Refresh ISO queue telemetry after external queue mutation."""
+        telemetry = getattr(self, 'telemetry', None)
+        if telemetry is None or not getattr(telemetry, 'enabled', False):
+            return
+        with self._iso_out_cv:
+            queue_len = len(self.iso_out_queue)
+            available = len(self._iso_out_meta) == queue_len
+        telemetry.record_iso_queue(
+            queue_len, age_ms=None, available=available)
+
+    def _record_bt_telemetry(self):
+        telemetry = getattr(self, 'telemetry', None)
+        if telemetry is None or not getattr(telemetry, 'enabled', False):
+            return
+        try:
+            pending_len = sum(self.pipeline.pending_lengths())
+            mode = self.pipeline.metrics()['mode']
+        except Exception:
+            return
+        telemetry.record_bt(pending_len, mode)
 
     def _speaker_gain(self):
         state = self.uac_state
@@ -1118,7 +1186,26 @@ class BridgeBackend(DeviceBackend):
                     self._iso_out_cv.wait(0.05)
                 if self.stop.is_set():
                     return
+                queue_before = len(self.iso_out_queue)
                 frames = self.iso_out_queue.popleft()
+                telemetry = self.telemetry
+                if (telemetry is not None
+                        and getattr(telemetry, 'enabled', False)):
+                    meta = self._iso_out_meta
+                    if len(meta) == queue_before:
+                        if meta:
+                            enqueued, _byte_len = meta.popleft()
+                            age_ms = (self._now() - enqueued) * 1000.0
+                        else:
+                            age_ms = None
+                        telemetry.record_iso_queue(
+                            len(self.iso_out_queue), age_ms=age_ms,
+                            available=True)
+                    else:
+                        meta.clear()
+                        telemetry.record_iso_queue(
+                            len(self.iso_out_queue), age_ms=None,
+                            available=False)
             try:
                 self.on_iso_out(frames)
             except Exception as exc:
@@ -1143,6 +1230,7 @@ class BridgeBackend(DeviceBackend):
             if ticket is None:
                 self._sleep(0.001)
                 next_at = self._now()
+                self._record_bt_telemetry()
                 return next_at, True
             delay = next_at - self._now()
             if delay > 0:
@@ -1210,6 +1298,7 @@ class BridgeBackend(DeviceBackend):
                             ok = self._write_bt_locked(report)
                     else:
                         ok = self._write_bt_locked(report)
+            self._record_bt_telemetry()
             if idle:
                 return next_at, True
             if not ok:
@@ -1432,6 +1521,7 @@ class BridgeBackend(DeviceBackend):
                         with self.lock:
                             self.mic_enabled = False
                             self.iso_out_queue.clear()
+                            self._iso_out_meta.clear()
                             self.pipeline.clear()
                             self.hid_in = None
                             self.hid_in_queue.clear()
@@ -1469,8 +1559,10 @@ class Bridge:
 
     def __init__(self, port=3240, busid='1-1', *, sysfs_root=None, dev_root=None,
                  vhci_root=None, helper_runner=None, sleep=None,
-                 input_timeout=None, poll_interval=None):
+                 input_timeout=None, poll_interval=None,
+                 backend_options=None):
         self._requested_port = int(port)
+        self.backend_options = backend_options
         self.port = int(port)
         self.busid = busid
         self.sysfs_root = sysfs_root
@@ -2080,7 +2172,10 @@ class Bridge:
                                 f'无法隐藏必需的 joystick 输入节点 {path}')
                 if hide_errors:
                     raise RuntimeError('; '.join(hide_errors))
-                backend = BridgeBackend(dev)
+                options = getattr(self, 'backend_options', None)
+                if callable(options):
+                    options = options()
+                backend = BridgeBackend(dev, **(options or {}))
                 backend.debug = getattr(self, 'debug_state', None)
                 if self._mic_controls is not None:
                     backend.set_mic_controls(*self._mic_controls)

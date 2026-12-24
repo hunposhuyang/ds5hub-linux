@@ -140,7 +140,9 @@ class BtStreamPipeline:
     _PENDING_FIELDS = ('opus_pending', 'haptic_pending')
 
     def __init__(self, *, reservoir=None, downsampler=None,
-                 stream_builder=None, haptics_only_builder=None):
+                 stream_builder=None, haptics_only_builder=None,
+                 haptic_silence_level=None, max_pending_packets=None,
+                 latency_byte=None):
         self._lock = threading.Lock()
         if reservoir is None:
             reservoir = SpeakerReservoir()
@@ -151,6 +153,24 @@ class BtStreamPipeline:
         self._stream_builder = stream_builder or hidproto.stream_report
         self._haptics_only_builder = (
             haptics_only_builder or hidproto.haptics_only_report)
+        if haptic_silence_level is None:
+            haptic_silence_level = self.HAPTIC_SILENCE_LEVEL
+        if max_pending_packets is None:
+            max_pending_packets = self.MAX_PENDING_PACKETS
+        if latency_byte is None:
+            latency_byte = hidproto.STREAM_DEFAULT_LATENCY
+        self._haptic_silence_level = self._coerce_int_option(
+            haptic_silence_level, 'haptic_silence_level',
+            minimum=0, maximum=32767)
+        self.MAX_PENDING_PACKETS = self._coerce_int_option(
+            max_pending_packets, 'max_pending_packets',
+            minimum=1, maximum=8)
+        latency_byte = self._coerce_int_option(
+            latency_byte, 'latency_byte', minimum=0, maximum=255)
+        if latency_byte not in (16, 32, 64):
+            raise ValueError(
+                f'latency_byte must be one of (16, 32, 64), got {latency_byte}')
+        self._latency_byte = latency_byte
 
         self._mode = STREAM_MODE_IDLE
         self._generation = 0
@@ -176,6 +196,19 @@ class BtStreamPipeline:
         self._bt_write_errors = 0
         self._spk_peak = 0.0
         self._hap_in_peak = 0.0
+
+    @staticmethod
+    def _coerce_int_option(value, name, *, minimum, maximum=None):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (int, np.integer)):
+            raise ValueError(f'{name} must be an integer, got {value!r}')
+        number = int(value)
+        if number < minimum or (maximum is not None and number > maximum):
+            if maximum is None:
+                raise ValueError(f'{name} must be >= {minimum}, got {number}')
+            raise ValueError(
+                f'{name} must be in {minimum}..{maximum}, got {number}')
+        return number
 
     # --- public observation / deterministic test seams ---
     def metrics(self):
@@ -319,7 +352,7 @@ class BtStreamPipeline:
         spk_sample = float(speaker_peak) / 32768.0
         hap_sample = float(hap_peak) / 32768.0
         speaker_active = speaker_peak > int(self.STREAM_SILENCE_LEVEL)
-        haptic_active = hap_peak > int(self.HAPTIC_SILENCE_LEVEL)
+        haptic_active = hap_peak > int(self._haptic_silence_level)
         with self._lock:
             self._spk_peak = max(self._spk_peak * 0.995, spk_sample)
             self._hap_in_peak = max(self._hap_in_peak * 0.995, hap_sample)
@@ -500,19 +533,30 @@ class BtStreamPipeline:
         if plan.kind == WRITE_KIND_HAPTICS_ONLY:
             with self._lock:
                 audio_seq = self._audio_seq
-            report = self._haptics_only_builder(
-                haptics64=plan.haptic, seq=seq, mic=plan.mic,
-                audio_seq=audio_seq)
+            if self._latency_byte == hidproto.STREAM_DEFAULT_LATENCY:
+                report = self._haptics_only_builder(
+                    haptics64=plan.haptic, seq=seq, mic=plan.mic,
+                    audio_seq=audio_seq)
+            else:
+                report = self._haptics_only_builder(
+                    haptics64=plan.haptic, seq=seq, mic=plan.mic,
+                    audio_seq=audio_seq, latency=self._latency_byte)
             with self._lock:
                 self._audio_seq = (audio_seq + 1) & 0xFF
             return report, replace(plan, audio_seq=audio_seq)
         with self._lock:
             audio_seq = self._audio_seq
             self._audio_seq = (audio_seq + 1) & 0xFF
-        report = self._stream_builder(
-            common47=plan.common47, haptics64=plan.haptic,
-            opus200=plan.opus, seq=seq, mic=plan.mic,
-            audio_seq=audio_seq)
+        if self._latency_byte == hidproto.STREAM_DEFAULT_LATENCY:
+            report = self._stream_builder(
+                common47=plan.common47, haptics64=plan.haptic,
+                opus200=plan.opus, seq=seq, mic=plan.mic,
+                audio_seq=audio_seq)
+        else:
+            report = self._stream_builder(
+                common47=plan.common47, haptics64=plan.haptic,
+                opus200=plan.opus, seq=seq, mic=plan.mic,
+                audio_seq=audio_seq, latency=self._latency_byte)
         return report, replace(plan, audio_seq=audio_seq)
 
     def on_write_failure(self, plan, result):

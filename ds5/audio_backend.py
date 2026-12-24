@@ -49,8 +49,9 @@ class AudioBackend:
 
     name = 'base'
 
-    def __init__(self, probe):
+    def __init__(self, probe, tuning=None):
         self.probe = probe
+        self.tuning = tuning or audio_mod.AudioTuning()
 
     @property
     def capabilities(self):
@@ -126,7 +127,11 @@ class PulseBackend(AudioBackend):
         if sink and self.probe.has_tool('pacat'):
             out = None
             try:
-                out = audio_mod.PwOut(sink, transport='pulse')
+                out_kwargs = {'transport': 'pulse'}
+                if (self.tuning.output_latency_ms
+                        != audio_mod.AUDIO_LATENCY_MS):
+                    out_kwargs['latency_ms'] = self.tuning.output_latency_ms
+                out = audio_mod.PwOut(sink, **out_kwargs)
                 out.open()
                 return out
             except Exception as exc:
@@ -166,6 +171,11 @@ class PulseBackend(AudioBackend):
             fallback=False)
         if plan.channel_map is not None:
             kwargs['channel_map'] = plan.channel_map
+        if (self.tuning.capture_latency_ms != audio_mod.AUDIO_LATENCY_MS
+                or self.tuning.capture_process_time_ms
+                != audio_mod.AUDIO_PROCESS_TIME_MS):
+            kwargs['latency_ms'] = self.tuning.capture_latency_ms
+            kwargs['process_time_ms'] = self.tuning.capture_process_time_ms
         tap = audio_mod.MonitorTap(**kwargs)
         tap.start()
         return tap
@@ -256,7 +266,11 @@ class PipeWireBackend(AudioBackend):
         if sink and self.probe.has_tool('pw-cat') and self.probe.pw_cat_raw:
             out = None
             try:
-                out = audio_mod.PwOut(sink, transport='pipewire')
+                out_kwargs = {'transport': 'pipewire'}
+                if (self.tuning.output_latency_ms
+                        != audio_mod.AUDIO_LATENCY_MS):
+                    out_kwargs['latency_ms'] = self.tuning.output_latency_ms
+                out = audio_mod.PwOut(sink, **out_kwargs)
                 out.open()
                 return out
             except Exception as exc:
@@ -286,7 +300,7 @@ class PipeWireBackend(AudioBackend):
                 and self.probe.pulse_list_ok
                 and self.probe.has_tool('pactl')
                 and self.probe.has_tool('parec')):
-            return PulseBackend(self.probe).open_monitor(sink)
+            return PulseBackend(self.probe, self.tuning).open_monitor(sink)
         cap = self.probe.capability('monitor')
         raise AudioError(cap.reason or '纯 PipeWire 原生系统监听暂不支持')
 
@@ -334,14 +348,15 @@ class AlsaBackend(AudioBackend):
         raise AudioError(cap.reason or '无音频服务器，虚拟麦克风不可用')
 
 
-def select_backend(env=None, probe=None):
+def select_backend(env=None, probe=None, tuning=None):
     """Pick the best available backend without user configuration."""
     probe = probe or probe_audio(env)
+    tuning = tuning or audio_mod.AudioTuning()
     if (probe.pulse_connected and probe.pulse_local and probe.pulse_list_ok
             and probe.has_tool('pactl') and probe.has_tool('pacat')):
-        return PulseBackend(probe)
+        return PulseBackend(probe, tuning)
     if (probe.pipewire_connected and probe.pw_cat_raw
             and probe.has_tool('pw-cat')
             and (probe.has_tool('pw-dump') or probe.has_tool('pw-cli'))):
-        return PipeWireBackend(probe)
-    return AlsaBackend(probe)
+        return PipeWireBackend(probe, tuning)
+    return AlsaBackend(probe, tuning)

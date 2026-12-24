@@ -48,6 +48,13 @@ STOP_JOIN_TIMEOUT = 1.5
 _UNSET = object()
 
 
+def _capture_int_option(value, default):
+    """Return *value* when it is a positive non-bool int, else *default*."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return default
+    return value
+
+
 class MicDenoise:
     """Realtime spectral-gate noise reducer for mono float32 audio."""
 
@@ -480,7 +487,8 @@ class MicBridge:
     def __init__(self, source=None, sink_name=DEFAULT_SINK_NAME, strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
                  enabled=True, rnnoise=False, backend=None, sink_commands=None,
-                 routing=None):
+                 routing=None, capture_latency_ms=20,
+                 capture_process_time_ms=10):
         self.source = source
         self.sink_name = sink_name
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
@@ -488,6 +496,10 @@ class MicBridge:
                                   threshold_db=threshold_db, rnnoise=rnnoise)
         self._denoise = self.denoise
         self.capture_backend = capture_backend
+        self.capture_latency_ms = _capture_int_option(capture_latency_ms, 20)
+        self.capture_process_time_ms = min(
+            _capture_int_option(capture_process_time_ms, 10),
+            self.capture_latency_ms)
         self._backend = backend
         if sink_commands is not None:
             self._sink_commands = sink_commands
@@ -612,13 +624,19 @@ class MicBridge:
         if backend_obj is not None and mode == 'auto':
             mode = 'parec' if backend_obj.name == 'pulse' else 'pwcat'
         cmds = []
+        latency_ms = self.capture_latency_ms
+        process_time_ms = self.capture_process_time_ms
         pw_cmd = [
             'pw-cat', '--record', '--raw', '--format=f32',
-            f'--rate={RATE}', '--channels=1', f'--target={source}', '-']
+            f'--rate={RATE}', '--channels=1']
+        if latency_ms != 20:
+            pw_cmd.append(f'--latency={latency_ms}ms')
+        pw_cmd += [f'--target={source}', '-']
         pa_cmd = [
             'parec', '--raw', '--format=float32le',
             f'--rate={RATE}', '--channels=1', f'--device={source}',
-            '--latency-msec=20', '--process-time-msec=10']
+            f'--latency-msec={latency_ms}',
+            f'--process-time-msec={process_time_ms}']
         if mode == 'pwcat':
             if backend_obj is not None and backend_obj.name == 'pulse':
                 raise AudioError(
