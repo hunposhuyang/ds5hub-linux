@@ -2,6 +2,32 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.7] - 2026-12-24
+
+### 新增
+
+- 新增 `ds5/haptic_catalog.py`（仅标准库依赖叶子）：`MISSING` 哨兵、不可变 `EventSpec`/`HapticCatalog` 与 `DEFAULT_CATALOG`（11 个瞬态事件/46 个变体、2 个层事件/5 个变体，保持顺序、默认变体与强度/声像默认值和范围）、`CatalogError(ValueError)` 及 `UnknownEvent`/`UnknownVariant`/`InvalidArgument` 子类、wire/studio 四个命名 builder（`build_wire_event`/`build_wire_layer`/`build_studio_event`/`build_studio_layer`）、层 id 校验/清洗与 `MAX_SEQ`/`MAX_LAYER_ID_LEN` 等常量；`Event`/`Layer` 冻结 dataclass 迁入该模块。
+- 新增 GTK-free `ui/haptic_metadata.py`：从 `ui/haptic_page.py` 原样迁出 `EVENT_LABELS`/`LAYER_LABELS`/`DEMO_SEQUENCES`，提供 `validate_catalog()` 双向标签覆盖、演示序列引用/范围与生成层 id 唯一性/长度检查。
+
+### 变更
+
+- `ds5/event_proto.py`：`TRANSIENT_VARIANTS`/`LAYER_VARIANTS` 改为由 `DEFAULT_CATALOG` 生成（保持普通 dict/tuple 类型与键顺序），`Event`/`Layer` 与 `ds5.event_synth` 重导出同一类对象；`_parse_event`/`_parse_layer` 委托 wire builder，并将 `CatalogError` 精确映射为 `ProtocolError(code, msg, fatal=False)`，保留错误码/文案/校验顺序/缺失 vs 显式 `None`/`on=False` 显式字段校验/`10**400` → `bad_request`。`__module__` 变为 `ds5.haptic_catalog`，当前 pickle 可往返。
+- wire 与 studio 双 profile 语义保持不变：wire 默认强度 0.6/层 0.4、拒绝布尔/非数字/非有限值与显式 `None`；studio 默认 1.0/0.0，`str()`/`float()` 强转、接受 bool/数字字符串、保持 NaN/±inf 夹取方向、`on=False` 忽略其余字段、空 id `InvalidArgument`，仅合法命令的整数 `10**400` 经 `float()` 产生 `OverflowError` 逃逸。
+- `ds5/event_synth.py`：配方数值/算法/种子不变；导入时经新增 `build_recipe_tables()` 校验精确覆盖（base 与目录事件一一对应、非 default 变体必须显式 override、default 不允许 override、override 键/字段/范围合法、允许空映射、所有问题聚合为 `RecipeCoverageError(ValueError)`）；删除 `_GENERIC_RECIPE`、缺 base 静默跳过与首变体回退；新增可注入 `resolve_transient_recipe`/`resolve_layer_recipe`（未知事件 no-op、未知变体回退 default、目录声明但配方缺失抛 `RecipeCoverageError`）。
+- `ds5/engine.py`：`studio_event`/`studio_layer` 改用目录 studio builder，保留签名、无 inbox 先返回 `False`、`try` 同时覆盖 builder 与 `inbox.put`、`(TypeError, ValueError)` → `False`、`OverflowError` 逃逸、`STUDIO_SESSION_ID=0` 与 `studio_clear` 行为。
+- `ui/haptic_page.py`：按 `DEFAULT_CATALOG` 顺序构建瞬态/层控件，试听 handler 闭包捕获变体元组并保留 `default` 兜底，继续重导出旧标签/演示常量。
+- 行为保持与范围：无 inbox 先 `False`、wire 合法命令输出与错误契约、studio 强转/溢出边界均保持；未实现 P0-04/P1-05、`due_sample`/时间戳、波形素材或素材播放引擎；已知问题 #11/#12/#13 未在本版修复。
+
+### 构建与测试
+
+- 新增 `tests/test_haptic_catalog.py`（21 项）与 `tests/test_haptic_metadata.py`（6 项），补充 `tests/test_event_proto.py`、`tests/test_event_synth.py`、`tests/test_engine_debug_studio.py`、`tests/test_behavior_boundaries.py` 与 `tests/test_ui_logic.py`；覆盖目录/值对象、双 profile 差异、错误映射、配方覆盖与 resolver、studio 路径、UI 元数据/页面迁移。
+- 完整测试 1491 项通过，跳过 12 项均为环境相关（硬件/ALSA 4 项；无 PyGObject 环境另跳过 8 项托盘测试）。
+- baseline mixer 确定性字段保持一致，`tools/ds5_benchmark.py --mode boundary --strict` 通过；timeline golden 未改并通过。
+
+### 文档
+
+- 新增 `docs/adr/0010-haptic-catalog-single-source.md`（Proposed），`docs/adr/README.md` 索引加入 0010；`GLOSSARY.md` 新增事件目录（haptic catalog）；更新本变更记录与 `VERSION`。
+
 ## [0.3.6] - 2026-12-24
 
 ### 新增
