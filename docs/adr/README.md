@@ -26,6 +26,7 @@
 | [0008](0008-calibration-workflow-ownership.md) | 校准工作流所有权与基线边界 | Proposed |
 | [0009](0009-usbip-backend-ports-uac-ownership.md) | USB/IP 设备后端端口显式化与 UAC 状态所有权 | Proposed |
 | [0010](0010-haptic-catalog-single-source.md) | 触觉事件目录单源化与命令构建边界 | Proposed |
+| [0011](0011-haptic-profile-hot-reconfigure.md) | 触觉 DSP 配置原地热重配置 | Proposed |
 
 ## 基线测量
 

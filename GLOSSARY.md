@@ -89,3 +89,8 @@ _Avoid_：音频缓存、audio_values、共享音频表
 设备后端向 USB/IP 服务端暴露的显式回调集合（HID、UAC、等时音频），调用方直接
 调用端口方法而不按名称动态查找。
 _Avoid_：backend hook、回调字典、鸭子类型回调
+
+**触觉 DSP 配置（haptic DSP profile）**：
+描述音频转触觉 DSP 的频段分析、载波与输出增益的参数集合，支持 schema 校验与
+原地热重配置。
+_Avoid_：DSP 预设、haptic preset、触觉均衡器

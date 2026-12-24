@@ -2,6 +2,33 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.8] - 2026-12-24
+
+### 新增
+
+- `ds5/haptic_profiles.py`（仅标准库）新增 `RATE = 48000` 采样率单源、`validate_profile` 与 `resolve_from_config_snapshot`：封闭 profile key、必填键/类型（非 bool 有限数值）/范围校验（`floor_pct` `[0.1,100]`、`floor_ms` `[1,60000]`、`span_hz` `[1,2000]`、`mask_floor` `[0,1]`、`onset` `[1e-3,1000]`、`accent_db` `[-120,120]`、`bands` 1–8 项且每项 6 元组 `lo>=0`、`lo<hi<=RATE/2`、`thr_db` `[-200,0]`、`gdb` `[-240,120]`、`release_ms` `[1,60000]`、`carrier` `[1,RATE/2)`、`output_gain` 缺省 `1.0` 且显式值 `[0,4]`）、未知键/缺失键/非法值抛 `ValueError` 且不修改输入，返回归一化深拷贝（标量 `float`、`bands` 新 `list[tuple]` 并包含 `output_gain`）；`resolve_from_config_snapshot` 一次读取四个 haptic 配置键，同源计算 profile（`resolve_profile` 钳制语义）与 signature（旧 `config_signature` 原始有限数值不钳制口径）。
+- `ds5/dsp.py` 新增 `HapticEngine.reconfigure(profile) -> bool`：非法 profile 抛 `ValueError` 无副作用，band 数不兼容返回 `False` 无副作用，等价 profile 返回 `True` no-op，兼容 profile 先构建全部替代参数再原子提交；原地更新左右 `gl`/`gr` 的 `p`/`rise`/`fall`/`span`、`ml`/`mr` 的 `bands`/`idx`/`rel`、`carriers`/`_phases_base`/`_dphase`，更新 `profile`/`output_gain`/`_output_gain_target`。
+- 新增 `tests/test_dsp_reconfigure.py`（19 项）；扩展 `tests/test_haptic_profiles.py`、`tests/test_engine_debug_studio.py` 与 `tests/test_baseline_measure.py`；覆盖 schema/快照/失败矩阵/状态保留/增益 ramp/相位连续/Engine 回退与基线确定性字段。
+
+### 变更
+
+- `ds5/haptic_profiles.py`：`dsp.RATE` 改为从该模块导入；`_boost_gain_db` 将频段增益结果钳制到 `[-240,120]`，修复极小正 boost 乘数生成非法 `gdb` 导致构造失败；旧 `resolve_profile`/`resolve_from_config`/`config_signature` 语义保持不变（仅极端 boost 频段增益被钳制到合法范围）。
+- `ds5/dsp.py`：`HapticEngine.__init__` 与 `reconfigure` 共用 `validate_profile`，构造校验并归一化 profile、保留独立 `profile`/`gl.p`/`gr.p`/`ml.bands`/`mr.bands` 副本，非法 profile（含旧版静默回退的非法 `output_gain`/越界值）直接抛 `ValueError`；初始 `_output_gain_current = output_gain` 无启动 ramp；`output_gain` 为公开只读目标值，改值须经 `reconfigure`。构造与 `reconfigure` 共享 side/mapper/carrier 参数辅助；`reconfigure` 保留 STFT、底噪 `H`/`prev_log`/`flux_hist`/`enhance`/`lock`、频段包络 `env`、`AutoGain` 全状态、`phase`/`prev_amp_l/r`/`right_phase`/`_frac`/`_z_hop`/`_idle` 等状态；载波频率切换保持 `phase` 连续并保留右声道反相偏移，频段复用既有包络与幅度 ramp。
+- `ds5/dsp.py`：输出增益变化在下一有效 `process` 块内使用 `_frac[0]` 一维 smoothstep（1 HOP=10 ms）从旧值平滑到新目标，输出保持 `(HOP,)`/`float32`/`[-1,1]` 钳制，块末提交当前值，后续块走旧标量路径（`current == target` 时）；空闲快速路径同步 `_output_gain_current` 为目标的增益，恢复有声直接使用新目标。
+- `ds5/engine.py`：`_make_dsp` 改用一次 `resolve_from_config_snapshot` 同源得到 `(profile, signature)`，构造成功后才原子提交引擎与签名，快照/构造异常记录 warning 并保留旧值；`_maybe_refresh_dsp_profile` 在无引擎时调用 `_make_dsp`，廉价签名相等早退，签名变化后读同源快照并在 `sig2 == current` 时早退；有可调用 `reconfigure` 时 `True` 保持对象并提交 `sig2`、`False` 用新 profile 重建（失败保留旧）、`ValueError` 不重建而保留旧引擎、提交 `sig2` 并记录单次 warning 避免每块重复；无 `reconfigure`（如测试 FakeDsp）回退重建；禁用或校准 hold 跳过刷新，恢复后首个有效块应用。
+- 行为保持与范围：默认 profile 输出、初始非 `1.0` 增益输出、空闲静音/恢复路径与 HEAD golden 逐样本一致；`_process_block` 锁/混音/时钟/静音与 `Engine.status`、`runtime_status` 投影 schema 不变，不新增锁、配置键或 UI/CLI 变更；未改 DSP 算法、`HapticMixer`/事件/蓝牙流/USB/IP/输出仲裁；未实现 P0-01/P0-04；已知问题 #11/#12/#13 未在本版修复。
+- 已记录行为边界：直接向 `HapticEngine` 传非法 profile 现在抛 `ValueError`（旧版静默回退 `output_gain`）；配置改变 band 数导致结构不兼容时回退重建会丢失分析状态；`reconfigure` 与 `process` 的串行化由调用方负责（Engine 在 `_audio_process_lock` 内保证）。
+
+### 构建与测试
+
+- 新增 `tests/test_dsp_reconfigure.py`（19 项），扩充 `tests/test_haptic_profiles.py`（+8）、`tests/test_engine_debug_studio.py`（+14）与 `tests/test_baseline_measure.py`（+1）：覆盖默认 HEAD golden 逐样本一致、非 `1.0` 初始增益、空闲/恢复、极小 boost Engine 构造、校验/快照/失败矩阵、状态保留/更新矩阵、增益 ramp、载波相位连续、FakeDsp 回退与禁用/校准 hold 延迟刷新。
+- 完整 unittest 运行 1532 项，OK；本环境跳过 12 项均为环境相关（硬件/ALSA 4 项；无 PyGObject/显示环境另 8 项托盘测试）。
+- baseline DSP 确定性字段与改造前一致（`output_rms=0.009143`、`output_peak_max=0.023211`、频段能量与默认 profile/carriers 不变），`tools/ds5_benchmark.py --mode boundary --strict` 与 `--mode performance --strict` 通过。
+
+### 文档
+
+- 新增 `docs/adr/0011-haptic-profile-hot-reconfigure.md`（Proposed），`docs/adr/README.md` 索引加入 0011；`GLOSSARY.md` 新增触觉 DSP 配置（haptic DSP profile）；更新本变更记录与 `VERSION`。
+
 ## [0.3.7] - 2026-12-24
 
 ### 新增
