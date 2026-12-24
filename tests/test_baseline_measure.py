@@ -396,6 +396,329 @@ class BaselineMeasureTests(unittest.TestCase):
             self.assertIn('late_samples=860', text)
             self.assertIn('clear_cancelled=2', text)
 
+    def test_waveform_section_deterministic_and_synthetic_asset(self):
+        data = baseline.measure_waveform()
+        self.assertEqual(data['blocks'], 100)
+        self.assertEqual(data['hop_samples'], 480)
+        self.assertEqual(data['hop_ms'], 10.0)
+        self.assertEqual(data['frames_rendered'], 48000)
+        self.assertEqual(data['loops'], 10)
+        self.assertEqual(data['preemptions'], 4)
+        self.assertEqual(data['asset']['source'], 'synthetic_in_memory')
+        self.assertFalse(data['asset']['external_files'])
+        self.assertFalse(data['asset']['copyrighted_material'])
+        self.assertEqual(data['asset']['rate'], 48000)
+        self.assertEqual(data['asset']['loop_end_frame'], 4800)
+        self.assertEqual(data['voices'], 8)
+        self.assertEqual(data['tails'], 4)
+        self.assertEqual(data['queued'], 0)
+        self.assertEqual(data['playing'], 12)
+        self.assertEqual(data['started'], 12)
+        self.assertEqual(data['stopped'], 4)
+        self.assertEqual(data['dropped_waveform_starts'], 0)
+        self.assertEqual(data['dropped_waveforms'], 0)
+        self.assertEqual(data['dropped_tails'], 0)
+        self.assertEqual(data['queue_overflows'], 0)
+        self.assertEqual(data['errors'], 0)
+        self.assertEqual(data['drops'], 0)
+        self.assertGreater(data['output_peak'], 0.0)
+        self.assertGreater(data['output_rms'], 0.0)
+        self.assertEqual(len(data['output_sha256']), 64)
+        self.assertIsNotNone(data['p50_ms'])
+        self.assertIsNotNone(data['p95_ms'])
+        self.assertIsNotNone(data['p99_ms'])
+        self.assertGreater(data['p50_ms'], 0.0)
+        self.assertGreaterEqual(data['p95_ms'], data['p50_ms'])
+        self.assertGreaterEqual(data['p99_ms'], data['p95_ms'])
+        self.assertEqual(
+            data['queue_overflow_probe'],
+            {'capacity': 64, 'accepted': 64,
+             'rejected_code': 'waveform_queue_full',
+             'queue_overflows': 1})
+
+        # Deterministic fields repeat identically; only timing data may vary.
+        again = baseline.measure_waveform()
+        for key in ('blocks', 'hop_samples', 'hop_ms', 'frames_rendered',
+                    'loops', 'preemptions', 'asset', 'output_peak',
+                    'output_rms', 'output_sha256', 'voices', 'tails',
+                    'queued', 'playing', 'started', 'stopped',
+                    'dropped_waveform_starts', 'dropped_waveforms',
+                    'dropped_tails', 'queue_overflows', 'errors', 'drops',
+                    'status', 'queue_overflow_probe', 'info'):
+            self.assertEqual(data[key], again[key], msg=key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'waveform.json')
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = baseline.main(
+                    ['--section', 'waveform', '--json', out])
+            self.assertEqual(rc, 0)
+            with open(out, encoding='utf-8') as fh:
+                cli_data = json.load(fh)
+            self.assertIn('waveform', cli_data)
+            self.assertIn('meta', cli_data)
+            self.assertNotIn('speaker', cli_data)
+            self.assertNotIn('worst_case', cli_data)
+            text = buf.getvalue()
+            self.assertIn('[waveform]', text)
+            self.assertIn('loops=10', text)
+            self.assertIn('voices=8 tails=4', text)
+            self.assertIn('queue_overflows=0', text)
+
+    def test_speaker_section_timebase_and_sync_plans(self):
+        data = baseline.measure_speaker()
+        self.assertEqual(data['schema'], 1)
+        self.assertIs(data['measured'], False)
+        self.assertIs(data['pending_hardware'], True)
+        self.assertIs(data['hardware_claimed'], False)
+        self.assertIs(data['hardware_sync_claim'], False)
+        self.assertEqual(data['input_rate_hz'], 48000)
+        self.assertEqual(data['reservoir_rate_hz'], 45000)
+        self.assertEqual(data['opus_rate_hz'], 48000)
+        self.assertEqual(data['opus_frame_samples'], 480)
+        self.assertEqual(data['reservoir_frame_samples'], 480)
+        self.assertEqual(data['opus_packet_rate_hz'], 93.75)
+        self.assertEqual(data['opus_nominal_packet_rate_hz'], 100.0)
+        self.assertEqual(data['opus_nominal_frame_ms'], 10.0)
+        self.assertEqual(data['bt_packet_interval_ms'], 10.667)
+        self.assertAlmostEqual(
+            data['bt_packet_interval_exact_ms'], 480.0 / 45.0, places=9)
+        self.assertEqual(data['quality_group_delay_samples'], 255.5)
+        self.assertEqual(data['quality_group_delay_ms'], 5.323)
+        self.assertIsNone(data['legacy_resampler_delay_ms'])
+        self.assertIsNone(data['opus_lookahead_ms'])
+        self.assertIsNone(data['get_lookahead'])
+        self.assertEqual(data['first_packet_delay_ms'], 10.667)
+        self.assertTrue(data['warnings'])
+        self.assertTrue(any('libopus' in w.lower()
+                            for w in data['warnings']))
+        self.assertEqual(data['timebase']['measured'], False)
+        self.assertEqual(data['speaker_timebase'], data['timebase'])
+        self.assertEqual(data['timebase']['warnings'], data['warnings'])
+        self.assertEqual(data['delay_limits'],
+                         {'max_delay_ms': 200.0,
+                          'max_delay_frames': 9600})
+        self.assertEqual(data['plan_count'], 13)
+        self.assertEqual(data['sync_plans'], data['plans'])
+        self.assertIn('hardware pending', data['note'])
+
+        plans = {item['name']: item for item in data['sync_plans']}
+        usb_auto_on = plans['usb_auto_cue_on']['plan']
+        self.assertEqual(usb_auto_on['sync_target'], 'speaker')
+        self.assertEqual(usb_auto_on['sync_side'], 'speaker')
+        self.assertEqual(usb_auto_on['speaker_delay_frames'], 0)
+        self.assertFalse(usb_auto_on['sync_noop_no_cue'])
+        usb_auto_off = plans['usb_auto_cue_off']['plan']
+        self.assertEqual(usb_auto_off['sync_target'], 'haptic')
+        self.assertEqual(usb_auto_off['sync_side'], 'haptic')
+        manual = plans['usb_speaker_manual_50ms']['plan']
+        self.assertEqual(manual['speaker_delay_frames'], 2400)
+        self.assertEqual(manual['haptic_delay_frames'], 0)
+        self.assertFalse(manual['delay_clamped'])
+        no_cue = plans['usb_speaker_no_cue']['plan']
+        self.assertEqual(no_cue['sync_side'], 'none')
+        self.assertTrue(no_cue['sync_noop_no_cue'])
+        clamped = plans['usb_haptic_clamped_250ms']['plan']
+        self.assertEqual(clamped['haptic_delay_frames'], 9600)
+        self.assertTrue(clamped['delay_clamped'])
+        bt_auto = plans['bt_quality_auto_lookahead']['plan']
+        self.assertEqual(bt_auto['sync_target'], 'haptic')
+        self.assertEqual(bt_auto['sync_side'], 'haptic')
+        self.assertGreater(bt_auto['haptic_delay_frames'], 0)
+        self.assertFalse(bt_auto['delay_clamped'])
+        bt_clamped = plans['bt_quality_speaker_clamped']['plan']
+        self.assertEqual(bt_clamped['speaker_delay_frames'], 9600)
+        self.assertTrue(bt_clamped['delay_clamped'])
+
+        again = baseline.measure_speaker()
+        self.assertEqual(data, again)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'speaker.json')
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = baseline.main(
+                    ['--section', 'speaker', '--json', out])
+            self.assertEqual(rc, 0)
+            with open(out, encoding='utf-8') as fh:
+                cli_data = json.load(fh)
+            self.assertIn('speaker', cli_data)
+            self.assertIn('meta', cli_data)
+            self.assertNotIn('waveform', cli_data)
+            self.assertNotIn('worst_case', cli_data)
+            text = buf.getvalue()
+            self.assertIn('[speaker]', text)
+            self.assertIn('measured=False', text)
+            self.assertIn('hardware_claimed=False', text)
+            self.assertIn('sync_plans=13', text)
+
+    def test_worst_case_observer_miss_fails_instead_of_bypassing(self):
+        from unittest import mock
+
+        def uninstalled(mixer, waveform_player_module, observer):
+            # Simulate a broken observer that saved originals but never
+            # wrapped the active render hooks.
+            return (waveform_player_module._render_playback_block,
+                    mixer.synth.render_at)
+
+        with mock.patch.object(
+                baseline, '_install_worst_case_observers', uninstalled):
+            with self.assertRaises(AssertionError) as ctx:
+                baseline.measure_worst_case_opt_in(
+                    blocks=8, waveform_voices=4)
+        message = str(ctx.exception)
+        self.assertIn('observer', message)
+        self.assertIn('synth calls 0', message)
+        self.assertIn('waveform render hook was never called', message)
+
+        def failed_install(mixer, waveform_player_module, observer):
+            observer['install_failures'].append('injected observer failure')
+            return (waveform_player_module._render_playback_block,
+                    mixer.synth.render_at)
+
+        with mock.patch.object(
+                baseline, '_install_worst_case_observers', failed_install):
+            with self.assertRaises(AssertionError) as ctx:
+                baseline.measure_worst_case_opt_in(
+                    blocks=8, waveform_voices=4)
+        self.assertIn('injected observer failure', str(ctx.exception))
+        self.assertIn('observer install failures', str(ctx.exception))
+
+    def test_worst_case_section_active_assertions_and_json(self):
+        data = baseline.measure_worst_case(blocks=30, waveform_voices=8)
+        self.assertEqual(data['blocks'], 30)
+        self.assertEqual(data['block_frames'], 480)
+        self.assertEqual(data['equivalent_seconds'], 0.3)
+        self.assertEqual(data['waveform_voices'], 8)
+        self.assertEqual(data['product_default_waveform_voices'], 8)
+        self.assertFalse(data['degraded'])
+        self.assertIn('environment', data)
+        env = data['environment']
+        for key in ('DS5_PERF_STRICT', 'perf_strict', 'perf_profile',
+                    'cpu_model', 'load_average', 'python', 'numpy'):
+            self.assertIn(key, env)
+        self.assertEqual(data['thresholds']['default_off']['loose'],
+                         {'p95_ms': 9.5, 'p99_ms': 20.0})
+        self.assertEqual(data['thresholds']['default_off']['strict'],
+                         {'p95_ms': 4.0, 'p99_ms': 10.0})
+        self.assertEqual(data['thresholds']['opt_in']['loose'],
+                         {'p95_ms': 9.5, 'p99_ms': 20.0})
+        self.assertEqual(data['thresholds']['opt_in']['strict'],
+                         {'p95_ms': 6.0, 'p99_ms': 10.0})
+        self.assertEqual(data['thresholds']['active_profile'],
+                         env['perf_profile'])
+        self.assertTrue(data['active_assertions']['ok'])
+        self.assertIsInstance(data['status']['default_off']['ok'], bool)
+        self.assertIsInstance(data['status']['opt_in']['ok'], bool)
+        self.assertEqual(
+            data['status']['ok'],
+            bool(data['status']['default_off']['ok']
+                 and data['status']['opt_in']['ok']))
+        self.assertFalse(data['status']['degraded'])
+        self.assertEqual(data['status']['waveform_voices'], 8)
+
+        for name in ('default_off', 'opt_in'):
+            item = data[name]
+            self.assertEqual(item['blocks'], 30)
+            self.assertEqual(item['block_frames'], 480)
+            for key in ('per_block_ms', 'p50_ms', 'p95_ms', 'p99_ms',
+                        'write_ms', 'cue_drain_ms', 'rss', 'rss_kb',
+                        'drops', 'drops_detail', 'active', 'output',
+                        'thresholds', 'status'):
+                self.assertIn(key, item, msg=f'{name}.{key}')
+            self.assertEqual(item['drops'], 0)
+            self.assertEqual(item['output']['writes'], 30)
+            self.assertTrue(item['output']['finite'])
+            self.assertEqual(item['output']['shape'], [480, 4])
+            self.assertIsNotNone(item['p50_ms'])
+            self.assertIsNotNone(item['p95_ms'])
+            self.assertIsNotNone(item['p99_ms'])
+            self.assertEqual(item['per_block_ms']['p50'], item['p50_ms'])
+
+        default_active = data['default_off']['active']
+        self.assertTrue(default_active['ok'])
+        self.assertEqual(default_active['event_voices'], 0)
+        self.assertEqual(default_active['event_layers'], 0)
+        self.assertEqual(default_active['waveform_voices'], 0)
+        self.assertIsNone(default_active['haptic_bus'])
+        self.assertIsNone(default_active['waveform_player'])
+        self.assertIsNone(default_active['output_stage'])
+        self.assertIsNone(default_active['cue_lane'])
+        self.assertFalse(default_active['compensation']['enabled'])
+        self.assertFalse(default_active['compensation']['active'])
+        self.assertEqual(default_active['speaker_output_peak'], 0.0)
+
+        active = data['opt_in']['active']
+        self.assertTrue(active['ok'], active.get('failures'))
+        self.assertEqual(active['event_voices'], 24)
+        self.assertEqual(active['event_voices_observed_min'], 24)
+        self.assertEqual(active['event_voices_observed_max'], 24)
+        self.assertEqual(active['event_layers'], 8)
+        self.assertEqual(active['event_layers_observed_min'], 8)
+        self.assertEqual(active['event_layers_observed_max'], 8)
+        self.assertEqual(active['waveform_voices'], 8)
+        self.assertEqual(active['waveform_voices_observed_min'], 8)
+        self.assertEqual(active['waveform_voices_observed_max'], 8)
+        self.assertEqual(active['waveform_tails'], 4)
+        self.assertEqual(active['waveform_tails_observed_min'], 4)
+        self.assertEqual(active['waveform_tails_observed_max'], 4)
+        self.assertEqual(active['waveform_voice_active_blocks'], 30)
+        self.assertEqual(active['waveform_tail_active_blocks'], 30)
+        comp = active['compensation']
+        self.assertTrue(comp['active'])
+        self.assertEqual(comp['profile_id'], 'worst-case-max')
+        self.assertEqual(comp['reason'], 'selected')
+        self.assertEqual(comp['biquads_per_channel'], 4)
+        self.assertEqual(comp['fir_taps_per_channel'], 128)
+        self.assertEqual(comp['delay_samples'], 1024)
+        self.assertEqual(comp['applied_blocks_during'], 30)
+        self.assertEqual(comp['bypass_blocks'], 0)
+        self.assertEqual(comp['errors'], 0)
+        self.assertTrue(active['delay_ring']['active'])
+        self.assertEqual(active['delay_ring']['delay_frames'], 240)
+        self.assertGreater(active['delay_ring']['depth'], 0)
+        cue = active['speaker_cue']
+        self.assertTrue(cue['cue_enabled'])
+        self.assertTrue(cue['sync_enabled'])
+        self.assertEqual(cue['sync_target'], 'haptic')
+        self.assertEqual(cue['sync_side'], 'haptic')
+        self.assertGreaterEqual(cue['playing'], 1)
+        self.assertGreater(cue['total_frames'], 0)
+        self.assertEqual(cue['drain_nonzero_blocks'], 30)
+        self.assertEqual(active['haptic_bus']['sources'], 1)
+        self.assertEqual(active['haptic_bus']['active_blocks_during'], 30)
+        self.assertEqual(active['haptic_bus']['errors_during'], 0)
+        self.assertEqual(active['mixer']['events_during'], 60)
+        self.assertEqual(active['mixer']['dropped_events_during'], 0)
+        self.assertEqual(active['player']['voices'], 8)
+        self.assertEqual(active['player']['tails'], 4)
+        self.assertEqual(active['player']['dropped_tails'], 0)
+        self.assertEqual(active['player']['queue_overflows'], 0)
+        self.assertEqual(active['synth_final']['layers'], 8)
+        self.assertGreater(active['speaker_output_peak'], 0.0)
+        self.assertGreater(active['haptic_output_peak'], 0.0)
+        self.assertGreater(data['opt_in']['write_ms']['p50'], 0.0)
+        self.assertGreater(data['opt_in']['cue_drain_ms']['p50'], 0.0)
+
+        # All output must be strict JSON (no NaN/Inf).
+        encoded = json.dumps({'worst_case': data}, allow_nan=False)
+        self.assertIn('"worst_case"', encoded)
+        parsed = json.loads(encoded)
+        self.assertIn('opt_in', parsed['worst_case'])
+
+        degraded = baseline.measure_worst_case(
+            blocks=30, waveform_voices=4)
+        self.assertTrue(degraded['degraded'])
+        self.assertTrue(degraded['status']['degraded'])
+        self.assertTrue(degraded['opt_in']['degraded_test_combo'])
+        self.assertEqual(degraded['waveform_voices'], 4)
+        self.assertEqual(degraded['product_default_waveform_voices'], 8)
+        self.assertEqual(
+            degraded['opt_in']['active']['waveform_voices'], 4)
+        self.assertEqual(
+            degraded['opt_in']['active']['waveform_tails_observed_min'], 4)
+
 
 
 if __name__ == '__main__':
