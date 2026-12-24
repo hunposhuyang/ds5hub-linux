@@ -1,10 +1,19 @@
 """Host haptic mixer: blend host event layers into system audio with ducking.
 
 The audio thread feeds 480-sample stereo blocks through :meth:`HapticMixer.process`.
-Pending protocol commands are drained from the inbox, applied to the haptic synth,
-and the resulting event-layer output is mixed on top of the (optionally ducked)
-system audio. Sustained layers pull the audio bed far down; transient events duck
-it moderately and hold briefly in their release window.
+Inbox protocol commands are drained and applied directly as ASAP commands at
+the block start (they never consume Timeline capacity).  Explicitly scheduled
+commands live in an internal :class:`~ds5.timeline.Timeline` and transient
+events carry an optional absolute sample due position resolved against the
+shared :class:`~ds5.sample_clock.SampleClock` (offset 0 within the block gives
+sample-accurate triggering); layers/control commands keep their legacy
+block-start semantics.  The resulting event-layer output is mixed on top of
+the (optionally ducked) system audio. Sustained layers pull the audio bed far
+down; transient events duck it moderately and hold briefly in their release
+window.
+
+Duck/hold envelopes remain block-level: they are updated once per processing
+block from the active state, not per scheduled sample.
 """
 from __future__ import annotations
 
@@ -15,7 +24,9 @@ from collections import deque
 import numpy as np
 
 from .event_proto import Event, Layer, Control, SessionClosed, LEASE_MS
-from .event_synth import HapticSynth, HOP, RATE
+from .event_synth import HapticSynth, HOP
+from .sample_clock import SampleClock
+from .timeline import Timeline
 
 _DRAIN_BATCH = 32
 _MAX_DRAIN_ITEMS = 512
@@ -29,25 +40,78 @@ _CEIL = 0.95
 _SNAP_EPS = 1e-3
 
 
-class HapticMixer:
-    """Mix synthetic haptic events into system audio (audio-thread owned)."""
+class _BlockState:
+    """Mutable per-block application state shared across apply phases."""
 
-    def __init__(self, inbox=None, synth=None, lease_ms=LEASE_MS):
+    __slots__ = ('cutoffs', 'events_applied', 'event_t0')
+
+    def __init__(self):
+        self.cutoffs = {}
+        self.events_applied = 0
+        self.event_t0 = None
+
+
+class HapticMixer:
+    """Mix synthetic haptic events into system audio (audio-thread owned).
+
+    An injected ``synth`` must provide ``rate``, ``seek`` and ``render_at``
+    (the :class:`~ds5.event_synth.HapticSynth` render/seek interface) plus the
+    event/layer/clear methods; missing attributes raise ``TypeError`` /
+    ``ValueError`` at construction time instead of failing later on the audio
+    thread.
+    """
+
+    def __init__(self, inbox=None, synth=None, lease_ms=LEASE_MS, *,
+                 clock=None):
         self.inbox = inbox
-        self.synth = synth if synth is not None else HapticSynth()
+        synth = synth if synth is not None else HapticSynth()
+        for attr in ('rate', 'seek', 'render_at'):
+            if not hasattr(synth, attr):
+                raise TypeError(
+                    f'synth must define {attr} (got {type(synth).__name__})')
+        for attr in ('seek', 'render_at'):
+            if not callable(getattr(synth, attr)):
+                raise TypeError(f'synth.{attr} must be callable')
+        raw_rate = synth.rate
+        if isinstance(raw_rate, bool):
+            raise ValueError('synth rate must be a positive integer')
+        try:
+            rate = int(raw_rate)
+        except (TypeError, ValueError):
+            raise ValueError('synth rate must be a positive integer') from None
+        if rate <= 0:
+            raise ValueError('synth rate must be a positive integer')
+        self.synth = synth
         self.lease_ms = int(lease_ms)
+        self._rate = rate
+        if clock is None:
+            clock = SampleClock(self._rate)
+            self._owns_clock = True
+        else:
+            try:
+                clock_rate = clock.rate
+            except AttributeError:
+                raise ValueError(
+                    'clock rate must match synth rate') from None
+            if (isinstance(clock_rate, bool)
+                    or clock_rate != self._rate):
+                raise ValueError('clock rate must match synth rate')
+            self._owns_clock = False
+        self._clock = clock
+        self._timeline = Timeline()
         self._lock = threading.RLock()
         self._duck = 1.0
         self._hold = 0
-        self._hold_samples = max(1, int(round(_HOLD_S * RATE)))
+        self._hold_samples = max(1, int(round(_HOLD_S * self._rate)))
         self._events = 0
         self._layers = 0
         self._sessions_cleared = 0
         self._dropped_events = 0
+        self._timeline_cancelled = 0
         self._latency_ms = deque(maxlen=64)
         steps = np.arange(1, HOP + 1, dtype=np.float64)
-        self._attack_decay = np.exp(-steps / (_ATTACK_S * RATE))
-        self._release_decay = np.exp(-steps / (_RELEASE_S * RATE))
+        self._attack_decay = np.exp(-steps / (_ATTACK_S * self._rate))
+        self._release_decay = np.exp(-steps / (_RELEASE_S * self._rate))
 
     @property
     def duck(self) -> float:
@@ -58,26 +122,22 @@ class HapticMixer:
         with self._lock:
             self.inbox = inbox
 
-    # -- command handling -------------------------------------------------
-    def _apply_command(self, session_id, cmd):
-        if isinstance(cmd, Control):
-            if getattr(cmd, 'op', None) == 'clear':
-                self.synth.clear_session(session_id)
-                self._sessions_cleared += 1
-            return
-        if isinstance(cmd, SessionClosed) or cmd is SessionClosed:
-            self.synth.clear_session(session_id)
-            self._sessions_cleared += 1
-            return
-        if isinstance(cmd, Event):
-            self.synth.handle_event(session_id, cmd)
-            self._events += 1
-            return
-        if isinstance(cmd, Layer):
-            self.synth.handle_layer(session_id, cmd, lease_ms=self.lease_ms)
-            self._layers += 1
-            return
+    # -- command scheduling ----------------------------------------------
+    def schedule(self, session_id, command, due_sample=None) -> bool:
+        """Queue a command with an optional absolute due sample.
 
+        Only :class:`Event` commands may carry an explicit non-negative
+        ``due_sample``; layers/control/session-closed are block-level and
+        reject a non-None due position.  This is the internal test/future
+        protocol seam: production inbox commands are applied directly as
+        block-start ASAP commands without using timeline capacity.
+        """
+        with self._lock:
+            if due_sample is not None and not isinstance(command, Event):
+                raise ValueError('only Event supports due_sample')
+            return self._timeline.submit(session_id, command, due_sample)
+
+    # -- command handling -------------------------------------------------
     def _drain_batch(self):
         if self.inbox is None:
             return None
@@ -106,15 +166,27 @@ class HapticMixer:
         self._duck = 1.0
         self._hold = 0
 
+    def _clear_timeline(self):
+        removed = self._timeline.clear()
+        self._timeline_cancelled += int(removed)
+        return removed
+
+    def _advance_clock(self, n):
+        # Externally supplied clocks are owned by the caller (the engine) and
+        # must never be advanced by the mixer.
+        if self._owns_clock:
+            self._clock.advance(int(n))
+
     def discard_pending(self):
-        """Drop queued commands and clear synth/duck state (no stale playback)."""
+        """Drop queued commands and clear synth/timeline/duck state."""
         with self._lock:
             self._drop_queued()
             self.synth.clear_all()
+            self._clear_timeline()
             self._reset_duck()
 
     def clear(self):
-        """Reset inbox, synth and duck state."""
+        """Reset inbox, synth, timeline and duck state."""
         self.discard_pending()
 
     # -- audio thread -----------------------------------------------------
@@ -130,7 +202,7 @@ class HapticMixer:
             decay = self._attack_decay if target < d0 else self._release_decay
         else:
             steps = np.arange(1, n + 1, dtype=np.float64)
-            decay = np.exp(-steps / (tau * RATE))
+            decay = np.exp(-steps / (tau * self._rate))
         curve = target + (d0 - target) * decay
         d_end = float(curve[-1])
         if target >= 1.0 and 1.0 - d_end <= _SNAP_EPS:
@@ -138,44 +210,145 @@ class HapticMixer:
         self._duck = d_end
         return curve.astype(np.float32)
 
+    def _apply_clear(self, session_id, state, cutoff=None):
+        """Clear a session's synth state and cancel affected timeline work.
+
+        ``cutoff`` is the admission sequence of a timeline clear/close op, so
+        only older pending entries are cancelled.  ``cutoff=None`` marks an
+        inbox ASAP clear/close: every pending timeline entry for the session
+        was admitted earlier, so all of them are cancelled and all already-due
+        ops from this block for the session are skipped via the cutoff map.
+        """
+        self.synth.clear_session(session_id)
+        if cutoff is None:
+            removed = self._timeline.clear_session(session_id)
+            cutoff = self._timeline.admission_seq + 1
+        else:
+            removed = self._timeline.cancel_session_before(session_id, cutoff)
+        self._timeline_cancelled += int(removed)
+        previous = state.cutoffs.get(session_id, -1)
+        if cutoff > previous:
+            state.cutoffs[session_id] = cutoff
+        self._sessions_cleared += 1
+
+    def _apply_event(self, session_id, cmd, at_sample, state):
+        if state.events_applied >= _EVENTS_PER_BLOCK:
+            self._dropped_events += 1
+            return
+        state.events_applied += 1
+        if state.event_t0 is None:
+            state.event_t0 = time.monotonic()
+        self.synth.handle_event(session_id, cmd, at_sample=at_sample)
+        self._events += 1
+
+    def _apply_due(self, due, start, state):
+        """Apply resolved timeline ops in order; return ``event_t0``.
+
+        ``due`` contains ops for one phase (offset 0 or offset > 0) in
+        ``(effective_due, admission_seq)`` order.  Ops cut off by an earlier
+        clear/SessionClosed in the same block are skipped and counted as
+        ``timeline_cancelled`` without consuming the event cap or touching
+        event/layer/dropped counters.
+        """
+        for op in due:
+            sid = op.session_id
+            cmd = op.command
+            cutoff = state.cutoffs.get(sid)
+            if cutoff is not None and op.admission_seq < cutoff:
+                self._timeline_cancelled += 1
+                continue
+            if isinstance(cmd, Control):
+                if getattr(cmd, 'op', None) == 'clear':
+                    self._apply_clear(
+                        sid, state, cutoff=op.admission_seq)
+                continue
+            if isinstance(cmd, SessionClosed) or cmd is SessionClosed:
+                self._apply_clear(sid, state, cutoff=op.admission_seq)
+                continue
+            if isinstance(cmd, Event):
+                self._apply_event(
+                    sid, cmd, start + int(op.offset), state)
+                continue
+            if isinstance(cmd, Layer):
+                self.synth.handle_layer(sid, cmd, lease_ms=self.lease_ms)
+                self._layers += 1
+                continue
+        return state.event_t0
+
+    def _apply_batch(self, batch, start, state):
+        """Apply inbox ASAP commands in drain order at the block start."""
+        for session_id, cmd in batch:
+            if isinstance(cmd, Control):
+                if getattr(cmd, 'op', None) == 'clear':
+                    self._apply_clear(session_id, state)
+                continue
+            if isinstance(cmd, SessionClosed) or cmd is SessionClosed:
+                self._apply_clear(session_id, state)
+                continue
+            if isinstance(cmd, Event):
+                self._apply_event(session_id, cmd, start, state)
+                continue
+            if isinstance(cmd, Layer):
+                self.synth.handle_layer(
+                    session_id, cmd, lease_ms=self.lease_ms)
+                self._layers += 1
+                continue
+        return state.event_t0
+
     def process(self, audio_left, audio_right, enabled=True):
         left = np.asarray(audio_left, dtype=np.float32)
         right = np.asarray(audio_right, dtype=np.float32)
         n = int(left.shape[0]) if left.ndim > 0 else 0
 
         with self._lock:
+            start = int(self._clock.position)
             if not enabled:
                 self._drop_queued()
                 self.synth.clear_all()
+                self._clear_timeline()
                 self._reset_duck()
+                self._advance_clock(n)
                 return (np.zeros_like(left, dtype=np.float32),
                         np.zeros_like(right, dtype=np.float32))
 
-            # Drain and apply protocol commands before rendering this block.
-            # Layers/control are applied immediately; event rendering is capped
-            # per block so a burst can never overrun the 10 ms audio budget.
+            # Re-align the synth cursor to the shared clock before applying
+            # any commands.  An idle/disabled gap has no active state, so the
+            # seek succeeds; normal blocks are no-ops.
+            self.synth.seek(start)
+
+            # Resolve scheduled timeline work for this block first; inbox
+            # commands are applied separately as ASAP block-start commands so
+            # a full timeline can never reject/drop them.
+            end = start + n if n > 0 else start
+            due = self._timeline.take_due(start, end)
+            at_start = []
+            later = []
+            for op in due:
+                if op.offset == 0:
+                    at_start.append(op)
+                else:
+                    later.append(op)
             batch = self._drain_batch()
-            events_applied = 0
+
+            # Stable order: timeline ops already due at the block start
+            # (admitted before this block's inbox commands), then inbox
+            # commands in drain order, then later-in-block scheduled ops.
+            state = _BlockState()
             event_t0 = None
+            if at_start:
+                event_t0 = self._apply_due(at_start, start, state)
             if batch:
-                for session_id, cmd in batch:
-                    if isinstance(cmd, Event):
-                        if events_applied >= _EVENTS_PER_BLOCK:
-                            self._dropped_events += 1
-                            continue
-                        events_applied += 1
-                        if event_t0 is None:
-                            event_t0 = time.monotonic()
-                        self._apply_command(session_id, cmd)
-                    else:
-                        self._apply_command(session_id, cmd)
+                event_t0 = self._apply_batch(batch, start, state)
+            if later:
+                event_t0 = self._apply_due(later, start, state)
 
             if n <= 0:
+                self._advance_clock(0)
                 return (np.zeros_like(left, dtype=np.float32),
                         np.zeros_like(right, dtype=np.float32))
 
             voices_before = bool(self.synth.has_active_voices())
-            el, er = self.synth.process(n)
+            el, er = self.synth.render_at(start, n)
             el = np.asarray(el, dtype=np.float32)
             er = np.asarray(er, dtype=np.float32)
             if event_t0 is not None:
@@ -206,6 +379,7 @@ class HapticMixer:
 
             if target >= 1.0 and self._duck >= 1.0 and not (layers_active or hold_active):
                 # Idle: preserve the legacy audio path bit-for-bit.
+                self._advance_clock(n)
                 return left, right
 
             curve = self._duck_curve(n, target)
@@ -223,6 +397,7 @@ class HapticMixer:
             np.multiply(mix_r, _CEIL, out=mix_r)
             np.nan_to_num(mix_l, copy=False, nan=0.0, posinf=_CEIL, neginf=-_CEIL)
             np.nan_to_num(mix_r, copy=False, nan=0.0, posinf=_CEIL, neginf=-_CEIL)
+            self._advance_clock(n)
             return mix_l.astype(np.float32, copy=False), mix_r.astype(np.float32, copy=False)
 
     def status(self):
@@ -240,6 +415,7 @@ class HapticMixer:
             else:
                 lat = {'latency_p50_ms': None, 'latency_p95_ms': None,
                        'latency_samples': 0}
+            tl_stats = self._timeline.stats()
             return {
                 'events': self._events,
                 'layers': self._layers,
@@ -248,5 +424,12 @@ class HapticMixer:
                 'sessions_cleared': self._sessions_cleared,
                 'duck': float(self._duck),
                 'synth': self.synth.status(),
+                'sample_pos': int(self._clock.position),
+                'timeline_pending': int(tl_stats['pending']),
+                'timeline_late': int(tl_stats['late']),
+                'timeline_late_samples': int(tl_stats['late_samples']),
+                'timeline_rejected_capacity': int(
+                    tl_stats['rejected_capacity']),
+                'timeline_cancelled': int(self._timeline_cancelled),
                 **lat,
             }

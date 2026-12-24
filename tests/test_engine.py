@@ -936,6 +936,85 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         eng._refresh_sink_volume()
         eng._process_block(np.full((HOP, 2), 0.5, dtype=np.float32))
         self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
+    def test_open_audio_publishes_generation_without_resetting_clock(self):
+        eng = self._engine()
+        eng._sample_clock.advance(1234)
+        clock = eng._sample_clock
+        mixer = types.SimpleNamespace(discard_pending=lambda: None,
+                                      clear=lambda: None)
+        eng._haptic_mixer = mixer
+        created = []
+
+        class CaptureThread:
+            def __init__(self, *args, **kwargs):
+                self.ident = None
+                self.kwargs = kwargs.get('kwargs', {})
+                created.append(self)
+
+            def start(self):
+                pass
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        out1 = _FakeOut()
+        out1.sink = 'ds-sink'
+        backend = _FakeAudioBackend(out=out1, monitor_cap=False)
+        with mock.patch.object(engine_mod.threading, 'Thread', CaptureThread), \
+                mock.patch('ds5.audio.list_dualsense_cards',
+                           return_value=[self._card()]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend):
+            self.assertTrue(eng._open_audio(self._dev()))
+            gen1 = eng._audio_generation
+            self.assertEqual(len(created), 1)
+            kw1 = created[0].kwargs
+            self.assertEqual(kw1['token'], gen1)
+            self.assertIs(kw1['clock'], clock)
+            self.assertIs(kw1['mixer'], mixer)
+            self.assertTrue(kw1['stop_event'] is eng._audio_stop)
+            self.assertIs(eng._out, out1)
+            self.assertIs(eng._sample_clock, clock)
+            self.assertEqual(clock.position, 1234)
+
+            out2 = _FakeOut()
+            out2.sink = 'ds-sink'
+            backend.out = out2
+            self.assertTrue(eng._open_audio(self._dev()))
+            self.assertEqual(eng._audio_generation, gen1 + 1)
+            self.assertEqual(len(created), 2)
+            kw2 = created[1].kwargs
+            self.assertEqual(kw2['token'], gen1 + 1)
+            self.assertIs(kw2['clock'], clock)
+            self.assertIs(kw2['mixer'], mixer)
+            self.assertIs(eng._out, out2)
+            self.assertEqual(clock.position, 1234)
+
+            # The old generation's write is discarded; the new token writes.
+            wl = np.ones(HOP, dtype=np.float32)
+            wr = np.ones(HOP, dtype=np.float32)
+            eng._write_audio(wl, wr, token=gen1)
+            self.assertIsNone(out2.buf)
+            eng._write_audio(wl, wr, token=gen1 + 1)
+            self.assertIsNotNone(out2.buf)
+
+    def test_teardown_and_drop_invalidate_audio_generation(self):
+        eng = self._engine()
+        eng._out = _FakeOut()
+        gen = eng._audio_generation
+        eng._teardown_pipeline()
+        self.assertGreater(eng._audio_generation, gen)
+        self.assertIsNone(eng._out)
+        top = eng._audio_generation
+        eng._out = _FakeOut()
+        eng._drop_audio_output()
+        self.assertGreater(eng._audio_generation, top)
+        self.assertIsNone(eng._out)
+
+
 
 class _PlanMonitorBackend(_FakeAudioBackend):
     def __init__(self, *args, channel_map=None, **kwargs):

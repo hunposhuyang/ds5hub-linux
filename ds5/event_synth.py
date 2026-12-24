@@ -87,6 +87,12 @@ def _pan_gains(pan):
     return gl, gr
 
 
+def _check_non_negative_int(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f'{name} must be a non-negative integer')
+    return int(value)
+
+
 def _smooth_attack(t, attack):
     if attack <= 0.0:
         return np.ones_like(t)
@@ -765,8 +771,13 @@ class HapticSynth:
             }
 
     # -- commands --------------------------------------------------------
-    def handle_event(self, session_id: int, cmd: Event) -> None:
+    def handle_event(self, session_id: int, cmd: Event,
+                     at_sample: Optional[int] = None) -> None:
         with self._lock:
+            if at_sample is not None:
+                at_sample = _check_non_negative_int(at_sample, 'at_sample')
+                if at_sample < self._sample_pos:
+                    raise ValueError('at_sample must be >= sample_pos')
             try:
                 event = cmd.event
                 variant = cmd.variant
@@ -788,11 +799,14 @@ class HapticSynth:
             if len(self._voices) >= MAX_VOICES:
                 # Never pre-render into a full voice pool; drop the newest
                 # event (counted) so bursts cannot stall the audio thread.
+                # Future-scheduled voices occupy a slot exactly like active
+                # ones until the cursor actually reaches them.
                 self._dropped += 1
                 return
             self._voice_seed_counter += 1
             seed = (0x9E3779B1 * self._voice_seed_counter + 0x51ED270B) & 0xFFFFFFFF
-            voice = _Voice(session_id, self._sample_pos, recipe, intensity, pan,
+            start_pos = self._sample_pos if at_sample is None else at_sample
+            voice = _Voice(session_id, start_pos, recipe, intensity, pan,
                            seed, self.rate)
             voice.ensure_rendered(self.rate)  # trigger-time pre-render
             self._voices.append(voice)
@@ -1057,16 +1071,45 @@ class HapticSynth:
         right = np.nan_to_num(right, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
         return left.astype(np.float32), right.astype(np.float32)
 
-    def process(self, n: int = 480):
-        try:
-            total = int(n)
-        except (TypeError, ValueError):
-            raise ValueError('n must be a non-negative integer') from None
-        if total < 0:
-            raise ValueError('n must be a non-negative integer')
+    def seek(self, start: int) -> int:
+        """Set the render cursor to a future empty position.
+
+        ``start`` must be a non-negative integer and may not move backwards.
+        Advancing across a gap is only allowed when no voice or layer state
+        exists at the current cursor (including future-scheduled voices), so
+        pre-rendered voices and layer filter state can never be invalidated.
+        """
+        start = _check_non_negative_int(start, 'start')
         with self._lock:
-            if total == 0:
-                return (np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32))
+            cursor = self._sample_pos
+            if start < cursor:
+                raise ValueError('start must be >= sample_pos')
+            if start == cursor:
+                return int(cursor)
+            self._purge_finished_voices()
+            self._expire_layers(cursor)
+            if self._voices or self._layers:
+                raise ValueError('cannot seek past active voices or layers')
+            self._sample_pos = start
+            return int(self._sample_pos)
+
+    def render_at(self, start: int, n: int):
+        """Render ``n`` samples starting exactly at cursor ``start``.
+
+        Unlike :meth:`process`, ``start`` must equal the current cursor; use
+        :meth:`seek` to move the cursor across an idle gap.  A zero-length
+        render returns empty arrays without purging, expiring layers or
+        moving the cursor (matching ``process(0)`` ordering).
+        """
+        start = _check_non_negative_int(start, 'start')
+        n = _check_non_negative_int(n, 'n')
+        with self._lock:
+            if start != self._sample_pos:
+                raise ValueError('start must equal sample_pos')
+            if n == 0:
+                return (np.zeros(0, dtype=np.float32),
+                        np.zeros(0, dtype=np.float32))
+            total = n
             self._purge_finished_voices()
             self._expire_layers(self._sample_pos)
             if not self._voices and not self._layers:
@@ -1085,6 +1128,19 @@ class HapticSynth:
                 out_r[done:done + step] = wr
                 done += step
             return out_l, out_r
+
+    def process(self, n: int = 480):
+        try:
+            total = int(n)
+        except (TypeError, ValueError):
+            raise ValueError('n must be a non-negative integer') from None
+        if total < 0:
+            raise ValueError('n must be a non-negative integer')
+        with self._lock:
+            if total == 0:
+                return (np.zeros(0, dtype=np.float32),
+                        np.zeros(0, dtype=np.float32))
+            return self.render_at(self._sample_pos, total)
 
 
 __all__ = [

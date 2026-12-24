@@ -15,7 +15,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from ds5.config import Config  # noqa: E402
-from ds5.engine import Engine  # noqa: E402
+from ds5.engine import Engine, HOP  # noqa: E402
 from ds5.event_server import EventInbox  # noqa: E402
 from ds5.haptic_mixer import HapticMixer  # noqa: E402
 
@@ -185,6 +185,30 @@ class EngineStudioTests(unittest.TestCase):
         current = eng._engine
         eng._maybe_refresh_dsp_profile()
         self.assertIs(eng._engine, current)
+
+    def test_haptic_status_and_debug_snapshot_expose_sample_pos(self):
+        eng = self._engine()
+        eng._sample_clock.advance(321)
+        hs = eng.haptic_status()
+        self.assertEqual(hs['sample_pos'], 321)
+        self.assertIsInstance(hs['stale_blocks'], int)
+        snap = eng.debug_snapshot()
+        self.assertEqual(snap['events']['sample_pos'], 321)
+        self.assertIsInstance(snap['events']['stale_blocks'], int)
+
+        class FakeDsp:
+            def process(self, left, right):
+                return left, right
+
+        eng._engine = FakeDsp()
+        eng._out = types.SimpleNamespace(
+            write_floats=lambda frames: None)
+        block = np.zeros((HOP, 2), dtype=np.float32)
+        eng._process_block(block)
+        self.assertEqual(eng.haptic_status()['sample_pos'], 321 + HOP)
+        self.assertEqual(eng.debug_snapshot()['events']['sample_pos'],
+                         321 + HOP)
+
 
 
 if __name__ == '__main__':

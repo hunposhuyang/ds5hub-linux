@@ -702,5 +702,268 @@ class EventSynthTests(unittest.TestCase):
         self.assertTrue(np.isfinite(wr).all())
 
 
+    # -- explicit sample cursor (seek / render_at / at_sample) -----------
+    def test_process_input_normalization_preserves_legacy_contract(self):
+        synth = HapticSynth()
+        for bad in (None, 'bad', -1, -480):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    synth.process(bad)
+        self.assertEqual(synth.sample_pos, 0)
+
+        # Zero-length (including False -> 0) must not purge or expire state.
+        synth.handle_layer(1, layer_on('lease0'), lease_ms=0)
+        layer = synth._layers[(1, 'lease0')]
+        self.assertTrue(layer.on)
+        wl, wr = synth.process(0)
+        self.assertEqual(wl.shape, (0,))
+        self.assertEqual(wr.shape, (0,))
+        self.assertEqual(wl.dtype, np.float32)
+        self.assertTrue(layer.on)
+        self.assertIs(synth._layers[(1, 'lease0')], layer)
+        self.assertEqual(synth.sample_pos, 0)
+        wl, wr = synth.process(False)
+        self.assertEqual(wl.shape, (0,))
+        self.assertTrue(layer.on)
+        self.assertEqual(synth.sample_pos, 0)
+
+        # Legacy int() coercion accepts floats, numeric strings and bools.
+        cases = ((3.9, 3), ('240', 240), (True, 1), (480.0, 480))
+        for raw, expected in cases:
+            s2 = HapticSynth()
+            wl, wr = s2.process(raw)
+            self.assertEqual(wl.shape, (expected,))
+            self.assertEqual(wr.shape, (expected,))
+            self.assertEqual(s2.sample_pos, expected)
+
+        # With active state process(n) still routes through render_at.
+        s3 = HapticSynth()
+        s3.handle_event(1, event_cmd())
+        wl, wr = s3.process(480)
+        s4 = HapticSynth()
+        s4.handle_event(1, event_cmd())
+        wl2, wr2 = s4.render_at(0, 480)
+        np.testing.assert_array_equal(wl, wl2)
+        np.testing.assert_array_equal(wr, wr2)
+        self.assertEqual(s3.sample_pos, 480)
+
+    def test_seek_gap_without_active_and_validation(self):
+        synth = HapticSynth()
+        for bad in (-1, -480, True, False, 1.0, 480.0, '480', None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    synth.seek(bad)
+        self.assertEqual(synth.seek(0), 0)
+        self.assertEqual(synth.sample_pos, 0)
+        self.assertEqual(synth.seek(960), 960)
+        self.assertEqual(synth.sample_pos, 960)
+        with self.assertRaises(ValueError):
+            synth.seek(959)
+        with self.assertRaises(ValueError):
+            synth.seek(0)
+        self.assertEqual(synth.sample_pos, 960)
+        # Rendering continues from the seek target.
+        wl, wr = synth.process(HOP)
+        np.testing.assert_array_equal(wl, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(wr, np.zeros(HOP, dtype=np.float32))
+        self.assertEqual(synth.sample_pos, 960 + HOP)
+        self.assertEqual(synth.seek(960 + HOP), 960 + HOP)
+
+    def test_seek_rejected_with_active_states(self):
+        # Active voice.
+        s_voice = HapticSynth()
+        s_voice.handle_event(1, event_cmd())
+        with self.assertRaises(ValueError):
+            s_voice.seek(100)
+        self.assertEqual(s_voice.seek(0), 0)  # equal cursor remains a no-op
+        self.assertEqual(s_voice.sample_pos, 0)
+
+        # Future-scheduled voice state counts as active.
+        s_future = HapticSynth()
+        s_future.handle_event(1, event_cmd(), at_sample=1000)
+        self.assertEqual(s_future.sample_pos, 0)
+        self.assertTrue(s_future.active())
+        with self.assertRaises(ValueError):
+            s_future.seek(100)
+        with self.assertRaises(ValueError):
+            s_future.seek(2000)
+
+        # Active layer.
+        s_layer = HapticSynth()
+        s_layer.handle_layer(1, layer_on('l'), lease_ms=1000)
+        with self.assertRaises(ValueError):
+            s_layer.seek(100)
+        self.assertEqual(s_layer.sample_pos, 0)
+
+    def test_seek_allowed_after_voice_finished(self):
+        synth = HapticSynth()
+        synth.handle_event(1, event_cmd('ui.tick', 'move', 1.0, 0.0))
+        synth.process(6000)  # ui.tick/move is 0.10 s = 4800 samples
+        self.assertEqual(synth.sample_pos, 6000)
+        self.assertFalse(synth.has_active_voices())
+        self.assertEqual(synth.seek(20000), 20000)
+        self.assertEqual(synth.sample_pos, 20000)
+
+    def test_render_at_contract_and_zero_length(self):
+        synth = HapticSynth()
+        for bad in (-1, True, False, 1.0, '0', None):
+            with self.subTest(start=bad):
+                with self.assertRaises(ValueError):
+                    synth.render_at(bad, 0)
+            with self.subTest(n=bad):
+                with self.assertRaises(ValueError):
+                    synth.render_at(0, bad)
+        wl, wr = synth.render_at(0, 0)
+        self.assertEqual(wl.shape, (0,))
+        self.assertEqual(wr.shape, (0,))
+        self.assertEqual(wl.dtype, np.float32)
+        self.assertEqual(synth.sample_pos, 0)
+
+        # n == 0 must not purge finished voices or expire layers.
+        synth.handle_event(1, event_cmd())
+        synth.handle_layer(2, layer_on('lease0'), lease_ms=0)
+        layer = synth._layers[(2, 'lease0')]
+        self.assertTrue(layer.on)
+        voices_before = list(synth._voices)
+        wl, wr = synth.render_at(0, 0)
+        self.assertEqual(wl.shape, (0,))
+        self.assertTrue(layer.on)
+        self.assertIs(synth._layers[(2, 'lease0')], layer)
+        self.assertEqual(len(synth._voices), len(voices_before))
+        self.assertEqual(synth.sample_pos, 0)
+
+        # start must equal the current cursor exactly.
+        with self.assertRaises(ValueError):
+            synth.render_at(1, HOP)
+        synth.render_at(0, HOP)
+        self.assertEqual(synth.sample_pos, HOP)
+        with self.assertRaises(ValueError):
+            synth.render_at(0, HOP)
+        with self.assertRaises(ValueError):
+            synth.render_at(HOP + 480, HOP)
+        # render_at strictly requires start == cursor; use seek for gaps.
+        s2 = HapticSynth()
+        with self.assertRaises(ValueError):
+            s2.render_at(480, HOP)
+        self.assertEqual(s2.sample_pos, 0)
+
+    def test_render_at_long_block_matches_hop_chunks_and_layer_expiry(self):
+        def setup():
+            s = HapticSynth()
+            s.handle_event(1, event_cmd('weapon.fire', 'pistol', 0.9, 0.2))
+            s.handle_event(2, event_cmd('impact', 'blunt', 0.7, -0.4),
+                           at_sample=600)
+            # Lease of 10 ms expires exactly on a HOP chunk boundary (480).
+            s.handle_layer(3, layer_on('rain', intensity=0.8), lease_ms=10)
+            return s
+
+        a = setup()
+        b = setup()
+        c = setup()
+        al, ar = a.render_at(0, 3 * HOP)
+        bl_parts, br_parts = [], []
+        for _ in range(3):
+            pos = b.sample_pos
+            wl, wr = b.render_at(pos, HOP)
+            bl_parts.append(wl)
+            br_parts.append(wr)
+        bl = np.concatenate(bl_parts)
+        br = np.concatenate(br_parts)
+        np.testing.assert_array_equal(al, bl)
+        np.testing.assert_array_equal(ar, br)
+        # process(1440) uses the same HOP chunking path as render_at.
+        cl, cr = c.process(3 * HOP)
+        np.testing.assert_array_equal(al, cl)
+        np.testing.assert_array_equal(ar, cr)
+        self.assertEqual(a.sample_pos, 3 * HOP)
+        self.assertEqual(b.sample_pos, 3 * HOP)
+        self.assertEqual(c.sample_pos, 3 * HOP)
+        # Layer expired on the second chunk boundary (pos 480) and began its
+        # fade; the future voice at 600 still rendered.
+        self.assertIn((3, 'rain'), a._layers)
+        self.assertFalse(a._layers[(3, 'rain')].on)
+        self.assertGreater(peak(al[600:]), 0.0)
+        self.assertGreater(peak(al[480:600]), 0.0)
+
+    def test_handle_event_at_sample_shift_equivalence(self):
+        for k in (0, 123, 600):
+            with self.subTest(k=k):
+                cmd = event_cmd('weapon.fire', 'pistol', 0.9, 0.3)
+                total = 1800
+                shifted = HapticSynth()
+                shifted.handle_event(1, cmd, at_sample=k)
+                al, ar = shifted.render_at(0, total)
+                self.assertEqual(shifted.sample_pos, total)
+                if k:
+                    np.testing.assert_array_equal(
+                        al[:k], np.zeros(k, dtype=np.float32))
+                    np.testing.assert_array_equal(
+                        ar[:k], np.zeros(k, dtype=np.float32))
+                # Reference: advance an idle synth across the gap, then
+                # schedule at the current cursor and render the remainder.
+                ref = HapticSynth()
+                if k:
+                    zl, zr = ref.process(k)
+                    np.testing.assert_array_equal(
+                        zl, np.zeros(k, dtype=np.float32))
+                    np.testing.assert_array_equal(
+                        zr, np.zeros(k, dtype=np.float32))
+                ref.handle_event(1, cmd)
+                bl, br = ref.render_at(ref.sample_pos, total - k)
+                np.testing.assert_allclose(
+                    al[k:], bl, rtol=0, atol=0)
+                np.testing.assert_allclose(
+                    ar[k:], br, rtol=0, atol=0)
+                self.assertGreater(peak(al), 0.0)
+
+    def test_handle_event_at_sample_validation_future_and_full_pool(self):
+        synth = HapticSynth()
+        for bad in (-1, -10, True, False, 1.0, 10.0, '10'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    synth.handle_event(1, event_cmd(), at_sample=bad)
+        # Past positions are rejected; cursor positions are accepted.
+        synth.process(100)
+        with self.assertRaises(ValueError):
+            synth.handle_event(1, event_cmd(), at_sample=99)
+        synth.handle_event(1, event_cmd('ui.tick', 'move', 1.0, 0.0),
+                           at_sample=100)
+        self.assertEqual(synth.sample_pos, 100)
+
+        # Future voice does not render before its due sample.
+        future = HapticSynth()
+        future.handle_event(1, event_cmd('ui.tick', 'move', 1.0, 0.0),
+                            at_sample=960)
+        self.assertEqual(future.sample_pos, 0)
+        zl, zr = future.render_at(0, 480)
+        np.testing.assert_array_equal(zl, np.zeros(480, dtype=np.float32))
+        np.testing.assert_array_equal(zr, np.zeros(480, dtype=np.float32))
+        self.assertEqual(future.sample_pos, 480)
+        zl, zr = future.render_at(480, 480)
+        np.testing.assert_array_equal(zl, np.zeros(480, dtype=np.float32))
+        np.testing.assert_array_equal(zr, np.zeros(480, dtype=np.float32))
+        self.assertEqual(future.sample_pos, 960)
+        wl, wr = future.render_at(960, HOP)
+        self.assertGreater(peak(wl), 0.0)
+        self.assertEqual(future.sample_pos, 960 + HOP)
+
+        # Future-scheduled voices occupy the bounded voice pool.
+        full = HapticSynth()
+        for i in range(MAX_VOICES):
+            full.handle_event(1 + (i % 3), event_cmd('ui.tick', 'move'),
+                              at_sample=10000 + i)
+        self.assertEqual(len(full._voices), MAX_VOICES)
+        self.assertEqual(full.status()['dropped'], 0)
+        full.handle_event(2, event_cmd('ui.tick', 'move'), at_sample=20000)
+        self.assertEqual(len(full._voices), MAX_VOICES)
+        self.assertEqual(full.status()['dropped'], 1)
+        self.assertEqual(full.sample_pos, 0)
+        # Rendering a gap before the future voices keeps them reserved.
+        zl, zr = full.process(HOP)
+        np.testing.assert_array_equal(zl, np.zeros(HOP, dtype=np.float32))
+        self.assertEqual(len(full._voices), MAX_VOICES)
+        self.assertEqual(full.sample_pos, HOP)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

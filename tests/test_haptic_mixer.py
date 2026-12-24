@@ -1,6 +1,8 @@
 """Tests for the host haptic mixer (real HapticSynth + fake inbox)."""
+import json
 import os
 import sys
+import threading
 import time
 import unittest
 
@@ -13,6 +15,7 @@ if _ROOT not in sys.path:
 from ds5.event_proto import Control, Event, Layer, SessionClosed  # noqa: E402
 from ds5.event_synth import HOP, RATE, HapticSynth  # noqa: E402
 from ds5.haptic_mixer import HapticMixer  # noqa: E402
+from ds5.sample_clock import SampleClock  # noqa: E402
 
 
 class FakeInbox:
@@ -373,6 +376,545 @@ class HapticMixerTests(unittest.TestCase):
         self.assertEqual(st['events'], 2)
         self.assertEqual(st['dropped_events'], 4)
         self.assertEqual(len(inbox), 0)
+
+
+    # -- sample clock / timeline scheduling ------------------------------
+    def test_constructor_clock_validation_and_synth_rate(self):
+        with self.assertRaises(ValueError):
+            HapticMixer(clock=SampleClock(44100))
+        with self.assertRaises(ValueError):
+            HapticMixer(clock=object())
+        synth = HapticSynth(24000)
+        mixer = HapticMixer(synth=synth)
+        self.assertEqual(mixer.status()['sample_pos'], 0)
+        # hold/release derived from synth.rate (24000), not the 48k global.
+        self.assertEqual(mixer._hold_samples,
+                         max(1, int(round(0.120 * 24000))))
+        mixer.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual(mixer.status()['sample_pos'], HOP)
+
+    def test_constructor_validates_injected_synth_interface(self):
+        class NoRate:
+            def seek(self, start):
+                return start
+
+            def render_at(self, start, n):
+                return None
+
+        class NoSeek:
+            rate = 48000
+
+            def render_at(self, start, n):
+                return None
+
+        class NoRender:
+            rate = 48000
+
+            def seek(self, start):
+                return start
+
+        class BadRate:
+            rate = 0
+
+            def seek(self, start):
+                return start
+
+            def render_at(self, start, n):
+                return None
+
+        class BoolRate:
+            rate = True
+
+            def seek(self, start):
+                return start
+
+            def render_at(self, start, n):
+                return None
+
+        for bad in (object(), NoRate(), NoSeek(), NoRender()):
+            with self.subTest(bad=type(bad).__name__):
+                with self.assertRaises(TypeError):
+                    HapticMixer(synth=bad)
+        for bad in (BadRate(), BoolRate()):
+            with self.subTest(bad=type(bad).__name__):
+                with self.assertRaises(ValueError):
+                    HapticMixer(synth=bad)
+
+    def test_schedule_event_due_sample_accurate_and_asap_equivalence(self):
+        # due_sample == cursor behaves exactly like ASAP (due_sample=None).
+        a = HapticMixer()
+        b = HapticMixer(inbox=FakeInbox())
+        a.schedule(1, event_cmd(event='weapon.fire', variant='pistol', intensity=0.8, pan=0.1),
+                   due_sample=0)
+        b.inbox.push(1, event_cmd(event='weapon.fire', variant='pistol', intensity=0.8, pan=0.1))
+        al, ar = a.process(zeros(1), zeros(1), enabled=True)
+        bl, br = b.process(zeros(1), zeros(1), enabled=True)
+        np.testing.assert_array_equal(al, bl)
+        np.testing.assert_array_equal(ar, br)
+        self.assertEqual(a.status()['events'], 1)
+        self.assertEqual(b.status()['events'], 1)
+
+        # Offset k inside a block equals advancing an idle mixer by k samples
+        # and triggering ASAP there (shift equivalence, not first-sample).
+        for k in (1, 123, 300):
+            with self.subTest(k=k):
+                m_a = HapticMixer()
+                m_a.schedule(2, event_cmd(event='weapon.fire', variant='pistol', intensity=0.9, pan=0.2),
+                             due_sample=k)
+                out_l, out_r = m_a.process(zeros(1), zeros(1), enabled=True)
+                np.testing.assert_array_equal(
+                    out_l[:k], np.zeros(k, dtype=np.float32))
+                np.testing.assert_array_equal(
+                    out_r[:k], np.zeros(k, dtype=np.float32))
+                self.assertGreater(float(np.max(np.abs(out_l[k:]))), 0.0)
+
+                m_b = HapticMixer(inbox=FakeInbox())
+                idle_l, idle_r = m_b.process(
+                    np.zeros(k, dtype=np.float32),
+                    np.zeros(k, dtype=np.float32), enabled=True)
+                np.testing.assert_array_equal(
+                    idle_l, np.zeros(k, dtype=np.float32))
+                m_b.inbox.push(
+                    2, event_cmd(event='weapon.fire', variant='pistol', intensity=0.9, pan=0.2))
+                ref_l, ref_r = m_b.process(
+                    np.zeros(HOP - k, dtype=np.float32),
+                    np.zeros(HOP - k, dtype=np.float32), enabled=True)
+                np.testing.assert_array_equal(out_l[k:], ref_l)
+                np.testing.assert_array_equal(out_r[k:], ref_r)
+                self.assertEqual(m_a.status()['sample_pos'], HOP)
+                self.assertEqual(m_b.status()['sample_pos'], HOP)
+
+    def test_schedule_event_future_block_and_late(self):
+        m = HapticMixer()
+        due = HOP + 100
+        self.assertTrue(m.schedule(1, event_cmd(event='ui.tick', variant='move', intensity=1.0, pan=0.0),
+                                   due_sample=due))
+        l0, r0 = m.process(zeros(1), zeros(1), enabled=True)
+        np.testing.assert_array_equal(l0, zeros(1))
+        np.testing.assert_array_equal(r0, zeros(1))
+        st0 = m.status()
+        self.assertEqual(st0['events'], 0)
+        self.assertEqual(st0['timeline_pending'], 1)
+        self.assertEqual(st0['timeline_late'], 0)
+        self.assertEqual(st0['sample_pos'], HOP)
+
+        l1, r1 = m.process(zeros(1), zeros(1), enabled=True)
+        np.testing.assert_array_equal(
+            l1[:100], np.zeros(100, dtype=np.float32))
+        np.testing.assert_array_equal(
+            r1[:100], np.zeros(100, dtype=np.float32))
+        self.assertGreater(float(np.max(np.abs(l1[100:]))), 0.0)
+        st1 = m.status()
+        self.assertEqual(st1['events'], 1)
+        self.assertEqual(st1['timeline_pending'], 0)
+        self.assertEqual(st1['timeline_late'], 0)
+        self.assertEqual(st1['sample_pos'], 2 * HOP)
+
+        # Late due (clock already past it) resolves to block start and counts
+        # late samples; an externally supplied clock is not advanced.
+        clock = SampleClock(RATE)
+        clock.advance(HOP)
+        ext = HapticMixer(clock=clock)
+        ext.schedule(1, event_cmd(event='ui.tick', variant='move', intensity=1.0, pan=0.0),
+                     due_sample=100)
+        ol, or_ = ext.process(zeros(1), zeros(1), enabled=True)
+        self.assertGreater(float(np.max(np.abs(ol))), 0.0)
+        st = ext.status()
+        self.assertEqual(st['events'], 1)
+        self.assertEqual(st['timeline_late'], 1)
+        self.assertEqual(st['timeline_late_samples'], HOP - 100)
+        self.assertEqual(st['timeline_late'], 1)
+        self.assertEqual(st['timeline_pending'], 0)
+        self.assertEqual(clock.position, HOP)
+        self.assertEqual(st['sample_pos'], HOP)
+
+    def test_schedule_same_due_sorted_by_admission_seq(self):
+        m = HapticMixer()
+        m.schedule(11, event_cmd(event='ui.tick', variant='move',
+                                 intensity=1.0, pan=0.0), due_sample=100)
+        m.schedule(22, event_cmd(event='ui.tick', variant='move',
+                                 intensity=1.0, pan=0.0), due_sample=100)
+        m.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual([v.session_id for v in m.synth._voices], [11, 22])
+        st = m.status()
+        self.assertEqual(st['events'], 2)
+        self.assertEqual(st['timeline_pending'], 0)
+
+        # Effective due dominates admission order within a block.
+        m2 = HapticMixer()
+        m2.schedule(33, event_cmd(event='ui.tick', variant='move',
+                                  intensity=1.0, pan=0.0), due_sample=100)
+        m2.schedule(44, event_cmd(event='ui.tick', variant='move',
+                                  intensity=1.0, pan=0.0), due_sample=50)
+        m2.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual([v.session_id for v in m2.synth._voices], [44, 33])
+
+    def test_schedule_rejects_due_for_non_events_and_invalid_values(self):
+        m = HapticMixer()
+        for cmd in (Layer(id='rain', on=True, event='ambience.weather',
+                          variant='rain', intensity=0.5, pan=0.0),
+                    Layer(id='rain', on=False, event=None, variant='default',
+                          intensity=0.0, pan=0.0),
+                    Control('clear'), SessionClosed(), SessionClosed):
+            with self.subTest(cmd=cmd):
+                with self.assertRaises(ValueError):
+                    m.schedule(1, cmd, due_sample=0)
+                with self.assertRaises(ValueError):
+                    m.schedule(1, cmd, due_sample=100)
+                # due_sample=None is allowed (block-level ASAP).
+                self.assertTrue(m.schedule(1, cmd))
+        self.assertGreater(m.status()['timeline_pending'], 0)
+        m.clear()
+        for bad in (-1, True, False, 1.0, 10.0, '10'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    m.schedule(1, event_cmd(), due_sample=bad)
+        self.assertEqual(m.status()['timeline_pending'], 0)
+
+        # Timeline capacity rejection is reported through status.
+        m2 = HapticMixer()
+        accepted = [m2.schedule(1, event_cmd(event='ui.tick', variant='move'),
+                                due_sample=100000 + i) for i in range(512)]
+        self.assertTrue(all(accepted))
+        self.assertFalse(m2.schedule(1, event_cmd(event='ui.tick', variant='move'),
+                                     due_sample=200000))
+        st = m2.status()
+        self.assertEqual(st['timeline_pending'], 512)
+        self.assertEqual(st['timeline_rejected_capacity'], 1)
+
+    def test_clear_cutoff_order_counts_and_event_cap(self):
+        # Legacy same-block Event -> clear for the same session: event is
+        # applied/counted, then clear removes the voice before rendering.
+        inbox = FakeInbox()
+        m = HapticMixer(inbox=inbox)
+        inbox.push(5, event_cmd(event='weapon.fire', variant='pistol', intensity=1.0, pan=0.0))
+        inbox.push(5, Control('clear'))
+        ol, or_ = m.process(zeros(1), zeros(1), enabled=True)
+        np.testing.assert_array_equal(ol, zeros(1))
+        np.testing.assert_array_equal(or_, zeros(1))
+        st = m.status()
+        self.assertEqual(st['events'], 1)
+        self.assertEqual(st['sessions_cleared'], 1)
+        self.assertEqual(st['dropped_events'], 0)
+        self.assertEqual(st['timeline_cancelled'], 0)
+        self.assertFalse(m.synth.active())
+
+        # Pending future events for the cleared session are cancelled.
+        m2 = HapticMixer()
+        m2.schedule(5, event_cmd(event='ui.tick', variant='move'), due_sample=4800)
+        m2.schedule(6, event_cmd(event='ui.tick', variant='move'), due_sample=4800)
+        m2.schedule(5, Control('clear'))
+        m2.process(zeros(1), zeros(1), enabled=True)
+        st2 = m2.status()
+        self.assertEqual(st2['sessions_cleared'], 1)
+        self.assertEqual(st2['events'], 0)
+        self.assertEqual(st2['timeline_cancelled'], 1)
+        self.assertEqual(st2['timeline_pending'], 1)  # session 6 kept
+        # Session 6's future event still triggers at its due sample.
+        for _ in range(9):
+            m2.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual(m2.status()['events'], 0)
+        self.assertEqual(m2.status()['timeline_pending'], 1)
+        m2.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual(m2.status()['events'], 1)
+        self.assertEqual(m2.status()['timeline_pending'], 0)
+
+        # Clear cutoff inside the same due batch: later-due events admitted
+        # before the clear are skipped (not counted in events/dropped), while
+        # events admitted after the clear are kept.  Skipped events do not
+        # consume the per-block event cap.
+        m3 = HapticMixer()
+        m3.schedule(5, event_cmd(event='ui.tick', variant='move'), due_sample=100)  # seq1 skip
+        m3.schedule(5, Control('clear'))                              # seq2
+        m3.schedule(5, event_cmd(event='ui.tick', variant='move'), due_sample=100)  # seq3 keep
+        m3.schedule(5, event_cmd(event='ui.tick', variant='move'), due_sample=100)  # seq4 keep
+        m3.schedule(5, event_cmd(event='ui.tick', variant='move'), due_sample=100)  # seq5 cap
+        out_l, out_r = m3.process(zeros(1), zeros(1), enabled=True)
+        st3 = m3.status()
+        self.assertEqual(st3['sessions_cleared'], 1)
+        self.assertEqual(st3['events'], 2)
+        self.assertEqual(st3['dropped_events'], 1)
+        self.assertEqual(st3['timeline_cancelled'], 1)
+        self.assertEqual(st3['timeline_pending'], 0)
+        self.assertGreater(float(np.max(np.abs(out_l[100:]))), 0.0)
+
+        # All events admitted before a clear are skipped without dropped count.
+        m4 = HapticMixer()
+        for _ in range(5):
+            m4.schedule(7, event_cmd(event='ui.tick', variant='move'), due_sample=100)
+        m4.schedule(7, SessionClosed())
+        m4.process(zeros(1), zeros(1), enabled=True)
+        st4 = m4.status()
+        self.assertEqual(st4['events'], 0)
+        self.assertEqual(st4['dropped_events'], 0)
+        self.assertEqual(st4['timeline_cancelled'], 5)
+        self.assertEqual(st4['sessions_cleared'], 1)
+
+    def test_event_burst_five_capped_to_two(self):
+        inbox = FakeInbox()
+        for i in range(5):
+            inbox.push(1, event_cmd(seq=i, intensity=0.9))
+        mixer = HapticMixer(inbox=inbox)
+        mixer.process(zeros(1), zeros(1), enabled=True)
+        st = mixer.status()
+        self.assertEqual(st['events'], 2)
+        self.assertEqual(st['dropped_events'], 3)
+        self.assertEqual(st['timeline_cancelled'], 0)
+        self.assertEqual(len(inbox), 0)
+
+    def test_inbox_commands_apply_when_timeline_is_full(self):
+        inbox = FakeInbox()
+        mixer = HapticMixer(inbox=inbox)
+        for i in range(300):
+            self.assertTrue(mixer.schedule(
+                1, event_cmd(event='ui.tick', variant='move'),
+                due_sample=50000 + i))
+        for i in range(200):
+            self.assertTrue(mixer.schedule(
+                2, event_cmd(event='ui.tick', variant='move'),
+                due_sample=60000 + i))
+        for i in range(12):
+            self.assertTrue(mixer.schedule(
+                3, event_cmd(event='ui.tick', variant='move'),
+                due_sample=70000 + i))
+        self.assertFalse(mixer.schedule(
+            3, event_cmd(event='ui.tick', variant='move'),
+            due_sample=80000))
+        before = mixer.status()
+        self.assertEqual(before['timeline_pending'], 512)
+        self.assertEqual(before['timeline_rejected_capacity'], 1)
+
+        inbox.push(1, Control('clear'))
+        inbox.push(2, SessionClosed())
+        inbox.push(3, layer_on('rain'))
+        inbox.push(4, event_cmd(seq=1, event='weapon.fire',
+                                variant='pistol', intensity=1.0))
+        out_l, out_r = mixer.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual(len(inbox), 0)
+        st = mixer.status()
+        self.assertEqual(st['sessions_cleared'], 2)
+        self.assertEqual(st['layers'], 1)
+        self.assertEqual(st['events'], 1)
+        self.assertEqual(st['dropped_events'], 0)
+        self.assertEqual(st['timeline_pending'], 12)
+        self.assertEqual(st['timeline_cancelled'], 500)
+        self.assertGreater(float(np.max(np.abs(out_l))), 0.0)
+        self.assertTrue(mixer.synth.has_active_layers())
+        self.assertTrue(mixer.synth.has_active_voices())
+        self.assertIn((3, 'rain'), mixer.synth._layers)
+        self.assertEqual([v.session_id for v in mixer.synth._voices], [4])
+
+    def test_batch_clear_skips_same_block_due_timeline_ops(self):
+        inbox = FakeInbox()
+        mixer = HapticMixer(inbox=inbox)
+        mixer.schedule(5, event_cmd(event='ui.tick', variant='move'),
+                       due_sample=100)
+        mixer.schedule(6, event_cmd(event='ui.tick', variant='move'),
+                       due_sample=100)
+        inbox.push(5, Control('clear'))
+        out_l, out_r = mixer.process(zeros(1), zeros(1), enabled=True)
+        st = mixer.status()
+        self.assertEqual(st['sessions_cleared'], 1)
+        self.assertEqual(st['events'], 1)
+        self.assertEqual(st['dropped_events'], 0)
+        self.assertEqual(st['timeline_cancelled'], 1)
+        self.assertEqual(st['timeline_pending'], 0)
+        self.assertEqual([v.session_id for v in mixer.synth._voices], [6])
+        self.assertGreater(float(np.max(np.abs(out_l[100:]))), 0.0)
+
+    def test_event_cap_shared_between_timeline_and_inbox(self):
+        inbox = FakeInbox()
+        mixer = HapticMixer(inbox=inbox)
+        mixer.schedule(1, event_cmd(event='ui.tick', variant='move'),
+                       due_sample=0)
+        for sid in (2, 3, 4):
+            inbox.push(sid, event_cmd(event='ui.tick', variant='move'))
+        mixer.process(zeros(1), zeros(1), enabled=True)
+        st = mixer.status()
+        self.assertEqual(st['events'], 2)
+        self.assertEqual(st['dropped_events'], 2)
+        self.assertEqual(st['timeline_cancelled'], 0)
+        self.assertEqual([v.session_id for v in mixer.synth._voices], [1, 2])
+
+    def test_zero_length_block_applies_commands_without_rendering(self):
+        e = np.zeros(0, dtype=np.float32)
+        inbox = FakeInbox()
+        m = HapticMixer(inbox=inbox)
+        inbox.push(1, event_cmd(event='ui.tick', variant='move'))
+        ol, or_ = m.process(e, e, enabled=True)
+        self.assertEqual(ol.shape, (0,))
+        self.assertEqual(or_.shape, (0,))
+        self.assertEqual(ol.dtype, np.float32)
+        self.assertEqual(ol.dtype, np.float32)
+        st = m.status()
+        self.assertEqual(st['events'], 1)
+        self.assertEqual(st['sample_pos'], 0)
+        self.assertEqual(m.synth.sample_pos, 0)
+        self.assertEqual(len(m.synth._voices), 1)
+        # Voice still starts at the cursor and renders next block from 0.
+        wl, wr = m.process(zeros(1), zeros(1), enabled=True)
+        self.assertGreater(float(np.max(np.abs(wl))), 0.0)
+        self.assertEqual(m.status()['sample_pos'], HOP)
+
+        # Zero-length block resolves due == start (ASAP semantics), not > start.
+        m2 = HapticMixer()
+        m2.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=0)
+        m2.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=480)
+        ol, or_ = m2.process(e, e, enabled=True)
+        st2 = m2.status()
+        self.assertEqual(st2['events'], 1)
+        self.assertEqual(st2['timeline_pending'], 1)
+        self.assertEqual(st2['sample_pos'], 0)
+
+        # Clear/session-closed on an empty block still applies its counters.
+        inbox3 = FakeInbox()
+        m3 = HapticMixer(inbox=inbox3)
+        inbox3.push(3, Control('clear'))
+        inbox3.push(4, SessionClosed())
+        m3.process(e, e, enabled=True)
+        self.assertEqual(m3.status()['sessions_cleared'], 2)
+
+    def test_clock_advances_exactly_once_per_path(self):
+        m = HapticMixer()
+        self.assertEqual(m.status()['sample_pos'], 0)
+        m.process(zeros(1), zeros(1), enabled=True)          # idle -> 480
+        self.assertEqual(m.status()['sample_pos'], 480)
+        m.inbox = FakeInbox()
+        m.inbox.push(1, event_cmd(event='weapon.fire', variant='pistol'))
+        m.process(zeros(1), zeros(1), enabled=True)          # active -> 960
+        self.assertEqual(m.status()['sample_pos'], 960)
+        e = np.zeros(0, dtype=np.float32)
+        m.process(e, e, enabled=True)                        # n<=0 -> 960
+        self.assertEqual(m.status()['sample_pos'], 960)
+        m.process(zeros(1), zeros(1), enabled=False)         # disabled -> 1440
+        self.assertEqual(m.status()['sample_pos'], 1440)
+        m.process(e, e, enabled=False)                       # n<=0 disabled -> 1440
+        self.assertEqual(m.status()['sample_pos'], 1440)
+        m.process(np.zeros(137, dtype=np.float32),
+                  np.zeros(137, dtype=np.float32), enabled=True)  # 1577
+        self.assertEqual(m.status()['sample_pos'], 1577)
+        self.assertFalse(m.synth.active())
+
+        # External clock is owned by the caller and never advanced by mixer.
+        clock = SampleClock(RATE)
+        ext = HapticMixer(clock=clock)
+        ext.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual(clock.position, 0)
+        self.assertEqual(ext.status()['sample_pos'], 0)
+        clock.advance(HOP)
+        ext.process(zeros(1), zeros(1), enabled=True)
+        self.assertEqual(clock.position, HOP)
+        self.assertEqual(ext.status()['sample_pos'], HOP)
+        ext.process(zeros(1), zeros(1), enabled=False)
+        self.assertEqual(clock.position, HOP)
+        self.assertEqual(ext.status()['sample_pos'], HOP)
+
+    def test_disabled_idle_clear_discard_and_set_inbox(self):
+        inbox = FakeInbox()
+        m = HapticMixer(inbox=inbox)
+        # Disabled drops inbox + pending timeline, clears synth/duck, advances
+        # the private clock and returns zeros.
+        m.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=4800)
+        inbox.push(2, layer_on('rain'))
+        ol, or_ = m.process(tone(1), tone(1), enabled=False)
+        np.testing.assert_array_equal(ol, np.zeros(HOP, dtype=np.float32))
+        np.testing.assert_array_equal(or_, np.zeros(HOP, dtype=np.float32))
+        self.assertEqual(len(inbox), 0)
+        st = m.status()
+        self.assertEqual(st['timeline_pending'], 0)
+        self.assertEqual(st['timeline_cancelled'], 1)
+        self.assertFalse(m.synth.active())
+        self.assertEqual(st['duck'], 1.0)
+        self.assertEqual(st['sample_pos'], HOP)
+        self.assertEqual(st['events'], 0)
+        self.assertEqual(st['layers'], 0)
+
+        # set_inbox swaps only the inbox; timeline pending survives.
+        inbox2 = FakeInbox()
+        m2 = HapticMixer(inbox=inbox2)
+        m2.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=4800)
+        new_inbox = FakeInbox()
+        m2.set_inbox(new_inbox)
+        self.assertIs(m2.inbox, new_inbox)
+        self.assertEqual(m2.status()['timeline_pending'], 1)
+        self.assertEqual(len(new_inbox), 0)
+        m2.clear()
+        self.assertEqual(m2.status()['timeline_pending'], 0)
+        self.assertEqual(m2.status()['timeline_cancelled'], 1)
+
+        # discard_pending clears queued/active/timeline/duck but not counters
+        # or the sample clock.
+        inbox3 = FakeInbox()
+        m3 = HapticMixer(inbox=inbox3)
+        inbox3.push(1, event_cmd(event='weapon.fire', variant='pistol'))
+        m3.process(zeros(1), zeros(1), enabled=True)
+        events_before = m3.status()['events']
+        pos_before = m3.status()['sample_pos']
+        m3.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=pos_before + 4800)
+        inbox3.push(1, layer_on('rain'))
+        m3.discard_pending()
+        st3 = m3.status()
+        self.assertEqual(len(inbox3), 0)
+        self.assertFalse(m3.synth.active())
+        self.assertEqual(st3['duck'], 1.0)
+        self.assertEqual(st3['events'], events_before)
+        self.assertEqual(st3['timeline_pending'], 0)
+        self.assertEqual(st3['timeline_cancelled'], 1)
+        self.assertEqual(st3['sample_pos'], pos_before)
+
+        # Idle blocks advance the clock and pass audio through bit-exact.
+        inbox4 = FakeInbox()
+        m4 = HapticMixer(inbox=inbox4)
+        for n in (480, 137, 960):
+            l = np.linspace(-0.2, 0.2, n, dtype=np.float32)
+            r = np.linspace(0.3, -0.1, n, dtype=np.float32)
+            ol, or_ = m4.process(l, r, enabled=True)
+            np.testing.assert_array_equal(ol, l)
+            np.testing.assert_array_equal(or_, r)
+        self.assertEqual(m4.status()['sample_pos'], 480 + 137 + 960)
+
+    def test_schedule_is_thread_safe(self):
+        m = HapticMixer()
+        errors = []
+        barrier = threading.Barrier(4)
+
+        def worker(sid):
+            try:
+                barrier.wait()
+                for i in range(50):
+                    m.schedule(sid, event_cmd(event='ui.tick', variant='move'),
+                               due_sample=100000 + i)
+            except Exception as exc:  # pragma: no cover - failure detail
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(sid,))
+                   for sid in (1, 2, 3, 4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5.0)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        st = m.status()
+        self.assertEqual(st['timeline_pending'], 200)
+        self.assertEqual(st['timeline_rejected_capacity'], 0)
+
+    def test_status_new_fields_are_json_safe(self):
+        m = HapticMixer()
+        m.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=1000)
+        m.process(zeros(1), zeros(1), enabled=True)
+        st = m.status()
+        for key in ('events', 'layers', 'dropped_events', 'inbox_dropped',
+                    'sessions_cleared', 'duck', 'synth', 'latency_p50_ms',
+                    'latency_p95_ms', 'latency_samples', 'sample_pos',
+                    'timeline_pending', 'timeline_late',
+                    'timeline_late_samples', 'timeline_rejected_capacity',
+                    'timeline_cancelled'):
+            self.assertIn(key, st)
+        self.assertEqual(st['timeline_pending'], 1)
+        self.assertEqual(st['sample_pos'], HOP)
+        self.assertIsInstance(st['sample_pos'], int)
+        json.dumps(st, allow_nan=False)
 
 
 if __name__ == '__main__':

@@ -10,9 +10,11 @@ import numpy as np
 from . import config as cfgmod
 from . import hidproto, triggers
 from .device import HidDevice, enumerate_devices, find_device
+from .sample_clock import SampleClock
 
 HOP = 480
 DEFAULT_SINK_RESTORE_WINDOW = 3.0
+_UNSET = object()
 
 
 def _finite_float(value, default=0.0):
@@ -175,6 +177,7 @@ class Engine:
                        'bridge_driver_state': None,
                        'bridge_driver_error': None,
                        'bridge_cleanup_errors': [],
+                       'stale_blocks': 0,
                        'event_port': None, 'event_error': None,
                        'mic_level': 0.0, 'mic_input_rms': 0.0, 'mic_output_rms': 0.0,
                        'mic_error': None, 'mic_denoise': False, 'mic_gate': False,
@@ -210,6 +213,10 @@ class Engine:
         self._tap_channels = 2
         self._tap_lock = threading.Lock()
         self._audio_io_lock = threading.RLock()
+        self._audio_process_lock = threading.Lock()
+        self._audio_generation = 0
+        self._stale_blocks = 0
+        self._sample_clock = SampleClock(48000)
         self._audio_local = threading.local()
         self._retiring_audio_threads = []
         self._audio_stop = threading.Event()
@@ -253,7 +260,7 @@ class Engine:
             from .event_server import EventInbox, EventServer
             from .haptic_mixer import HapticMixer
             inbox = EventInbox()
-            mixer = HapticMixer(inbox)
+            mixer = HapticMixer(inbox, clock=self._sample_clock)
             server = EventServer(inbox)
             ok = server.start()
             st = server.status()
@@ -282,10 +289,15 @@ class Engine:
     def _stop_event_server(self):
         server, self._event_server = self._event_server, None
         self._event_inbox = None
-        self._haptic_mixer = None
+        mixer, self._haptic_mixer = self._haptic_mixer, None
         if server is not None:
             try:
                 server.stop()
+            except Exception:
+                pass
+        if mixer is not None:
+            try:
+                mixer.clear()
             except Exception:
                 pass
         self.status['event_port'] = None
@@ -369,6 +381,8 @@ class Engine:
         return {
             'port': self.status.get('event_port'),
             'error': self.status.get('event_error'),
+            'sample_pos': int(self._sample_clock.position),
+            'stale_blocks': int(self._stale_blocks),
             'server': server,
             'mixer': mixer,
         }
@@ -390,6 +404,8 @@ class Engine:
         events = {
             'port': st.get('event_port'),
             'error': st.get('event_error'),
+            'sample_pos': int(self._sample_clock.position),
+            'stale_blocks': int(self._stale_blocks),
         }
         hs = self.haptic_status()
         if hs.get('server') is not None:
@@ -827,6 +843,7 @@ class Engine:
             generation = self._generation
             self.running.set()
             try:
+                self._sample_clock = SampleClock(48000)
                 self._capture_default_sink_baseline()
                 self._start_event_server()
                 self._run_thread = threading.Thread(
@@ -1658,7 +1675,18 @@ class Engine:
                 except Exception:
                     sink = None
             out = backend.open_output(card, sink)
+            # Switching outputs bumps the generation before publishing the new
+            # stream: any in-flight block from the old audio thread observes a
+            # stale token and its write is discarded in _write_audio.  Known
+            # tradeoff: that old block still finishes state advancement under
+            # _audio_process_lock (clock/cursor stay in sync and advance once),
+            # so at most one block of events may be dropped across an audio
+            # reopen; events are never consumed twice.
             with self._audio_io_lock:
+                self._audio_generation += 1
+                token = self._audio_generation
+                clock = self._sample_clock
+                mixer = self._haptic_mixer
                 self._out = out
             if not self.running.is_set():
                 raise RuntimeError('engine stopped while opening audio')
@@ -1678,7 +1706,8 @@ class Engine:
             self._audio_stop = audio_stop
             audio_thread = threading.Thread(
                 target=self._audio_loop, daemon=True, name='ds5-audio',
-                kwargs={'stop_event': audio_stop})
+                kwargs={'stop_event': audio_stop, 'token': token,
+                        'clock': clock, 'mixer': mixer})
             self._audio_thread = audio_thread
             try:
                 audio_thread.start()
@@ -1901,6 +1930,7 @@ class Engine:
         # external objects happens after releasing the lock so a slow close
         # cannot stall the 10 ms audio loop or engine stop().
         with self._audio_io_lock:
+            self._audio_generation += 1
             with self._tap_lock:
                 tap, self._tap = self._tap, None
             out, self._out = self._out, None
@@ -2265,9 +2295,20 @@ class Engine:
             self.status['error'] = f'mic: {exc}'
             self._mic_retry_at = time.monotonic() + 1.5
 
-    def _audio_loop(self, stop_event=None):
+    def _audio_loop(self, stop_event=None, token=_UNSET, clock=_UNSET,
+                    mixer=_UNSET):
         if stop_event is None:
             stop_event = getattr(self, '_audio_stop', None)
+        # Direct tests may launch _audio_loop with only stop_event; default
+        # token/clock/mixer to the engine's current generation/instances.
+        # Production _open_audio always passes captured values explicitly.
+        if token is _UNSET:
+            with self._audio_io_lock:
+                token = int(self._audio_generation)
+        if clock is _UNSET:
+            clock = self._sample_clock
+        if mixer is _UNSET:
+            mixer = getattr(self, '_haptic_mixer', None)
         local = getattr(self, '_audio_local', None)
         if local is None:
             local = threading.local()
@@ -2319,7 +2360,8 @@ class Engine:
             if not self.running.is_set():
                 return
             try:
-                self._process_block(block)
+                self._process_block(block, token=token, clock=clock,
+                                    mixer=mixer)
             except Exception as exc:
                 self.status['error'] = f'dsp: {exc}'
                 time.sleep(0.005)
@@ -2335,42 +2377,98 @@ class Engine:
             elif now - next_deadline > period * 5:
                 next_deadline = now
 
-    def _process_block(self, block):
-        left = block[:, 0].astype(np.float64)
-        right = block[:, 1].astype(np.float64)
-        mixer = getattr(self, '_haptic_mixer', None)
-        if getattr(self, '_calibration_hold', False):
-            wl = wr = np.zeros(HOP, np.float32)
-            if mixer is not None:
-                try:
-                    mixer.process(wl, wr, enabled=False)
-                except Exception as exc:
-                    self.status['event_error'] = f'{type(exc).__name__}: {exc}'
-            self._write_audio(wl, wr)
+    def _safe_mixer_cleanup(self, mixer):
+        """Best-effort cleanup after a mixer failure; never raises."""
+        if mixer is None:
             return
-        if not self.config.get('haptics_enabled'):
-            wl = wr = np.zeros(HOP, np.float32)
-            if mixer is not None:
-                try:
-                    mixer.process(wl, wr, enabled=False)
-                except Exception as exc:
-                    self.status['event_error'] = f'{type(exc).__name__}: {exc}'
-        else:
-            self._maybe_refresh_dsp_profile()
-            wl, wr = self._engine.process(left, right)
-            if mixer is not None:
-                try:
-                    wl, wr = mixer.process(wl, wr, enabled=True)
-                except Exception as exc:
-                    self.status['event_error'] = f'{type(exc).__name__}: {exc}'
-        self._write_audio(wl, wr)
+        for name in ('discard_pending', 'clear'):
+            fn = getattr(mixer, name, None)
+            if not callable(fn):
+                continue
+            try:
+                fn()
+                return
+            except Exception:
+                continue
 
-    def _write_audio(self, wl, wr):
+    def _apply_mixer(self, mixer, wl, wr, enabled):
+        if mixer is None:
+            return wl, wr
+        try:
+            out_l, out_r = mixer.process(wl, wr, enabled=enabled)
+            return out_l, out_r
+        except Exception as exc:
+            # Preserve the legacy behavior: report the error, fall back to the
+            # DSP (or silent) audio path and still write/advance this block.
+            self.status['event_error'] = f'{type(exc).__name__}: {exc}'
+            self._safe_mixer_cleanup(mixer)
+            return wl, wr
+
+    def _process_block(self, block, token=_UNSET, clock=_UNSET, mixer=_UNSET):
+        with self._audio_process_lock:
+            explicit_token = None if token is _UNSET else token
+            if explicit_token is not None:
+                with self._audio_io_lock:
+                    current_token = self._audio_generation
+                if explicit_token != current_token:
+                    # Stale audio generation: no state/clock/output changes.
+                    self._stale_blocks += 1
+                    self.status['stale_blocks'] = self._stale_blocks
+                    return
+            clock_obj = (getattr(self, '_sample_clock', None)
+                         if clock is _UNSET else clock)
+            mixer_obj = (getattr(self, '_haptic_mixer', None)
+                         if mixer is _UNSET else mixer)
+            advance_len = HOP
+            wl = wr = None
+            try:
+                left = block[:, 0].astype(np.float64)
+                right = block[:, 1].astype(np.float64)
+                if (getattr(self, '_calibration_hold', False)
+                        or not self.config.get('haptics_enabled')):
+                    # Disabled/calibration hold: always emit silent HOP zeros.
+                    # The mixer is still invoked with enabled=False for its
+                    # cleanup side effects, but its returned audio must never
+                    # pollute the silent output or the planned sample advance.
+                    silent = np.zeros(HOP, np.float32)
+                    self._apply_mixer(mixer_obj, silent, silent.copy(), False)
+                    wl = np.zeros(HOP, np.float32)
+                    wr = np.zeros(HOP, np.float32)
+                    advance_len = HOP
+                else:
+                    self._maybe_refresh_dsp_profile()
+                    wl, wr = self._engine.process(left, right)
+                    # Output length follows the actual DSP output samples (HOP
+                    # in production), never the arbitrary input block length.
+                    advance_len = len(wl)
+                    wl, wr = self._apply_mixer(mixer_obj, wl, wr, True)
+                    advance_len = len(wl)
+                if advance_len < 0:
+                    advance_len = 0
+                self._write_audio(wl, wr, token=explicit_token)
+            except BaseException:
+                # DSP/other failure cannot produce audio: clean up tolerantly,
+                # advance exactly once by the planned output length, re-raise.
+                self._safe_mixer_cleanup(mixer_obj)
+                try:
+                    if clock_obj is not None and advance_len > 0:
+                        clock_obj.advance(int(advance_len))
+                except Exception:
+                    pass
+                raise
+            if clock_obj is not None and advance_len > 0:
+                clock_obj.advance(int(advance_len))
+
+    def _write_audio(self, wl, wr, token=None):
         local = getattr(self, '_audio_local', None)
         stop_event = getattr(local, 'stop_event', None)
         write_error = None
         out = None
         with self._audio_io_lock:
+            if token is not None and token != self._audio_generation:
+                self._stale_blocks += 1
+                self.status['stale_blocks'] = self._stale_blocks
+                return
             if stop_event is not None and stop_event.is_set():
                 return
             out = self._out
@@ -2480,6 +2578,7 @@ class Engine:
                 if (stop_event is not None
                         and getattr(self, '_audio_thread', None) is not None):
                     stop_event.set()
+            self._audio_generation += 1
             out, self._out = self._out, None
             with self._tap_lock:
                 tap, self._tap = self._tap, None
