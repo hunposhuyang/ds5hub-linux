@@ -69,6 +69,7 @@ _MAX_SEQ = MAX_SEQ
 class Hello:
     v: int
     client: str
+    capabilities: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,13 @@ def parse_hello(obj: dict) -> Hello:
     client = obj.get('client')
     if not isinstance(client, str) or not _CLIENT_RE.fullmatch(client):
         raise ProtocolError('bad_request', 'invalid client name')
-    return Hello(v=v, client=client)
+    raw_capabilities = obj.get('capabilities')
+    if isinstance(raw_capabilities, list):
+        capabilities = tuple(
+            cap for cap in raw_capabilities if isinstance(cap, str))
+    else:
+        capabilities = ()
+    return Hello(v=v, client=client, capabilities=capabilities)
 
 
 def _parse_event(obj):
@@ -133,6 +140,8 @@ def _parse_event(obj):
             intensity=obj['intensity'] if 'intensity' in obj else MISSING,
             pan=obj['pan'] if 'pan' in obj else MISSING,
             seq=obj['seq'] if 'seq' in obj else MISSING,
+            due_sample=(obj['due_sample']
+                        if 'due_sample' in obj else MISSING),
         )
     except CatalogError as exc:
         raise ProtocolError(exc.code, exc.message, fatal=False) from None
@@ -177,9 +186,23 @@ def make_error(code: str, msg: str = '') -> dict:
 
 def make_welcome(sid: int, lease_ms: int = LEASE_MS,
                  max_clients: int = MAX_CLIENTS,
-                 max_line: int = MAX_LINE_BYTES) -> dict:
-    return {'type': 'welcome', 'v': PROTOCOL_VERSION, 'sid': sid, 'lease_ms': lease_ms,
-            'limits': {'max_clients': max_clients, 'max_line': max_line}}
+                 max_line: int = MAX_LINE_BYTES,
+                 capabilities=None) -> dict:
+    welcome = {'type': 'welcome', 'v': PROTOCOL_VERSION, 'sid': sid,
+               'lease_ms': lease_ms,
+               'limits': {'max_clients': max_clients, 'max_line': max_line}}
+    if capabilities:
+        if isinstance(capabilities, str):
+            caps = [capabilities]
+        else:
+            try:
+                caps = [cap for cap in capabilities
+                        if isinstance(cap, str)]
+            except TypeError:
+                caps = []
+        if caps:
+            welcome['capabilities'] = caps
+    return welcome
 
 
 def make_pong() -> dict:

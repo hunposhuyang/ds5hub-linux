@@ -1,11 +1,13 @@
 """Host haptic mixer: blend host event layers into system audio with ducking.
 
 The audio thread feeds 480-sample stereo blocks through :meth:`HapticMixer.process`.
-Inbox protocol commands are drained and applied directly as ASAP commands at
-the block start (they never consume Timeline capacity).  Explicitly scheduled
-commands live in an internal :class:`~ds5.timeline.Timeline` and transient
-events carry an optional absolute sample due position resolved against the
-shared :class:`~ds5.sample_clock.SampleClock` (offset 0 within the block gives
+Inbox protocol commands are drained in phase 2: commands without a due sample
+(and events already due at the block start) are applied directly at the block
+start, while future-due events are submitted to the internal
+:class:`~ds5.timeline.Timeline` (which can reject them when full).  Explicitly
+scheduled commands live in the same timeline and transient events carry an
+optional absolute sample due position resolved against the shared
+:class:`~ds5.sample_clock.SampleClock` (offset 0 within the block gives
 sample-accurate triggering); layers/control commands keep their legacy
 block-start semantics.  The resulting event-layer output is mixed on top of
 the (optionally ducked) system audio. Sustained layers pull the audio bed far
@@ -62,7 +64,7 @@ class HapticMixer:
     """
 
     def __init__(self, inbox=None, synth=None, lease_ms=LEASE_MS, *,
-                 clock=None):
+                 clock=None, scheduler_enabled=False, telemetry=None):
         self.inbox = inbox
         synth = synth if synth is not None else HapticSynth()
         for attr in ('rate', 'seek', 'render_at'):
@@ -108,6 +110,11 @@ class HapticMixer:
         self._sessions_cleared = 0
         self._dropped_events = 0
         self._timeline_cancelled = 0
+        self._scheduler_enabled = bool(scheduler_enabled)
+        self._telemetry = telemetry
+        self._inbox_due_rejected = 0
+        self._inbox_due_late = 0
+        self._inbox_due_late_samples = 0
         self._latency_ms = deque(maxlen=64)
         steps = np.arange(1, HOP + 1, dtype=np.float64)
         self._attack_decay = np.exp(-steps / (_ATTACK_S * self._rate))
@@ -122,19 +129,45 @@ class HapticMixer:
         with self._lock:
             self.inbox = inbox
 
+    # -- opt-in latency telemetry hooks ----------------------------------
+    def _telemetry_enabled(self):
+        telemetry = self._telemetry
+        return telemetry is not None and bool(
+            getattr(telemetry, 'enabled', False))
+
+    def _record_due_late(self, late_samples):
+        if not self._telemetry_enabled():
+            return
+        self._telemetry.record_due(late_samples)
+
+    def _record_scheduler(self, *, inbox_due_rejected=0, dropped_events=0):
+        if not self._telemetry_enabled():
+            return
+        self._telemetry.record_scheduler(
+            inbox_due_rejected=inbox_due_rejected,
+            dropped_events=dropped_events)
+
     # -- command scheduling ----------------------------------------------
     def schedule(self, session_id, command, due_sample=None) -> bool:
         """Queue a command with an optional absolute due sample.
 
         Only :class:`Event` commands may carry an explicit non-negative
         ``due_sample``; layers/control/session-closed are block-level and
-        reject a non-None due position.  This is the internal test/future
-        protocol seam: production inbox commands are applied directly as
-        block-start ASAP commands without using timeline capacity.
+        reject a non-None due position.  An Event's own ``due_sample`` field
+        and the explicit argument must agree when both are present; when only
+        the Event carries one it is used.  Invalid values are rejected by
+        :meth:`Timeline.submit`.
         """
         with self._lock:
             if due_sample is not None and not isinstance(command, Event):
                 raise ValueError('only Event supports due_sample')
+            if isinstance(command, Event):
+                event_due = getattr(command, 'due_sample', None)
+                if event_due is not None:
+                    if due_sample is not None and due_sample != event_due:
+                        raise ValueError('conflicting due_sample values')
+                    if due_sample is None:
+                        due_sample = event_due
             return self._timeline.submit(session_id, command, due_sample)
 
     # -- command handling -------------------------------------------------
@@ -234,6 +267,7 @@ class HapticMixer:
     def _apply_event(self, session_id, cmd, at_sample, state):
         if state.events_applied >= _EVENTS_PER_BLOCK:
             self._dropped_events += 1
+            self._record_scheduler(dropped_events=1)
             return
         state.events_applied += 1
         if state.event_t0 is None:
@@ -251,6 +285,8 @@ class HapticMixer:
         event/layer/dropped counters.
         """
         for op in due:
+            if op.late_samples > 0:
+                self._record_due_late(op.late_samples)
             sid = op.session_id
             cmd = op.command
             cutoff = state.cutoffs.get(sid)
@@ -276,7 +312,14 @@ class HapticMixer:
         return state.event_t0
 
     def _apply_batch(self, batch, start, state):
-        """Apply inbox ASAP commands in drain order at the block start."""
+        """Apply inbox commands in drain order during phase 2.
+
+        Events without ``due_sample`` and events already due at ``start`` are
+        applied immediately at the block start in drain order.  Future due
+        events are submitted to the timeline without being applied yet; a
+        full timeline rejects them (counted on the scheduler status without
+        consuming the per-block event cap).
+        """
         for session_id, cmd in batch:
             if isinstance(cmd, Control):
                 if getattr(cmd, 'op', None) == 'clear':
@@ -286,6 +329,16 @@ class HapticMixer:
                 self._apply_clear(session_id, state)
                 continue
             if isinstance(cmd, Event):
+                due = getattr(cmd, 'due_sample', None)
+                if due is not None and due > start:
+                    if not self._timeline.submit(session_id, cmd, due):
+                        self._inbox_due_rejected += 1
+                        self._record_scheduler(inbox_due_rejected=1)
+                    continue
+                if due is not None and due < start:
+                    self._inbox_due_late += 1
+                    self._inbox_due_late_samples += start - due
+                    self._record_due_late(start - due)
                 self._apply_event(session_id, cmd, start, state)
                 continue
             if isinstance(cmd, Layer):
@@ -316,9 +369,11 @@ class HapticMixer:
             # seek succeeds; normal blocks are no-ops.
             self.synth.seek(start)
 
-            # Resolve scheduled timeline work for this block first; inbox
-            # commands are applied separately as ASAP block-start commands so
-            # a full timeline can never reject/drop them.
+            # Four-phase block processing:
+            # 1. existing timeline ops already due at block start;
+            # 2. drain inbox commands (immediate / future submit / clear);
+            # 3. resolve timeline ops newly submitted in phase 2;
+            # 4. merge phase-1 later ops with phase-3 new due ops.
             end = start + n if n > 0 else start
             due = self._timeline.take_due(start, end)
             at_start = []
@@ -330,17 +385,20 @@ class HapticMixer:
                     later.append(op)
             batch = self._drain_batch()
 
-            # Stable order: timeline ops already due at the block start
-            # (admitted before this block's inbox commands), then inbox
-            # commands in drain order, then later-in-block scheduled ops.
             state = _BlockState()
             event_t0 = None
             if at_start:
                 event_t0 = self._apply_due(at_start, start, state)
             if batch:
                 event_t0 = self._apply_batch(batch, start, state)
-            if later:
-                event_t0 = self._apply_due(later, start, state)
+            new_due = self._timeline.take_due(start, end)
+            pending_later = later
+            if new_due:
+                pending_later = sorted(
+                    later + new_due,
+                    key=lambda op: (op.effective_due, op.admission_seq))
+            if pending_later:
+                event_t0 = self._apply_due(pending_later, start, state)
 
             if n <= 0:
                 self._advance_clock(0)
@@ -416,7 +474,11 @@ class HapticMixer:
                 lat = {'latency_p50_ms': None, 'latency_p95_ms': None,
                        'latency_samples': 0}
             tl_stats = self._timeline.stats()
-            return {
+            late = int(tl_stats['late']) + int(self._inbox_due_late)
+            late_samples = (int(tl_stats['late_samples'])
+                            + int(self._inbox_due_late_samples))
+            rejected_capacity = int(tl_stats['rejected_capacity'])
+            result = {
                 'events': self._events,
                 'layers': self._layers,
                 'dropped_events': self._dropped_events,
@@ -426,10 +488,18 @@ class HapticMixer:
                 'synth': self.synth.status(),
                 'sample_pos': int(self._clock.position),
                 'timeline_pending': int(tl_stats['pending']),
-                'timeline_late': int(tl_stats['late']),
-                'timeline_late_samples': int(tl_stats['late_samples']),
-                'timeline_rejected_capacity': int(
-                    tl_stats['rejected_capacity']),
+                'timeline_late': late,
+                'timeline_late_samples': late_samples,
+                'timeline_rejected_capacity': rejected_capacity,
                 'timeline_cancelled': int(self._timeline_cancelled),
                 **lat,
             }
+            if self._scheduler_enabled:
+                result['due_scheduler'] = {
+                    'inbox_due_rejected': int(self._inbox_due_rejected),
+                    'timeline_rejected_capacity': rejected_capacity,
+                    'late': late,
+                    'late_samples': late_samples,
+                    'dropped': int(self._dropped_events),
+                }
+            return result

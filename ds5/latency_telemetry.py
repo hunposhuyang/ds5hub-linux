@@ -525,6 +525,26 @@ class LatencyTelemetry:
         if value > 0.0:
             self._due_events_late += 1
 
+    def record_scheduler(self, *, inbox_due_rejected=0, dropped_events=0):
+        """Record scheduler rejection/drop counters from the haptic mixer.
+
+        The counters map onto the existing schema-1 ``inbox_due_rejected``
+        and ``dropped_events`` fields.  Disabled telemetry returns immediately
+        without allocating containers or reading a clock.
+        """
+        if not self.enabled:
+            return
+        if inbox_due_rejected:
+            try:
+                self._inbox_due_rejected += int(inbox_due_rejected)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if dropped_events:
+            try:
+                self._dropped_events += int(dropped_events)
+            except (TypeError, ValueError, OverflowError):
+                pass
+
     def record_monitor(self, underrun_block=False, short_samples=0):
         """Record MonitorTap underrun/short-read counters."""
         if not self.enabled:

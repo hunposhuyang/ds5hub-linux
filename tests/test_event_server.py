@@ -971,5 +971,189 @@ class EventServerTests(unittest.TestCase):
             server.stop()
 
 
+class EventServerSchedulerTests(unittest.TestCase):
+    def _start(self, **kwargs):
+        inbox = kwargs.pop('inbox', None)
+        if inbox is None:
+            inbox = EventInbox()
+        server = EventServer(inbox, port=kwargs.pop('port', 0), **kwargs)
+        ok = server.start()
+        self.assertTrue(ok, f'start failed: {server.status()}')
+        return inbox, server
+
+    def _hello(self, conn, *, capabilities=None, name='test-client'):
+        obj = {'type': 'hello', 'v': PROTOCOL_VERSION, 'client': name}
+        if capabilities is not None:
+            obj['capabilities'] = capabilities
+        conn.send_obj(obj)
+        welcome = conn.recv_line()
+        self.assertEqual(welcome.get('type'), 'welcome')
+        return welcome
+
+    def _wait_items(self, inbox, predicate, timeout=2.0):
+        collected = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            batch = inbox.drain(64)
+            if batch:
+                collected.extend(batch)
+                if predicate(collected):
+                    return collected
+            time.sleep(0.01)
+        self.fail(f'timed out waiting for inbox items; got {collected!r}')
+
+    def _wait_status(self, server, predicate, timeout=2.0):
+        last = None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            last = server.status()
+            if predicate(last):
+                return last
+            time.sleep(0.01)
+        self.fail(f'timed out waiting for status; last={last!r}')
+
+    def test_31_disabled_default_welcome_shape_and_no_capability(self):
+        _, server = self._start()
+        try:
+            legacy_welcome = {
+                'type': 'welcome', 'v': PROTOCOL_VERSION, 'sid': 1,
+                'lease_ms': 1000,
+                'limits': {'max_clients': MAX_CLIENTS,
+                           'max_line': MAX_LINE_BYTES},
+            }
+            with _Conn(server.port) as conn:
+                welcome = self._hello(conn, name='legacy-client')
+                self.assertEqual(welcome, legacy_welcome)
+                self.assertNotIn('capabilities', welcome)
+            with _Conn(server.port) as conn:
+                # New client requesting capability against default/disabled
+                # server gets the exact legacy welcome (no capability).
+                welcome = self._hello(
+                    conn, capabilities=['due_sample'], name='new-client')
+                self.assertEqual(welcome, {**legacy_welcome, 'sid': 2})
+                self.assertNotIn('capabilities', welcome)
+                # Unknown capabilities don't alter the old shape either.
+            with _Conn(server.port) as conn:
+                welcome = self._hello(
+                    conn, capabilities=['future_cap'], name='future-client')
+                self.assertEqual(welcome, {**legacy_welcome, 'sid': 3})
+                self.assertNotIn('capabilities', welcome)
+        finally:
+            server.stop()
+
+    def test_32_enabled_advertises_due_only_when_requested(self):
+        _, server = self._start(scheduler_enabled=True)
+        try:
+            with _Conn(server.port) as conn:
+                welcome = self._hello(
+                    conn, capabilities=['due_sample'], name='due-client')
+                self.assertEqual(welcome['capabilities'], ['due_sample'])
+                self.assertEqual(welcome['limits'], {
+                    'max_clients': MAX_CLIENTS,
+                    'max_line': MAX_LINE_BYTES,
+                })
+            with _Conn(server.port) as conn:
+                welcome = self._hello(conn, name='old-client')
+                self.assertNotIn('capabilities', welcome)
+            with _Conn(server.port) as conn:
+                welcome = self._hello(
+                    conn, capabilities=['future_cap'], name='future-client')
+                self.assertNotIn('capabilities', welcome)
+            with _Conn(server.port) as conn:
+                welcome = self._hello(
+                    conn, capabilities='due_sample', name='bad-caps-client')
+                self.assertNotIn('capabilities', welcome)
+        finally:
+            server.stop()
+
+    def test_33_disabled_rejects_due_without_enqueue_or_token_use(self):
+        inbox, server = self._start(
+            event_rate_hz=0.001, event_burst=1,
+            send_rate_limit_per_s=100.0, rate_strike_limit=20,
+        )
+        try:
+            with _Conn(server.port) as conn:
+                self._hello(conn)
+                conn.send_obj({
+                    'type': 'event', 'event': 'ui.tick',
+                    'variant': 'move', 'intensity': 0.5,
+                    'due_sample': 0,
+                })
+                err = conn.recv_line()
+                self.assertEqual(err, {
+                    'type': 'error', 'code': 'bad_request',
+                    'msg': 'due_sample is not enabled',
+                })
+                # Not enqueued and no token consumed: the next normal event
+                # still passes the burst=1 per-connection limiter.
+                self.assertEqual(inbox.drain(64), [])
+                conn.send_obj({
+                    'type': 'event', 'event': 'ui.tick',
+                    'variant': 'move', 'intensity': 0.5, 'seq': 42,
+                })
+                items = self._wait_items(
+                    inbox, lambda got: len(got) >= 1)
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0][1].seq, 42)
+                self.assertIsNone(items[0][1].due_sample)
+                # Non-fatal: connection remains usable and a ping replies.
+                conn.send_obj({'type': 'ping'})
+                self.assertEqual(conn.recv_line(), {'type': 'pong'})
+                st = self._wait_status(
+                    server, lambda s: s['received'] >= 1)
+                self.assertEqual(st['received'], 1)
+                self.assertEqual(st['rate_limited'], 0)
+                self.assertEqual(st['drops'], 0)
+                self.assertGreaterEqual(st['errors'], 1)
+
+            # Explicit due_sample: null is equivalent to an old event and is
+            # accepted even with the scheduler disabled.
+            with _Conn(server.port) as conn:
+                self._hello(conn)
+                conn.send_obj({
+                    'type': 'event', 'event': 'ui.tick',
+                    'variant': 'move', 'due_sample': None, 'seq': 7,
+                })
+                items = self._wait_items(
+                    inbox,
+                    lambda got: any(isinstance(c, Event) and c.seq == 7
+                                    for _, c in got))
+                event_items = [(sid, c) for sid, c in items
+                               if isinstance(c, Event)]
+                self.assertEqual(len(event_items), 1)
+                self.assertEqual(event_items[0][1].seq, 7)
+                self.assertIsNone(event_items[0][1].due_sample)
+        finally:
+            server.stop()
+
+    def test_34_enabled_accepts_due_events_and_keeps_token_semantics(self):
+        inbox, server = self._start(scheduler_enabled=True)
+        try:
+            with _Conn(server.port) as conn:
+                welcome = self._hello(
+                    conn, capabilities=['due_sample'])
+                self.assertEqual(welcome['capabilities'], ['due_sample'])
+                conn.send_obj({
+                    'type': 'event', 'event': 'weapon.fire',
+                    'variant': 'pistol', 'intensity': 0.8, 'pan': 0.1,
+                    'seq': 3, 'due_sample': 1234,
+                })
+                items = self._wait_items(
+                    inbox, lambda got: len(got) >= 1)
+                self.assertEqual(len(items), 1)
+                cmd = items[0][1]
+                self.assertIsInstance(cmd, Event)
+                self.assertEqual(cmd.seq, 3)
+                self.assertEqual(cmd.due_sample, 1234)
+                self.assertEqual(cmd.event, 'weapon.fire')
+                st = self._wait_status(
+                    server, lambda s: s['received'] >= 1)
+                self.assertEqual(st['received'], 1)
+                self.assertEqual(st['errors'], 0)
+                self.assertEqual(st['rate_limited'], 0)
+        finally:
+            server.stop()
+
+
 if __name__ == '__main__':
     unittest.main()

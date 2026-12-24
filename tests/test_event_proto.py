@@ -163,6 +163,35 @@ class HelloTests(unittest.TestCase):
             parse_hello({'type': 'hello', 'v': 1})
         self.assertEqual(ctx.exception.code, 'bad_request')
 
+    def test_capabilities_optional_parsing_and_old_shape_compat(self):
+        # Old five-shape hello parses without capabilities and compares equal
+        # to a two-argument Hello instance.
+        old = parse_hello({'type': 'hello', 'v': 1, 'client': 'game'})
+        self.assertEqual(old, Hello(v=1, client='game'))
+        self.assertEqual(old.capabilities, ())
+        # Unknown keys are ignored; a string list is captured in order and
+        # non-string entries are dropped instead of breaking the handshake.
+        hello = parse_hello({
+            'type': 'hello', 'v': 1, 'client': 'game',
+            'capabilities': ['due_sample', 'future_cap', 5, None, 'other'],
+            'extra': {'ignored': True},
+        })
+        self.assertEqual(hello.capabilities,
+                         ('due_sample', 'future_cap', 'other'))
+        self.assertEqual(Hello(1, 'game', ('due_sample',)),
+                         parse_hello({'type': 'hello', 'v': 1,
+                                      'client': 'game',
+                                      'capabilities': ['due_sample']}))
+        # Non-list / malformed capability values degrade to an empty list.
+        for bad in (None, 'due_sample', 5, True, {'x': 'due_sample'},
+                    ('due_sample',)):
+            with self.subTest(capabilities=bad):
+                parsed = parse_hello({'type': 'hello', 'v': 1,
+                                      'client': 'game',
+                                      'capabilities': bad})
+                self.assertEqual(parsed.capabilities, ())
+                self.assertEqual(parsed, Hello(v=1, client='game'))
+
 
 class EventCommandTests(unittest.TestCase):
     def test_defaults(self):
@@ -221,6 +250,63 @@ class EventCommandTests(unittest.TestCase):
             with self.assertRaises(ProtocolError) as ctx:
                 parse_command({'type': 'event', 'event': 'impact', 'seq': seq})
             self.assertEqual(ctx.exception.code, 'bad_request')
+
+    def test_due_sample_defaults_null_valid_and_errors(self):
+        default = parse_command({'type': 'event', 'event': 'ui.tick'})
+        self.assertIsNone(default.due_sample)
+        explicit_null = parse_command(
+            {'type': 'event', 'event': 'ui.tick', 'due_sample': None})
+        self.assertIsNone(explicit_null.due_sample)
+        self.assertEqual(default, explicit_null)
+        self.assertEqual(
+            parse_command({'type': 'event', 'event': 'ui.tick',
+                           'due_sample': 0}),
+            Event('ui.tick', 'default', 0.6, 0.0, None, 0))
+        max_due = (1 << 53) - 1
+        self.assertEqual(
+            parse_command({'type': 'event', 'event': 'ui.tick',
+                           'due_sample': max_due}).due_sample, max_due)
+        self.assertEqual(
+            parse_command({'type': 'event', 'event': 'ui.tick',
+                           'due_sample': 77, 'extra': 1}).due_sample, 77)
+        for due in (-1, True, False, 1.0, '1', [], {}, 10 ** 400,
+                    2 ** 53, 2 ** 53 + 1):
+            with self.subTest(due=due):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command({'type': 'event', 'event': 'impact',
+                                   'due_sample': due})
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.msg,
+                     ctx.exception.fatal),
+                    ('bad_request',
+                     'due_sample must be an integer in [0, 2**53-1]',
+                     False))
+        # due_sample is validated last: earlier field failures win.
+        for payload, code, msg in (
+            ({'type': 'event', 'event': 'nope', 'due_sample': -1},
+             'unsupported_name', 'unknown event'),
+            ({'type': 'event', 'event': 'impact', 'variant': 'bad',
+              'due_sample': -1},
+             'unsupported_name', 'unknown event variant'),
+            ({'type': 'event', 'event': 'impact', 'intensity': 'x',
+              'due_sample': -1},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'pan': 'y',
+              'due_sample': -1},
+             'bad_request', 'pan must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'seq': -1,
+              'due_sample': -1},
+             'bad_request', 'seq must be an integer in [0, 2**53-1]'),
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command(payload)
+                self.assertEqual((ctx.exception.code, ctx.exception.msg,
+                                  ctx.exception.fatal), (code, msg, False))
+        # Studio events never gain a due timestamp.
+        self.assertIsNone(parse_command(
+            {'type': 'event', 'event': 'impact',
+             'extra_due': 99}).due_sample)
 
     def test_missing_vs_explicit_none_and_error_order(self):
         # Omitted optional fields take legacy defaults.
@@ -423,6 +509,28 @@ class WireBuilderTests(unittest.TestCase):
             'limits': {'max_clients': 8, 'max_line': 4096},
         })
         self.assertEqual(make_welcome(1, 500)['lease_ms'], 500)
+        # Default/empty capabilities keep the legacy welcome byte-shape.
+        legacy = {'type': 'welcome', 'v': 1, 'sid': 7, 'lease_ms': 1000,
+                  'limits': {'max_clients': 8, 'max_line': 4096}}
+        self.assertEqual(encode_json(make_welcome(7)),
+                         b'{"type":"welcome","v":1,"sid":7,"lease_ms":1000,'
+                         b'"limits":{"max_clients":8,"max_line":4096}}\n')
+        self.assertEqual(make_welcome(7, capabilities=None), legacy)
+        self.assertEqual(make_welcome(7, capabilities=[]), legacy)
+        self.assertEqual(make_welcome(7, capabilities=()), legacy)
+        self.assertNotIn('capabilities', make_welcome(7))
+        self.assertNotIn('capabilities', make_welcome(7, capabilities=[]))
+        # Non-empty capabilities are appended as a JSON list.
+        with_caps = make_welcome(7, capabilities=['due_sample'])
+        self.assertEqual(with_caps, {
+            **legacy, 'capabilities': ['due_sample'],
+        })
+        self.assertEqual(list(with_caps), [
+            'type', 'v', 'sid', 'lease_ms', 'limits', 'capabilities'])
+        self.assertEqual(encode_json(with_caps),
+                         b'{"type":"welcome","v":1,"sid":7,"lease_ms":1000,'
+                         b'"limits":{"max_clients":8,"max_line":4096},'
+                         b'"capabilities":["due_sample"]}\n')
 
     def test_make_welcome_parameterized_limits(self):
         welcome = make_welcome(9, lease_ms=250, max_clients=3, max_line=1024)

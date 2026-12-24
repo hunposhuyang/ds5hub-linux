@@ -398,6 +398,7 @@ class Event:
     intensity: float
     pan: float
     seq: int | None = None
+    due_sample: int | None = None
 
 
 @dataclass(frozen=True)
@@ -459,7 +460,8 @@ def _wire_number(field: str, value, default, lo, hi, kind) -> float:
 
 
 def build_wire_event(*, event, variant=MISSING, intensity=MISSING,
-                     pan=MISSING, seq=MISSING, **_ignored) -> Event:
+                     pan=MISSING, seq=MISSING, due_sample=MISSING,
+                     **_ignored) -> Event:
     """Build a validated transient Event from wire fields.
 
     Extra keyword fields (wire objects may carry additional keys) are
@@ -492,8 +494,19 @@ def build_wire_event(*, event, variant=MISSING, intensity=MISSING,
             raise InvalidArgument(
                 'bad_request', 'seq must be an integer in [0, 2**53-1]',
                 field='seq', kind=TRANSIENT_KIND)
+    if due_sample is MISSING or due_sample is None:
+        due_value = None
+    else:
+        if (isinstance(due_sample, bool) or not isinstance(due_sample, int)
+                or due_sample < 0 or due_sample > MAX_SEQ):
+            raise InvalidArgument(
+                'bad_request',
+                'due_sample must be an integer in [0, 2**53-1]',
+                field='due_sample', kind=TRANSIENT_KIND)
+        due_value = due_sample
     return Event(event=event, variant=variant,
-                 intensity=intensity_value, pan=pan_value, seq=seq_value)
+                 intensity=intensity_value, pan=pan_value, seq=seq_value,
+                 due_sample=due_value)
 
 
 def build_wire_layer(ident, *, on=MISSING, event=MISSING, variant=MISSING,

@@ -899,6 +899,88 @@ class HapticMixerTests(unittest.TestCase):
         self.assertEqual(st['timeline_pending'], 200)
         self.assertEqual(st['timeline_rejected_capacity'], 0)
 
+    def test_schedule_event_due_field_conflict_and_single_use(self):
+        # Event.due_sample is honoured when the schedule argument is omitted.
+        m = HapticMixer(scheduler_enabled=True)
+        ev = Event(event='ui.tick', variant='move', intensity=1.0,
+                   pan=0.0, due_sample=100)
+        self.assertTrue(m.schedule(1, ev))
+        self.assertEqual(m.status()['timeline_pending'], 1)
+        out_l, out_r = m.process(zeros(1), zeros(1), enabled=True)
+        self.assertGreater(float(np.max(np.abs(out_l[100:]))), 0.0)
+        st = m.status()
+        self.assertEqual(st['events'], 1)
+        self.assertEqual(st['timeline_pending'], 0)
+        self.assertEqual(st['due_scheduler']['late'], 0)
+
+        # Matching Event.due_sample and explicit argument is accepted once.
+        m2 = HapticMixer()
+        ev2 = Event(event='ui.tick', variant='move', intensity=1.0,
+                    pan=0.0, due_sample=100)
+        self.assertTrue(m2.schedule(1, ev2, due_sample=100))
+        self.assertEqual(m2.status()['timeline_pending'], 1)
+        m2.process(zeros(1), zeros(1), enabled=True)
+        st2 = m2.status()
+        self.assertEqual(st2['events'], 1)
+        self.assertEqual(st2['timeline_pending'], 0)
+
+        # Conflicting values raise before touching the timeline.
+        m3 = HapticMixer()
+        with self.assertRaises(ValueError):
+            m3.schedule(1, Event('ui.tick', 'move', 1.0, 0.0,
+                                 due_sample=100), due_sample=200)
+        self.assertEqual(m3.status()['timeline_pending'], 0)
+        self.assertEqual(m3.status()['timeline_rejected_capacity'], 0)
+        # Same-value zero still works once.
+        self.assertTrue(m3.schedule(
+            1, Event('ui.tick', 'move', 1.0, 0.0, due_sample=0),
+            due_sample=0))
+        self.assertEqual(m3.status()['timeline_pending'], 1)
+
+        # Invalid Event.due_sample flows through Timeline validation.
+        for bad in (-1, True, False, 1.0, '10'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    m3.schedule(
+                        1, Event('ui.tick', 'move', 1.0, 0.0,
+                                 due_sample=bad))
+        # Non-Event due rejection is unchanged even when the Event field is
+        # absent.
+        with self.assertRaises(ValueError):
+            m3.schedule(1, Control('clear'), due_sample=10)
+
+    def test_status_default_keys_and_conditional_due_scheduler(self):
+        default_keys = {
+            'events', 'layers', 'dropped_events', 'inbox_dropped',
+            'sessions_cleared', 'duck', 'synth', 'latency_p50_ms',
+            'latency_p95_ms', 'latency_samples', 'sample_pos',
+            'timeline_pending', 'timeline_late', 'timeline_late_samples',
+            'timeline_rejected_capacity', 'timeline_cancelled',
+        }
+        m = HapticMixer(inbox=FakeInbox())
+        st = m.status()
+        self.assertEqual(set(st), default_keys)
+        self.assertNotIn('due_scheduler', st)
+        self.assertNotIn('inbox_due_rejected', st)
+        m2 = HapticMixer(inbox=FakeInbox(), scheduler_enabled=False)
+        self.assertEqual(set(m2.status()), default_keys)
+
+        enabled = HapticMixer(inbox=FakeInbox(), scheduler_enabled=True)
+        st = enabled.status()
+        self.assertEqual(set(st), default_keys | {'due_scheduler'})
+        self.assertEqual(set(st['due_scheduler']), {
+            'inbox_due_rejected', 'timeline_rejected_capacity',
+            'late', 'late_samples', 'dropped',
+        })
+        self.assertEqual(st['due_scheduler'], {
+            'inbox_due_rejected': 0,
+            'timeline_rejected_capacity': 0,
+            'late': 0,
+            'late_samples': 0,
+            'dropped': 0,
+        })
+        json.dumps(st, allow_nan=False)
+
     def test_status_new_fields_are_json_safe(self):
         m = HapticMixer()
         m.schedule(1, event_cmd(event='ui.tick', variant='move'), due_sample=1000)

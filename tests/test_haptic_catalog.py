@@ -234,16 +234,32 @@ class DefaultCatalogTests(unittest.TestCase):
         self.assertIs(Layer, proto.Layer)
         self.assertIs(Layer, synth.Layer)
         self.assertEqual([f.name for f in dataclasses.fields(Event)],
-                         ['event', 'variant', 'intensity', 'pan', 'seq'])
+                         ['event', 'variant', 'intensity', 'pan', 'seq',
+                          'due_sample'])
         self.assertEqual([f.name for f in dataclasses.fields(Layer)],
                          ['id', 'on', 'event', 'variant', 'intensity', 'pan'])
         ev = Event('ui.tick', 'default', 0.6, 0.0)
         self.assertIsNone(ev.seq)
+        self.assertIsNone(ev.due_sample)
         self.assertEqual(ev, Event('ui.tick', 'default', 0.6, 0.0))
         self.assertEqual(hash(ev), hash(Event('ui.tick', 'default', 0.6, 0.0)))
         self.assertNotEqual(ev, Event('ui.tick', 'default', 0.6, 0.0, seq=1))
+        self.assertNotEqual(
+            ev, Event('ui.tick', 'default', 0.6, 0.0, due_sample=12))
+        # Positional five-field construction remains compatible and new
+        # trailing due_sample participates in equality/hash/frozen semantics.
+        pos = Event('weapon.fire', 'pistol', 0.8, -0.2, 7)
+        self.assertIsNone(pos.due_sample)
+        due = Event('weapon.fire', 'pistol', 0.8, -0.2, 7, 1234)
+        self.assertEqual(due.due_sample, 1234)
+        self.assertNotEqual(pos, due)
+        self.assertEqual(hash(due),
+                         hash(Event('weapon.fire', 'pistol', 0.8, -0.2, 7,
+                                    1234)))
         with self.assertRaises(dataclasses.FrozenInstanceError):
             ev.intensity = 1.0
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            ev.due_sample = 10
         layer = Layer('amb', True, 'ambience.weather', 'default', 0.4, 0.0)
         self.assertEqual(layer, Layer('amb', True, 'ambience.weather',
                                       'default', 0.4, 0.0))
@@ -256,11 +272,36 @@ class DefaultCatalogTests(unittest.TestCase):
         # (Legacy ds5.event_proto pickles would need a migration/ADR.)
         self.assertEqual(Event.__module__, 'ds5.haptic_catalog')
         self.assertEqual(Layer.__module__, 'ds5.haptic_catalog')
-        for value in (ev, Event('weapon.fire', 'pistol', 0.8, -0.2, 7), layer):
+        for value in (ev, pos, due, layer):
             with self.subTest(value=value):
                 restored = pickle.loads(pickle.dumps(value))
                 self.assertIs(type(restored), type(value))
                 self.assertEqual(restored, value)
+                self.assertEqual(hash(restored), hash(value))
+
+    def test_legacy_0_3_8_same_module_five_field_pickle_falls_back_to_none(self):
+        # 0.3.8 pickled the five-field Event from ds5.haptic_catalog without a
+        # due_sample entry.  Simulate that exact state via __new__ + __dict__.
+        legacy = Event.__new__(Event)
+        legacy.__dict__.update({
+            'event': 'weapon.fire',
+            'variant': 'pistol',
+            'intensity': 0.8,
+            'pan': -0.2,
+            'seq': 7,
+        })
+        self.assertNotIn('due_sample', legacy.__dict__)
+        payload = pickle.dumps(legacy, protocol=4)
+        restored = pickle.loads(payload)
+        self.assertIs(type(restored), Event)
+        self.assertNotIn('due_sample', restored.__dict__)
+        self.assertIsNone(restored.due_sample)
+        self.assertEqual(
+            restored, Event('weapon.fire', 'pistol', 0.8, -0.2, 7, None))
+        self.assertEqual(
+            hash(restored), hash(Event('weapon.fire', 'pistol', 0.8, -0.2, 7)))
+        self.assertEqual(restored.event, 'weapon.fire')
+        self.assertEqual(restored.seq, 7)
 
 
 class LayerIdHelperTests(unittest.TestCase):
@@ -296,7 +337,9 @@ class WireEventBuilderTests(unittest.TestCase):
     def test_defaults_valid_values_and_clamping(self):
         ev = build_wire_event(event='ui.tick')
         self.assertEqual(ev, Event(event='ui.tick', variant='default',
-                                   intensity=0.6, pan=0.0, seq=None))
+                                   intensity=0.6, pan=0.0, seq=None,
+                                   due_sample=None))
+        self.assertIsNone(ev.due_sample)
         self.assertEqual(MISSING is MISSING, True)
         ev = build_wire_event(event='weapon.fire', variant='sniper',
                               intensity=1, pan=-1, seq=0)
@@ -311,6 +354,21 @@ class WireEventBuilderTests(unittest.TestCase):
         max_seq = (1 << 53) - 1
         self.assertEqual(build_wire_event(event='impact',
                                           seq=max_seq).seq, max_seq)
+        # due_sample: missing and explicit None are equivalent; zero and the
+        # maximum 2**53-1 are accepted.
+        self.assertIsNone(
+            build_wire_event(event='impact', due_sample=None).due_sample)
+        self.assertIsNone(
+            build_wire_event(event='impact', due_sample=MISSING).due_sample)
+        self.assertEqual(build_wire_event(event='impact', due_sample=0),
+                         Event('impact', 'default', 0.6, 0.0, None, 0))
+        self.assertEqual(
+            build_wire_event(event='impact', due_sample=max_seq).due_sample,
+            max_seq)
+        self.assertEqual(
+            build_wire_event(event='impact', due_sample=123,
+                             unknown='ignored').due_sample, 123)
+        self.assertIsNone(build_studio_event('impact').due_sample)
 
     def test_error_codes_messages_fields_and_order(self):
         def expect(exc_type, code, message, field, kind, **kwargs):
@@ -370,6 +428,29 @@ class WireEventBuilderTests(unittest.TestCase):
                 expect(InvalidArgument, 'bad_request',
                        'seq must be an integer in [0, 2**53-1]', 'seq',
                        'transient', event='impact', seq=seq)
+        # due_sample validation messages/fields and last position in order.
+        for due in (-1, True, False, 1.0, '1', [], {}, 10 ** 400,
+                    2 ** 53, 2 ** 53 + 1):
+            with self.subTest(due=due):
+                expect(InvalidArgument, 'bad_request',
+                       'due_sample must be an integer in [0, 2**53-1]',
+                       'due_sample', 'transient', event='impact',
+                       due_sample=due)
+        # Ordering: event -> variant -> intensity -> pan -> seq -> due_sample.
+        bad_due = dict(due_sample=-1)
+        expect(UnknownEvent, 'unsupported_name', 'unknown event', 'event',
+               'transient', event='nope', **bad_due)
+        expect(UnknownVariant, 'unsupported_name', 'unknown event variant',
+               'variant', 'transient', event='impact', variant='bad',
+               **bad_due)
+        expect(InvalidArgument, 'bad_request',
+               'intensity must be a finite number', 'intensity', 'transient',
+               event='impact', intensity='x', **bad_due)
+        expect(InvalidArgument, 'bad_request', 'pan must be a finite number',
+               'pan', 'transient', event='impact', pan='y', **bad_due)
+        expect(InvalidArgument, 'bad_request',
+               'seq must be an integer in [0, 2**53-1]', 'seq', 'transient',
+               event='impact', seq=-1, **bad_due)
 
     def test_event_proto_parse_matches_exact_wire_messages(self):
         for payload, code, msg in (
@@ -382,6 +463,21 @@ class WireEventBuilderTests(unittest.TestCase):
              'bad_request', 'pan must be a finite number'),
             ({'type': 'event', 'event': 'impact', 'seq': None},
              'bad_request', 'seq must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'due_sample': -1},
+             'bad_request',
+             'due_sample must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'due_sample': True},
+             'bad_request',
+             'due_sample must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'due_sample': 1.0},
+             'bad_request',
+             'due_sample must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'due_sample': '1'},
+             'bad_request',
+             'due_sample must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'due_sample': 2 ** 53},
+             'bad_request',
+             'due_sample must be an integer in [0, 2**53-1]'),
             ({'type': 'event', 'event': 'impact', 'intensity': 10 ** 400},
              'bad_request', 'intensity must be a finite number'),
         ):

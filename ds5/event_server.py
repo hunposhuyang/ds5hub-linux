@@ -201,7 +201,8 @@ class EventServer:
                  ping_burst: float = 5.0,
                  rate_strike_limit: int = 24,
                  global_event_rate_hz: float = GLOBAL_EVENT_RATE_HZ,
-                 global_event_burst: float = GLOBAL_EVENT_BURST):
+                 global_event_burst: float = GLOBAL_EVENT_BURST,
+                 scheduler_enabled: bool = False):
         self._inbox = inbox
         # Only loopback binds are permitted; host is accepted for API symmetry.
         self._host = _BIND_HOST
@@ -216,6 +217,7 @@ class EventServer:
         self._ping_rate_hz = max(0.0, float(ping_rate_hz))
         self._ping_burst = max(1.0, float(ping_burst))
         self._rate_strike_limit = max(1, int(rate_strike_limit))
+        self._scheduler_enabled = bool(scheduler_enabled)
         self._recv_chunk = min(65536, max(1024, MAX_LINE_BYTES + 1))
 
         self._lock = threading.RLock()
@@ -603,15 +605,20 @@ class EventServer:
         """Validate the first line and send welcome.  Returns True on success."""
         try:
             obj = decode_json_line(line)
-            parse_hello(obj)
+            hello = parse_hello(obj)
         except ProtocolError as exc:
             self._inc_errors()
             self._send_error(conn, error_bucket, exc.code, exc.msg, force=True)
             return False
+        advertised = None
+        if (self._scheduler_enabled
+                and 'due_sample' in hello.capabilities):
+            advertised = ['due_sample']
         if not self._send_payload(
                 conn, make_welcome(sid, self._lease_ms,
                                    max_clients=self._max_clients,
-                                   max_line=MAX_LINE_BYTES)):
+                                   max_line=MAX_LINE_BYTES,
+                                   capabilities=advertised)):
             return False
         return True
 
@@ -659,6 +666,17 @@ class EventServer:
             )
             if (exc.fatal or result is False
                     or abuse['strikes'] >= self._rate_strike_limit):
+                return 'close'
+            return 'error'
+
+        if (isinstance(cmd, Event) and cmd.due_sample is not None
+                and not self._scheduler_enabled):
+            self._inc_errors()
+            abuse['strikes'] += 1
+            result = self._send_error(
+                conn, error_bucket, 'bad_request',
+                'due_sample is not enabled')
+            if result is False or abuse['strikes'] >= self._rate_strike_limit:
                 return 'close'
             return 'error'
 
