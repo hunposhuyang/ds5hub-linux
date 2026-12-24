@@ -37,6 +37,19 @@ from .btstream import (
     s16_peak,
 )
 from .device import HidDevice, enumerate_devices, find_device
+from .device_identity import (
+    BridgeIdentity,
+    FIRMWARE_SOURCE_BRIDGE_LIVE,
+    FIRMWARE_SOURCE_BRIDGE_LOCAL,
+    FIRMWARE_SOURCE_STATIC_CACHE,
+    FIRMWARE_SOURCE_SYNTHETIC,
+    FIRMWARE_SOURCE_UNKNOWN,
+    FirmwareSnapshot,
+    IdentityStore,
+    IDENTITY_SOURCE_BRIDGE,
+    IDENTITY_SOURCE_UNKNOWN,
+    normalize_mac,
+)
 from .mic import MicDenoise
 from .usbip import uac as _uac
 from .usbip import vhci
@@ -506,10 +519,19 @@ class BridgeBackend(DeviceBackend):
     def __init__(self, bt: HidDevice, clock=None, sleep=None, *,
                  pipeline=None, reservoir=None, downsampler=None,
                  haptic_silence_level=None, max_pending_packets=None,
-                 latency_byte=None, iso_out_queue_max=None, telemetry=None):
+                 latency_byte=None, iso_out_queue_max=None, telemetry=None,
+                 identity_store=None, busid=None, virtual_busid=None,
+                 virtual_serial_present=False):
         super().__init__()
         self.bt = bt
         self.debug = None
+        self._identity_store = identity_store
+        self._identity_key = None
+        self._identity_source = IDENTITY_SOURCE_UNKNOWN
+        self._identity_key_done = False
+        self.virtual_busid = str(virtual_busid or busid or '')
+        self.busid = self.virtual_busid
+        self.virtual_serial_present = bool(virtual_serial_present)
         self._clock = clock
         self._sleep_fn = sleep
         self.lock = threading.Lock()
@@ -566,6 +588,7 @@ class BridgeBackend(DeviceBackend):
         except Exception:
             pass
         self._local_features = {}
+        self._firmware_snapshot = FirmwareSnapshot.unknown_snapshot()
         self.error = None
         self.feature_error = None
         self.stop = threading.Event()
@@ -1035,6 +1058,90 @@ class BridgeBackend(DeviceBackend):
             return bytes(raw[:length])
         return bytes(raw) + bytes(length - len(raw))
 
+    # --- firmware snapshot / identity (ADR-0012) --------------------------
+    def _set_firmware_snapshot(self, snapshot, *, allow_usable=True):
+        if not isinstance(snapshot, FirmwareSnapshot):
+            snapshot = FirmwareSnapshot.unknown_snapshot()
+        current = getattr(self, '_firmware_snapshot', None)
+        if (not allow_usable and isinstance(current, FirmwareSnapshot)
+                and current.usable_for_profile):
+            # A valid live/local snapshot is never masked by static/synthetic
+            # fallbacks.
+            return
+        self._firmware_snapshot = snapshot
+
+    def _clear_firmware_state(self):
+        self._firmware_snapshot = FirmwareSnapshot.unknown_snapshot()
+        local = getattr(self, '_local_features', None)
+        if isinstance(local, dict):
+            local.clear()
+
+    def firmware_snapshot(self):
+        """Read-only cached 0x20 firmware snapshot (never performs I/O)."""
+        snapshot = getattr(self, '_firmware_snapshot', None)
+        if isinstance(snapshot, FirmwareSnapshot):
+            return snapshot
+        return FirmwareSnapshot.unknown_snapshot()
+
+    @staticmethod
+    def _bridge_model_name(bt):
+        product = getattr(bt, 'product', None)
+        if isinstance(product, bool):
+            product = None
+        if product == 0x0CE6:
+            return 'DualSense'
+        if product == 0x0DF2:
+            return 'DualSense Edge'
+        name = str(getattr(bt, 'name', '') or '').lower()
+        if 'dualsense' in name and 'edge' in name:
+            return 'DualSense Edge'
+        if 'dualsense' in name:
+            return 'DualSense'
+        return 'unknown'
+
+    def _ensure_identity_key(self):
+        if self._identity_key_done:
+            return
+        raw_uniq = normalize_mac(getattr(self.bt, 'uniq', ''))
+        key = ''
+        source = IDENTITY_SOURCE_UNKNOWN
+        if raw_uniq:
+            store = self._identity_store
+            if store is None:
+                store = IdentityStore()
+                self._identity_store = store
+            elif isinstance(store, (str, bytes, os.PathLike)):
+                store = IdentityStore(os.fspath(store))
+                self._identity_store = store
+            key = store.device_key(IDENTITY_SOURCE_BRIDGE, raw_uniq)
+            if key:
+                source = IDENTITY_SOURCE_BRIDGE
+        self._identity_key = key
+        self._identity_source = source
+        self._identity_key_done = True
+
+    def identity_snapshot(self):
+        """Return the immutable bridge identity (salted key only, no raw MAC)."""
+        self._ensure_identity_key()
+        firmware = self.firmware_snapshot()
+        fingerprint = ''
+        if firmware.usable_for_profile:
+            fingerprint = firmware.fingerprint
+        virtual_busid = str(
+            getattr(self, 'virtual_busid', None)
+            or getattr(self, 'busid', '') or '')
+        return BridgeIdentity(
+            device_key=self._identity_key or '',
+            source=self._identity_source,
+            model=self._bridge_model_name(self.bt),
+            transport='bt_bridge_virtual_usb',
+            link_kind='bt_bridge_virtual_usb',
+            virtual_busid=virtual_busid,
+            virtual_serial_present=bool(
+                getattr(self, 'virtual_serial_present', False)),
+            firmware_fingerprint=fingerprint,
+        )
+
     def _synthetic_feature(self, report_id, length):
         if report_id == 0x05:
             raw = bytearray(max(41, length))
@@ -1049,9 +1156,16 @@ class BridgeBackend(DeviceBackend):
             cached = self.feature_cache.get('20')
             if cached:
                 try:
-                    return self._fit_length(bytes.fromhex(cached), length)
+                    raw = bytes.fromhex(cached)
+                    self._set_firmware_snapshot(
+                        FirmwareSnapshot(source=FIRMWARE_SOURCE_STATIC_CACHE),
+                        allow_usable=False)
+                    return self._fit_length(raw, length)
                 except ValueError:
                     pass
+            self._set_firmware_snapshot(
+                FirmwareSnapshot(source=FIRMWARE_SOURCE_SYNTHETIC),
+                allow_usable=False)
             raw = bytearray(max(64, length))
             raw[0] = 0x20
             return bytes(raw[:length])
@@ -1059,20 +1173,56 @@ class BridgeBackend(DeviceBackend):
 
     def get_feature_report(self, report_id: int, length: int):
         length = max(1, int(length))
+        live_data_seen = False
+        live_bad = False
         try:
             with self._feature_lock:
                 data = self.bt.get_feature(report_id, length)
-            if data and data[0] == report_id:
-                raw = bytes(data)
-                with self._feature_lock:
-                    self._local_features[report_id] = raw
-                return self._virtualize_feature(report_id, raw)[:length]
+            if data:
+                live_data_seen = True
+                if data[0] == report_id:
+                    raw = bytes(data)
+                    with self._feature_lock:
+                        self._local_features[report_id] = raw
+                    if report_id == 0x20:
+                        snapshot = FirmwareSnapshot.from_raw(
+                            raw, FIRMWARE_SOURCE_BRIDGE_LIVE)
+                        if (snapshot.usable_for_profile
+                                and snapshot.source
+                                == FIRMWARE_SOURCE_BRIDGE_LIVE):
+                            self._set_firmware_snapshot(snapshot)
+                        else:
+                            live_bad = True
+                            self._set_firmware_snapshot(
+                                FirmwareSnapshot.unknown_snapshot())
+                            # Keep local cache raw for later local hits, but
+                            # the current snapshot stays unknown/unusable.
+                    return self._virtualize_feature(report_id, raw)[:length]
+                live_bad = True
         except Exception:
             pass
         with self._feature_lock:
             local = self._local_features.get(report_id)
         if local is not None:
             raw = self._virtualize_feature(report_id, local)
+            if report_id == 0x20:
+                current = self.firmware_snapshot()
+                if (current.usable_for_profile
+                        and current.source in (
+                            FIRMWARE_SOURCE_BRIDGE_LIVE,
+                            FIRMWARE_SOURCE_BRIDGE_LOCAL)):
+                    if current.source != FIRMWARE_SOURCE_BRIDGE_LOCAL:
+                        self._set_firmware_snapshot(
+                            current.with_source(
+                                FIRMWARE_SOURCE_BRIDGE_LOCAL))
+                else:
+                    snapshot = FirmwareSnapshot.from_raw(
+                        local, FIRMWARE_SOURCE_BRIDGE_LOCAL)
+                    if snapshot.usable_for_profile:
+                        self._set_firmware_snapshot(snapshot)
+                    else:
+                        self._set_firmware_snapshot(
+                            FirmwareSnapshot.unknown_snapshot())
             return self._fit_length(raw, length)
         if report_id not in (0x05, 0x09):
             cached = self.feature_cache.get(f'{report_id:02x}')
@@ -1081,10 +1231,39 @@ class BridgeBackend(DeviceBackend):
                     raw = bytes.fromhex(cached)
                     if report_id == 0x09 and len(raw) > 6:
                         raw = self._virtualize_feature(report_id, raw)
+                    if report_id == 0x20:
+                        if live_bad:
+                            self._set_firmware_snapshot(
+                                FirmwareSnapshot(
+                                    source=FIRMWARE_SOURCE_UNKNOWN),
+                                allow_usable=True)
+                        else:
+                            self._set_firmware_snapshot(
+                                FirmwareSnapshot(
+                                    source=FIRMWARE_SOURCE_STATIC_CACHE),
+                                allow_usable=False)
                     return self._fit_length(raw, length)
                 except ValueError:
                     pass
-        return self._synthetic_feature(report_id, length)
+        if report_id == 0x20 and live_bad:
+            # A live response with the wrong report id or invalid payload is
+            # unknown/unusable; do not fabricate a fingerprint from fallback.
+            self._set_firmware_snapshot(
+                FirmwareSnapshot(source=FIRMWARE_SOURCE_UNKNOWN),
+                allow_usable=True)
+            result = self._synthetic_feature(report_id, length)
+            # Do not let the fallback helper overwrite the unknown state.
+            self._set_firmware_snapshot(
+                FirmwareSnapshot(source=FIRMWARE_SOURCE_UNKNOWN),
+                allow_usable=True)
+            return result
+        result = self._synthetic_feature(report_id, length)
+        if report_id == 0x20 and not live_data_seen:
+            # No live data at all and no cache: zero synthetic fallback.
+            self._set_firmware_snapshot(
+                FirmwareSnapshot(source=FIRMWARE_SOURCE_SYNTHETIC),
+                allow_usable=False)
+        return result
 
     def set_feature_report(self, report_id: int, data: bytes) -> bool:
         setter = getattr(self.bt, 'set_feature', None)
@@ -1344,6 +1523,7 @@ class BridgeBackend(DeviceBackend):
 
     def close(self):
         """Explicitly release native codec/denoise resources (idempotent)."""
+        self._clear_firmware_state()
         with self._mic_control_lock:
             if self._resources_closed:
                 return
@@ -1404,6 +1584,7 @@ class BridgeBackend(DeviceBackend):
 
     def _finish_close(self, *, reset_mic=False):
         """Reset/close resources once all worker threads have exited."""
+        self._clear_firmware_state()
         with self._mic_control_lock:
             if self._finish_close_done:
                 return
@@ -1494,6 +1675,7 @@ class BridgeBackend(DeviceBackend):
 
     def stop_all(self):
         self.stop.set()
+        self._clear_firmware_state()
         with self._iso_out_cv:
             self._iso_out_cv.notify_all()
         current = threading.current_thread()
@@ -1560,9 +1742,12 @@ class Bridge:
     def __init__(self, port=3240, busid='1-1', *, sysfs_root=None, dev_root=None,
                  vhci_root=None, helper_runner=None, sleep=None,
                  input_timeout=None, poll_interval=None,
-                 backend_options=None):
+                 backend_options=None, identity_store=None,
+                 virtual_serial_present=False):
         self._requested_port = int(port)
         self.backend_options = backend_options
+        self.identity_store = identity_store
+        self.virtual_serial_present = bool(virtual_serial_present)
         self.port = int(port)
         self.busid = busid
         self.sysfs_root = sysfs_root
@@ -1677,6 +1862,62 @@ class Bridge:
         if not callable(getter):
             return None
         return getter()
+
+    def firmware_snapshot(self):
+        """Delegate to the backend's cached firmware snapshot.
+
+        Returns an immutable unknown snapshot when no backend/method exists or
+        the backend fails; never performs HID I/O itself.
+        """
+        backend = _safe_attr(self, 'backend', None)
+        if backend is None:
+            return FirmwareSnapshot.unknown_snapshot()
+        getter = getattr(backend, 'firmware_snapshot', None)
+        if not callable(getter):
+            return FirmwareSnapshot.unknown_snapshot()
+        try:
+            snapshot = getter()
+        except Exception:
+            return FirmwareSnapshot.unknown_snapshot()
+        if isinstance(snapshot, FirmwareSnapshot):
+            return snapshot
+        return FirmwareSnapshot.unknown_snapshot()
+
+    def identity_snapshot(self):
+        """Delegate to the backend's immutable bridge identity."""
+        backend = _safe_attr(self, 'backend', None)
+        if backend is None:
+            return BridgeIdentity.unknown()
+        getter = getattr(backend, 'identity_snapshot', None)
+        if not callable(getter):
+            return BridgeIdentity.unknown()
+        try:
+            identity = getter()
+        except Exception:
+            return BridgeIdentity.unknown()
+        if isinstance(identity, BridgeIdentity):
+            return identity
+        if isinstance(identity, dict):
+            try:
+                return BridgeIdentity(
+                    device_key=str(identity.get('device_key', '') or ''),
+                    source=str(identity.get('source', 'unknown')
+                               or 'unknown'),
+                    model=str(identity.get('model', 'unknown')
+                              or 'unknown'),
+                    transport=str(identity.get('transport', '') or ''),
+                    link_kind=str(identity.get('link_kind', 'unknown')
+                                  or 'unknown'),
+                    virtual_busid=str(identity.get('virtual_busid', '')
+                                      or ''),
+                    virtual_serial_present=bool(
+                        identity.get('virtual_serial_present', False)),
+                    firmware_fingerprint=str(
+                        identity.get('firmware_fingerprint', '') or ''),
+                )
+            except Exception:
+                return BridgeIdentity.unknown()
+        return BridgeIdentity.unknown()
 
     def _merged_error(self):
         parts = []
@@ -2176,6 +2417,24 @@ class Bridge:
                 if callable(options):
                     options = options()
                 backend = BridgeBackend(dev, **(options or {}))
+                # Configure identity/bus metadata after construction so the
+                # historical backend_options forwarding stays exact.
+                try:
+                    store = getattr(self, 'identity_store', None)
+                    if store is not None:
+                        backend._identity_store = store
+                        backend._identity_key = None
+                        backend._identity_source = 'unknown'
+                        backend._identity_key_done = False
+                except Exception:
+                    pass
+                try:
+                    backend.virtual_busid = str(self.busid or '')
+                    backend.busid = backend.virtual_busid
+                    backend.virtual_serial_present = bool(
+                        getattr(self, 'virtual_serial_present', False))
+                except Exception:
+                    pass
                 backend.debug = getattr(self, 'debug_state', None)
                 if self._mic_controls is not None:
                     backend.set_mic_controls(*self._mic_controls)

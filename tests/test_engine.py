@@ -3548,5 +3548,328 @@ class EngineRoutingIntegrationTests(unittest.TestCase):
         self.assertFalse(eng.status['can_switch_default_sink'])
 
 
+
+class _CapabilityFakeLink:
+    def __init__(self, raw=None, error=None, with_get_feature=True):
+        self.raw = raw
+        self.error = error
+        self.calls = []
+        self.battery = None
+        self.stop = threading.Event()
+        self.sent = []
+        self.closed = False
+        if with_get_feature:
+            self.get_feature = self._get_feature
+
+    def _get_feature(self, report_id, size=64):
+        self.calls.append((report_id, size))
+        if self.error is not None:
+            raise self.error
+        if self.raw is None:
+            raise OSError('no feature')
+        return self.raw[:size]
+
+    def send_output(self, **fields):
+        self.sent.append(fields)
+        return True
+
+    def close(self):
+        self.closed = True
+        self.stop.set()
+
+
+class _SnapshotBridge:
+    def __init__(self, identity, firmware):
+        self.identity = identity
+        self.firmware = firmware
+
+    def identity_snapshot(self):
+        return self.identity
+
+    def firmware_snapshot(self):
+        return self.firmware
+
+
+class EngineCapabilitiesTests(unittest.TestCase):
+    def _config(self, values=None):
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        try:
+            json.dump(values or {}, tmp)
+            tmp.close()
+            return Config(tmp.name)
+        finally:
+            os.unlink(tmp.name)
+
+    def _engine(self, values=None, identity_store=None):
+        eng = Engine(self._config(values), manage_bridge=False,
+                     identity_store=identity_store)
+        eng._engine = _FakeDsp()
+        return eng
+
+    @staticmethod
+    def _raw():
+        data = bytearray(64)
+        data[0] = 0x20
+        data[1:12] = b'Jul  4 2025'
+        data[12:20] = b'10:38:40'
+        data[20:22] = (3).to_bytes(2, 'little')
+        data[22:24] = (0x0B).to_bytes(2, 'little')
+        data[24:28] = (0x0B00).to_bytes(4, 'little')
+        data[28:32] = (0x011007).to_bytes(4, 'little')
+        data[44:46] = (0x48).to_bytes(2, 'little')
+        data[46] = 1
+        return bytes(data)
+
+    @staticmethod
+    def _usb_dev(serial='SECRET-USB-SERIAL-123', product=0x0CE6):
+        return types.SimpleNamespace(
+            path='/dev/hidraw0', product=product, vendor=0x054C,
+            bus='usb', virtual=False, uniq=serial, serial=serial)
+
+    @staticmethod
+    def _virtual_dev(uniq='aa:bb:cc:dd:ee:ff', product=0x0CE6):
+        return types.SimpleNamespace(
+            path='/dev/hidraw9', product=product, vendor=0x054C,
+            bus='usb', virtual=True, uniq=uniq, serial='VIRTUAL-SERIAL')
+
+    def test_usb_live_0x20_publishes_capabilities_privacy_safe(self):
+        from ds5.capabilities import CAPABILITY_KEYS, LINK_USB_WIRED
+        from ds5.device_identity import (
+            FIRMWARE_SOURCE_USB_LIVE, IdentityStore,
+        )
+        from ds5.runtime_status import SCHEMA_VERSION
+        with tempfile.TemporaryDirectory() as tmp:
+            store = IdentityStore(os.path.join(tmp, 'identity'))
+            eng = self._engine(
+                {'device_capabilities_enabled': True},
+                identity_store=store)
+            dev = self._usb_dev()
+            link = _CapabilityFakeLink(raw=self._raw())
+            eng._collect_device_snapshots(dev, link)
+            self.assertEqual(link.calls, [(0x20, 64)])
+            caps = eng.device_capabilities()
+            self.assertIsNotNone(caps)
+            self.assertEqual(caps.schema, 1)
+            self.assertEqual(caps.model, 'DualSense')
+            self.assertEqual(caps.link_kind, LINK_USB_WIRED)
+            self.assertEqual(caps.identity.source, 'usb_serial')
+            self.assertRegex(caps.identity.device_key, r'^[0-9a-f]{32}$')
+            self.assertEqual(caps.firmware.source, FIRMWARE_SOURCE_USB_LIVE)
+            self.assertTrue(caps.firmware.usable_for_profile)
+            self.assertRegex(caps.firmware.fingerprint, r'^[0-9a-f]{64}$')
+            self.assertEqual(eng.device_identity().device_key,
+                             caps.identity.device_key)
+
+            rt = eng.runtime_status()
+            overview = rt.overview()
+            debug = rt.debug()
+            self.assertEqual(SCHEMA_VERSION, 1)
+            self.assertIn('capabilities', overview)
+            self.assertIn('capabilities', debug)
+            self.assertEqual(set(overview['capabilities']),
+                             set(CAPABILITY_KEYS))
+            self.assertEqual(overview['capabilities'], caps.as_dict())
+            self.assertEqual(debug['capabilities'], caps.as_dict())
+            for name in ('haptics', 'live', 'input', 'calibration'):
+                self.assertNotIn('capabilities', getattr(rt, name)())
+            text = (json.dumps(caps.as_dict()) + json.dumps(overview)
+                    + json.dumps(debug) + repr(caps) + repr(eng.status))
+            self.assertNotIn('SECRET-USB-SERIAL-123', text)
+
+    def test_capabilities_switch_off_adds_no_runtime_status_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            from ds5.device_identity import IdentityStore
+            store = IdentityStore(os.path.join(tmp, 'identity'))
+            eng = self._engine({}, identity_store=store)
+            dev = self._usb_dev()
+            link = _CapabilityFakeLink(raw=self._raw())
+            eng._collect_device_snapshots(dev, link)
+            # Default disabled path performs no feature I/O and publishes none.
+            self.assertEqual(link.calls, [])
+            self.assertIsNone(eng.device_capabilities())
+            self.assertIsNone(eng.device_identity())
+            rt = eng.runtime_status()
+            self.assertNotIn('capabilities', rt.overview())
+            self.assertNotIn('capabilities', rt.debug())
+            for name in ('haptics', 'live', 'input', 'calibration'):
+                self.assertNotIn('capabilities', getattr(rt, name)())
+
+    def test_haptic_compensation_generates_identity_with_caps_off(self):
+        from ds5.device_identity import IdentityStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = IdentityStore(os.path.join(tmp, 'identity'))
+            eng = self._engine({
+                'device_capabilities_enabled': False,
+                'haptic_compensation_enabled': True,
+            }, identity_store=store)
+            dev = self._usb_dev()
+            link = _CapabilityFakeLink(raw=self._raw())
+            eng._collect_device_snapshots(dev, link)
+            identity = eng.device_identity()
+            self.assertIsNotNone(identity)
+            self.assertEqual(identity.source, 'usb_serial')
+            self.assertRegex(identity.device_key, r'^[0-9a-f]{32}$')
+            self.assertIsNone(eng.device_capabilities())
+            self.assertNotIn('capabilities', eng.runtime_status().overview())
+            self.assertNotIn('capabilities', eng.runtime_status().debug())
+
+    def test_virtual_usb_uses_bridge_snapshot_without_padlink_feature_call(self):
+        from ds5.device_identity import (
+            BridgeIdentity, FIRMWARE_SOURCE_BRIDGE_LIVE, FirmwareSnapshot,
+            IdentityStore,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = IdentityStore(os.path.join(tmp, 'identity'))
+            eng = self._engine(
+                {'device_capabilities_enabled': True},
+                identity_store=store)
+            dev = self._virtual_dev()
+            link = _CapabilityFakeLink(error=AssertionError('must not read'))
+            fw = FirmwareSnapshot(
+                source=FIRMWARE_SOURCE_BRIDGE_LIVE,
+                build_date='Jul  4 2025', fingerprint='f' * 64,
+                usable_for_profile=True)
+            bridge_identity = BridgeIdentity(
+                device_key='a' * 32, source='bt_bridge_virtual_usb',
+                model='DualSense', transport='bt_bridge_virtual_usb',
+                link_kind='bt_bridge_virtual_usb', virtual_busid='1-1',
+                virtual_serial_present=False,
+                firmware_fingerprint='f' * 64)
+            eng._bridge = _SnapshotBridge(bridge_identity, fw)
+            eng._collect_device_snapshots(dev, link)
+            self.assertEqual(link.calls, [])
+            caps = eng.device_capabilities()
+            self.assertEqual(caps.link_kind, 'bt_bridge_virtual_usb')
+            self.assertEqual(caps.identity.device_key, 'a' * 32)
+            self.assertEqual(caps.identity.source, 'bt_bridge_virtual_usb')
+            self.assertEqual(caps.firmware.source, FIRMWARE_SOURCE_BRIDGE_LIVE)
+            self.assertTrue(caps.firmware.usable_for_profile)
+            self.assertEqual(caps.firmware.fingerprint, 'f' * 64)
+            self.assertNotIn('aa:bb:cc:dd:ee:ff',
+                             json.dumps(caps.as_dict()))
+
+            # No active bridge -> unknown identity/firmware, still no 0x20 I/O.
+            eng._bridge = None
+            eng._collect_device_snapshots(dev, link)
+            self.assertEqual(link.calls, [])
+            caps2 = eng.device_capabilities()
+            self.assertEqual(caps2.identity.source, 'unknown')
+            self.assertEqual(caps2.identity.device_key, '')
+            self.assertEqual(caps2.firmware.source, 'unknown')
+            self.assertFalse(caps2.firmware.usable_for_profile)
+
+    def test_virtual_bridge_snapshot_refreshes_on_tick_without_physical_io(self):
+        from ds5.device_identity import (
+            BridgeIdentity, FIRMWARE_SOURCE_BRIDGE_LIVE,
+            FIRMWARE_SOURCE_UNKNOWN, FirmwareSnapshot,
+        )
+        eng = self._engine({'device_capabilities_enabled': True})
+        dev = self._virtual_dev()
+        link = _CapabilityFakeLink(error=AssertionError('must not read'))
+        link.dev = dev
+        bridge_identity = BridgeIdentity(
+            device_key='b' * 32, source='bt_bridge_virtual_usb',
+            model='DualSense', transport='bt_bridge_virtual_usb',
+            link_kind='bt_bridge_virtual_usb', virtual_busid='1-1',
+            firmware_fingerprint='')
+        bridge = _SnapshotBridge(
+            bridge_identity, FirmwareSnapshot.unknown_snapshot())
+        eng.link = link
+        eng._bridge = bridge
+        eng._collect_device_snapshots(dev, link)
+        self.assertEqual(eng.device_capabilities().firmware.source,
+                         FIRMWARE_SOURCE_UNKNOWN)
+        bridge.firmware = FirmwareSnapshot(
+            source=FIRMWARE_SOURCE_BRIDGE_LIVE,
+            fingerprint='c' * 64, usable_for_profile=True)
+        eng.running.set()
+        with mock.patch.object(eng, '_discard_pending_events'), \
+                mock.patch.object(eng, '_apply_speaker'), \
+                mock.patch.object(eng, '_open_audio'), \
+                mock.patch.object(eng, '_refresh_tap_if_needed'), \
+                mock.patch.object(eng, '_ensure_audio_target'), \
+                mock.patch.object(eng, '_refresh_sink_volume'), \
+                mock.patch.object(eng, '_sync_mic'):
+            eng._tick()
+        caps = eng.device_capabilities()
+        self.assertEqual(caps.firmware.source, FIRMWARE_SOURCE_BRIDGE_LIVE)
+        self.assertEqual(caps.firmware.fingerprint, 'c' * 64)
+        self.assertTrue(caps.firmware.usable_for_profile)
+        self.assertEqual(link.calls, [])
+        eng.running.clear()
+
+    def test_usb_live_failure_short_and_exception_degrade_unknown(self):
+        from ds5.device_identity import FIRMWARE_SOURCE_UNKNOWN
+        cases = (
+            {'error': OSError('read failed')},
+            {'raw': self._raw()[:40]},
+            {'raw': b'\x21' + bytes(63)},
+            {'with_get_feature': False},
+        )
+        for index, kwargs in enumerate(cases):
+            with self.subTest(case=index):
+                eng = self._engine({'device_capabilities_enabled': True})
+                dev = self._usb_dev(serial=f'SERIAL-{index:04d}')
+                link = _CapabilityFakeLink(**kwargs)
+                eng._collect_device_snapshots(dev, link)
+                caps = eng.device_capabilities()
+                self.assertEqual(caps.firmware.source,
+                                 FIRMWARE_SOURCE_UNKNOWN)
+                self.assertFalse(caps.firmware.usable_for_profile)
+                self.assertEqual(caps.firmware.fingerprint, '')
+                self.assertRegex(caps.identity.device_key, r'^[0-9a-f]{32}$')
+                if kwargs.get('with_get_feature', True):
+                    self.assertEqual(link.calls, [(0x20, 64)])
+                else:
+                    self.assertEqual(link.calls, [])
+
+    def test_close_link_clears_published_snapshots(self):
+        eng = self._engine({'device_capabilities_enabled': True})
+        dev = self._usb_dev()
+        link = _CapabilityFakeLink(raw=self._raw())
+        eng.link = link
+        eng._collect_device_snapshots(dev, link)
+        self.assertIsNotNone(eng.device_capabilities())
+        eng._close_link(link)
+        self.assertIsNone(eng.device_capabilities())
+        self.assertIsNone(eng.device_identity())
+        self.assertNotIn('capabilities', eng.runtime_status().overview())
+        self.assertNotIn('capabilities', eng.runtime_status().debug())
+
+    def test_runtime_status_and_logs_do_not_leak_raw_serial_or_mac(self):
+        import logging
+        from io import StringIO
+        from ds5.device_identity import IdentityStore
+        raw_serial = 'SUPER-SECRET-USB-SERIAL'
+        raw_mac = 'de:ad:be:ef:12:34'
+        stream = StringIO()
+        handler = logging.StreamHandler(stream)
+        logger = logging.getLogger('ds5.engine')
+        logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = IdentityStore(os.path.join(tmp, 'identity'))
+                eng = self._engine(
+                    {'device_capabilities_enabled': True},
+                    identity_store=store)
+                dev = self._usb_dev(serial=raw_serial)
+                link = _CapabilityFakeLink(raw=self._raw())
+                eng._collect_device_snapshots(dev, link)
+                text = (json.dumps(eng.device_capabilities().as_dict())
+                        + json.dumps(eng.runtime_status().overview())
+                        + json.dumps(eng.runtime_status().debug())
+                        + repr(eng.device_identity()) + stream.getvalue())
+                self.assertNotIn(raw_serial, text)
+                self.assertNotIn(raw_mac, text)
+                for root, _dirs, files in os.walk(os.path.join(tmp, 'identity')):
+                    for name in files:
+                        self.assertNotIn(raw_serial, name)
+                        self.assertNotIn(raw_mac, name)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+
 if __name__ == '__main__':
     unittest.main()

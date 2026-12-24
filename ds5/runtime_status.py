@@ -214,7 +214,7 @@ class RuntimeSources:
         'sample_pos', 'stale_blocks', 'calibration_session',
         'legacy_haptic_status', 'legacy_debug_snapshot',
         'legacy_debug_input', 'legacy_calibration_availability',
-        'telemetry',
+        'telemetry', 'capabilities',
     )
 
     def __init__(
@@ -242,6 +242,7 @@ class RuntimeSources:
         legacy_debug_input=None,
         legacy_calibration_availability=None,
         telemetry=None,
+        capabilities=None,
     ):
         self.status = status
         self.link = link
@@ -266,6 +267,7 @@ class RuntimeSources:
         self.legacy_calibration_availability = (
             legacy_calibration_availability)
         self.telemetry = telemetry
+        self.capabilities = capabilities
 
 
 class RuntimeStatus:
@@ -568,6 +570,34 @@ class RuntimeStatus:
             return None
         return str(bus)
 
+    def _capabilities_value(self):
+        """Read the optional immutable capability snapshot provider.
+
+        Returns a fresh copy of the fixed-key dictionary or ``None``.  Provider
+        errors and malformed results degrade to ``None`` so legacy views stay
+        byte-for-byte unchanged.
+        """
+        provider = self._sources.capabilities
+        if provider is None:
+            return None
+        try:
+            raw = provider()
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        if hasattr(raw, 'as_dict') and callable(raw.as_dict):
+            try:
+                raw = raw.as_dict()
+            except Exception:
+                return None
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            return _copy_value(dict(raw))
+        except Exception:
+            return None
+
     # ---------- views -----------------------------------------------------
     def overview(self):
         status = self._read_status()
@@ -686,7 +716,7 @@ class RuntimeStatus:
             'port': _copy_value(status.get('event_port')),
             'error': _copy_value(status.get('event_error')),
         }
-        return {
+        out = {
             'device': device,
             'health': health,
             'error': _copy_value(error),
@@ -696,6 +726,10 @@ class RuntimeStatus:
             'bridge': bridge,
             'events': events,
         }
+        capabilities = self._capabilities_value()
+        if capabilities is not None:
+            out['capabilities'] = capabilities
+        return out
 
     def haptics(self):
         status = self._read_status()
@@ -726,7 +760,11 @@ class RuntimeStatus:
         if self._sources.legacy_debug_snapshot is not None:
             raw = self._call(self._sources.legacy_debug_snapshot, None)
             if isinstance(raw, Mapping):
-                return self._normalize_debug_snapshot(raw)
+                normalized = self._normalize_debug_snapshot(raw)
+                capabilities = self._capabilities_value()
+                if capabilities is not None:
+                    normalized['capabilities'] = capabilities
+                return normalized
 
         status = self._read_status()
         link = self._read_link()
@@ -822,7 +860,7 @@ class RuntimeStatus:
             'pipeline': bool(status.get('haptics', False)),
             'profile': self._profile_list(),
         }
-        return {
+        out = {
             'input': state['input'],
             'output': state['output'],
             'counters': state['counters'],
@@ -836,6 +874,10 @@ class RuntimeStatus:
             'haptics': haptics_section,
             'calibration': calibration,
         }
+        capabilities = self._capabilities_value()
+        if capabilities is not None:
+            out['capabilities'] = capabilities
+        return out
 
     def live(self):
         raw = self._call(self._sources.live_snapshot, None)
@@ -1075,6 +1117,26 @@ class RuntimeStatus:
                     return snapshot()
             return None
 
+        def capabilities_snapshot():
+            for name in ('device_capabilities', 'capabilities_snapshot'):
+                value = getattr(engine, name, None)
+                if callable(value):
+                    try:
+                        return value()
+                    except Exception:
+                        return None
+                if value is not None:
+                    return value
+            value = getattr(engine, 'capabilities', None)
+            if callable(value):
+                try:
+                    return value()
+                except Exception:
+                    return None
+            if value is not None:
+                return value
+            return None
+
         sources = RuntimeSources(
             status=read_status,
             link=read_link,
@@ -1092,5 +1154,6 @@ class RuntimeStatus:
             legacy_calibration_availability=legacy_method(
                 'calibration_availability'),
             telemetry=telemetry_snapshot,
+            capabilities=capabilities_snapshot,
         )
         return cls(sources)

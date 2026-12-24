@@ -1251,5 +1251,179 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         self.assertEqual(obj_rt.telemetry()['blocks'], 6)
 
 
+
+class RuntimeStatusCapabilitiesTests(unittest.TestCase):
+    def _capabilities(self):
+        from ds5.capabilities import (
+            CAPABILITY_KEYS, MODEL_DUALSENSE, LINK_USB_WIRED,
+            capability_table,
+        )
+        from ds5.device_identity import DeviceIdentity, FirmwareSnapshot
+        table = capability_table(MODEL_DUALSENSE, LINK_USB_WIRED)
+        return table.__class__(
+            schema=1,
+            model=table.model,
+            product_id=table.product_id,
+            vendor_id=table.vendor_id,
+            is_edge=table.is_edge,
+            link_kind=table.link_kind,
+            identity=DeviceIdentity(
+                device_key='a' * 32, source='usb_serial',
+                model=table.model, transport='usb', link_kind=table.link_kind),
+            firmware=FirmwareSnapshot(
+                source='usb_live_0x20', build_date='Jul  4 2025',
+                fingerprint='f' * 64, usable_for_profile=True),
+            haptic=table.haptic,
+            audio=table.audio,
+            features=table.features,
+            degraded=table.degraded,
+        ), CAPABILITY_KEYS
+
+    def test_provider_none_preserves_six_views_and_schema_version(self):
+        sources, _counters, _values = _rich_sources()
+        rt = RuntimeStatus(sources)
+        self.assertEqual(SCHEMA_VERSION, 1)
+        legacy_overview_keys = {
+            'device', 'health', 'error', 'audio', 'mic', 'sink', 'bridge',
+            'events',
+        }
+        legacy_debug_keys = {
+            'input', 'output', 'counters', 'rates', 'capture', 'time',
+            'device', 'bridge', 'audio', 'events', 'haptics', 'calibration',
+        }
+        self.assertEqual(set(rt.overview()), legacy_overview_keys)
+        self.assertEqual(set(rt.debug()), legacy_debug_keys)
+        for view in ('haptics', 'live', 'input', 'calibration'):
+            self.assertNotIn('capabilities', getattr(rt, view)())
+        # Explicit None provider and absent provider are identical.
+        rt2 = RuntimeStatus(RuntimeSources(
+            status=lambda: {'error': None}, capabilities=lambda: None))
+        self.assertEqual(set(rt2.overview()), legacy_overview_keys)
+        self.assertNotIn('capabilities', rt2.debug())
+
+    def test_enabled_provider_adds_fixed_keys_only_to_overview_and_debug(self):
+        from ds5.capabilities import CAPABILITY_KEYS
+        caps, expected_keys = self._capabilities()
+        calls = []
+
+        def provider():
+            calls.append(1)
+            return caps
+
+        sources, _counters, _values = _rich_sources(
+            capabilities=provider)
+        rt = RuntimeStatus(sources)
+        expected = caps.as_dict()
+        overview = rt.overview()
+        self.assertEqual(len(calls), 1)
+        self.assertIn('capabilities', overview)
+        self.assertEqual(set(overview['capabilities']), set(CAPABILITY_KEYS))
+        self.assertEqual(overview['capabilities'], expected)
+        debug = rt.debug()
+        self.assertEqual(len(calls), 2)
+        self.assertIn('capabilities', debug)
+        self.assertEqual(set(debug['capabilities']), set(CAPABILITY_KEYS))
+        self.assertEqual(debug['capabilities'], expected)
+        for name in ('haptics', 'live', 'input', 'calibration', 'telemetry'):
+            self.assertNotIn('capabilities', getattr(rt, name)())
+        self.assertEqual(len(calls), 2)  # only overview + debug call provider
+
+    def test_capabilities_are_deep_copied_and_provider_errors_tolerated(self):
+        caps, _keys = self._capabilities()
+        payload = caps.as_dict()
+
+        def provider():
+            return payload
+
+        rt = RuntimeStatus(RuntimeSources(capabilities=provider))
+        first = rt.overview()['capabilities']
+        first['features']['speaker'] = False
+        first['identity']['device_key'] = 'tampered'
+        first['degraded'].append('tampered')
+        second = rt.overview()['capabilities']
+        self.assertTrue(second['features']['speaker'])
+        self.assertEqual(second['identity']['device_key'], 'a' * 32)
+        self.assertEqual(second['degraded'], [])
+        debug = rt.debug()
+        self.assertEqual(debug['capabilities']['identity']['device_key'],
+                         'a' * 32)
+
+        class RaisingProvider:
+            def as_dict(self):
+                raise RuntimeError('as_dict boom')
+
+        for bad in (lambda: (_ for _ in ()).throw(RuntimeError('boom')),
+                    lambda: RaisingProvider(), lambda: 42,
+                    lambda: None):
+            sources = RuntimeSources(
+                status=lambda: {}, capabilities=bad)
+            rt_bad = RuntimeStatus(sources)
+            self.assertNotIn('capabilities', rt_bad.overview())
+            self.assertNotIn('capabilities', rt_bad.debug())
+
+        # Malformed non-None mapping is tolerated as an optional key only;
+        # object with as_dict returning non-mapping degrades to no key.
+        class BadObject:
+            def as_dict(self):
+                return 'not-a-mapping'
+
+        rt_bad = RuntimeStatus(RuntimeSources(
+            status=lambda: {}, capabilities=lambda: BadObject()))
+        self.assertNotIn('capabilities', rt_bad.overview())
+        self.assertNotIn('capabilities', rt_bad.debug())
+
+    def test_from_engine_like_supports_optional_capabilities(self):
+        caps, _keys = self._capabilities()
+        expected = caps.as_dict()
+
+        class NoCapabilitiesEngine:
+            status = {}
+            link = None
+
+        rt = RuntimeStatus.from_engine_like(NoCapabilitiesEngine())
+        self.assertNotIn('capabilities', rt.overview())
+        self.assertNotIn('capabilities', rt.debug())
+
+        class MethodEngine:
+            status = {}
+            link = None
+
+            def device_capabilities(self):
+                return caps
+
+        rt2 = RuntimeStatus.from_engine_like(MethodEngine())
+        self.assertEqual(rt2.overview()['capabilities'], expected)
+        self.assertEqual(rt2.debug()['capabilities'], expected)
+
+        class AttributeEngine:
+            status = {}
+            link = None
+            capabilities_snapshot = caps
+
+        rt3 = RuntimeStatus.from_engine_like(AttributeEngine())
+        self.assertEqual(rt3.overview()['capabilities'], expected)
+
+        class RaisingEngine:
+            status = {}
+            link = None
+
+            def device_capabilities(self):
+                raise RuntimeError('boom')
+
+        rt4 = RuntimeStatus.from_engine_like(RaisingEngine())
+        self.assertNotIn('capabilities', rt4.overview())
+        self.assertNotIn('capabilities', rt4.debug())
+
+        # Legacy debug_snapshot + capabilities provider still adds the key.
+        class LegacyDebugEngine(MethodEngine):
+            def debug_snapshot(self):
+                return {'input': None, 'output': None, 'counters': {},
+                        'rates': {}, 'capture': {}, 'time': 0.0,
+                        'device': {}, 'bridge': {}, 'audio': {},
+                        'events': {}, 'haptics': {}, 'calibration': {}}
+
+        rt5 = RuntimeStatus.from_engine_like(LegacyDebugEngine())
+        self.assertEqual(rt5.debug()['capabilities'], expected)
+
 if __name__ == '__main__':
     unittest.main()

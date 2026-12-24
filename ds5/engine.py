@@ -21,7 +21,28 @@ from .audio_routing import (
     select_switch_default_sink,
 )
 from .btcodec import QualityHapticDownsampler
+from .capabilities import (
+    LINK_BT_BRIDGE_VIRTUAL_USB,
+    LINK_BT_HID,
+    LINK_UNKNOWN,
+    LINK_USB_WIRED,
+    MODEL_DUALSENSE,
+    MODEL_DUALSENSE_EDGE,
+    MODEL_UNKNOWN,
+    build_capabilities,
+)
 from .device import HidDevice, enumerate_devices, find_device
+from .device_identity import (
+    BridgeIdentity,
+    DeviceIdentity,
+    FIRMWARE_SOURCE_USB_LIVE,
+    FirmwareSnapshot,
+    IdentityStore,
+    IDENTITY_SOURCE_BT_MAC,
+    IDENTITY_SOURCE_BRIDGE,
+    IDENTITY_SOURCE_UNKNOWN,
+    IDENTITY_SOURCE_USB_SERIAL,
+)
 from .latency_telemetry import LatencyTelemetry
 from .runtime_status import RuntimeSources, RuntimeStatus
 from .sample_clock import SampleClock
@@ -291,11 +312,16 @@ class PadLink:
 
 
 class Engine:
-    def __init__(self, config: cfgmod.Config, manage_bridge=True, clock=None):
+    def __init__(self, config: cfgmod.Config, manage_bridge=True, clock=None,
+                 identity_store=None):
         self.config = config
         self._telemetry = LatencyTelemetry(
             enabled=bool(self.config.get('latency_telemetry_enabled', False)))
         self.manage_bridge = bool(manage_bridge)
+        self._identity_store = identity_store
+        self._device_identity = None
+        self._firmware_snapshot = None
+        self._capabilities = None
         self.link = None
         self.running = threading.Event()
         self._lifecycle_lock = threading.RLock()
@@ -381,6 +407,302 @@ class Engine:
         self._calibration_session = None
         self._history = None
 
+    # ---------- device identity / capabilities (ADR-0012) ----------
+    def _capabilities_switch_on(self):
+        try:
+            return bool(self.config.get('device_capabilities_enabled', False))
+        except Exception:
+            return False
+
+    def _identity_collection_needed(self):
+        if self._capabilities_switch_on():
+            return True
+        try:
+            return bool(self.config.get('haptic_compensation_enabled', False))
+        except Exception:
+            return False
+
+    def _clear_device_snapshots(self):
+        self._device_identity = None
+        self._firmware_snapshot = None
+        self._capabilities = None
+
+    def device_capabilities(self):
+        """Return the published immutable capability snapshot, or ``None``."""
+        if not self._capabilities_switch_on():
+            return None
+        return self._capabilities
+
+    def capabilities_snapshot(self):
+        return self.device_capabilities()
+
+    def device_identity(self):
+        """Return the last collected hashed device identity (or ``None``)."""
+        return self._device_identity
+
+    def identity_snapshot(self):
+        return self._device_identity
+
+    def _identity_store_instance(self):
+        if self._identity_store is None:
+            self._identity_store = IdentityStore()
+        elif isinstance(self._identity_store, (str, bytes, os.PathLike)):
+            self._identity_store = IdentityStore(
+                os.fspath(self._identity_store))
+        return self._identity_store
+
+    @staticmethod
+    def _device_model_info(dev):
+        product = _public_attr(dev, 'product', None)
+        if product is None:
+            product = _public_attr(dev, 'product_id', None)
+        if isinstance(product, bool):
+            product = None
+        if product is not None:
+            try:
+                product = int(product)
+            except (TypeError, ValueError, OverflowError):
+                product = None
+        vendor = _public_attr(dev, 'vendor', None)
+        if vendor is None:
+            vendor = _public_attr(dev, 'vendor_id', None)
+        if isinstance(vendor, bool):
+            vendor = None
+        if vendor is not None:
+            try:
+                vendor = int(vendor)
+            except (TypeError, ValueError, OverflowError):
+                vendor = None
+        is_edge_attr = bool(_public_attr(dev, 'is_edge', False))
+        if product == 0x0CE6:
+            model = MODEL_DUALSENSE
+            is_edge = False
+        elif product == 0x0DF2:
+            model = MODEL_DUALSENSE_EDGE
+            is_edge = True
+        elif is_edge_attr:
+            model = MODEL_DUALSENSE_EDGE
+            is_edge = True
+        else:
+            model = MODEL_UNKNOWN
+            is_edge = False
+        bus = str(_public_attr(dev, 'bus', '') or '').strip().lower()
+        virtual = bool(_public_attr(dev, 'virtual', False))
+        if virtual:
+            link_kind = LINK_BT_BRIDGE_VIRTUAL_USB
+            transport = 'bt_bridge_virtual_usb'
+        elif bus == 'usb':
+            link_kind = LINK_USB_WIRED
+            transport = 'usb'
+        elif bus in ('bt', 'bluetooth'):
+            link_kind = LINK_BT_HID
+            transport = 'bt'
+        else:
+            link_kind = LINK_UNKNOWN
+            transport = ''
+        return {
+            'model': model,
+            'product': product,
+            'vendor': vendor,
+            'bus': bus,
+            'virtual': virtual,
+            'link_kind': link_kind,
+            'transport': transport,
+            'is_edge': is_edge,
+        }
+
+    def _identity_from_hid_device(self, dev, meta):
+        bus = meta['bus']
+        serial = _public_attr(dev, 'serial', '')
+        uniq = _public_attr(dev, 'uniq', '')
+        key = ''
+        source = IDENTITY_SOURCE_UNKNOWN
+        if bus == 'usb' and not meta['virtual']:
+            candidates = []
+            for value in (serial, uniq):
+                if value and value not in candidates:
+                    candidates.append(value)
+            for value in candidates:
+                try:
+                    store = self._identity_store_instance()
+                    candidate_key = store.device_key(
+                        IDENTITY_SOURCE_USB_SERIAL, value)
+                except Exception:
+                    candidate_key = ''
+                if candidate_key:
+                    key = candidate_key
+                    source = IDENTITY_SOURCE_USB_SERIAL
+                    break
+        elif bus in ('bt', 'bluetooth'):
+            value = uniq or serial
+            if value:
+                try:
+                    store = self._identity_store_instance()
+                    key = store.device_key(IDENTITY_SOURCE_BT_MAC, value)
+                except Exception:
+                    key = ''
+                if key:
+                    source = IDENTITY_SOURCE_BT_MAC
+        if key:
+            return DeviceIdentity(
+                device_key=key,
+                source=source,
+                model=meta['model'],
+                transport=meta['transport'],
+                link_kind=meta['link_kind'],
+            )
+        return DeviceIdentity.unknown(
+            model=meta['model'],
+            transport=meta['transport'],
+            link_kind=meta['link_kind'],
+        )
+
+    def _bridge_identity_for_device(self, bridge, meta):
+        if bridge is None:
+            return None
+        getter = getattr(bridge, 'identity_snapshot', None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:
+            return None
+        if not isinstance(value, BridgeIdentity):
+            return None
+        key = str(value.device_key or '')
+        source = str(value.source or IDENTITY_SOURCE_UNKNOWN)
+        if not key or source == IDENTITY_SOURCE_UNKNOWN:
+            return DeviceIdentity.unknown(
+                model=meta['model'],
+                transport=meta['transport'],
+                link_kind=meta['link_kind'],
+            )
+        return DeviceIdentity(
+            device_key=key,
+            source=source,
+            model=(value.model if value.model
+                   and value.model != MODEL_UNKNOWN else meta['model']),
+            transport=value.transport or meta['transport'],
+            link_kind=(value.link_kind if value.link_kind
+                       and value.link_kind != LINK_UNKNOWN
+                       else meta['link_kind']),
+        )
+
+    @staticmethod
+    def _bridge_firmware_for_device(bridge):
+        if bridge is None:
+            return FirmwareSnapshot.unknown_snapshot()
+        getter = getattr(bridge, 'firmware_snapshot', None)
+        if not callable(getter):
+            return FirmwareSnapshot.unknown_snapshot()
+        try:
+            value = getter()
+        except Exception:
+            return FirmwareSnapshot.unknown_snapshot()
+        if isinstance(value, FirmwareSnapshot):
+            return value
+        return FirmwareSnapshot.unknown_snapshot()
+
+    def _current_bridge(self):
+        try:
+            with self._bridge_cond:
+                return self._bridge
+        except Exception:
+            return None
+
+    def _virtual_metadata(self, meta):
+        bridge = self._current_bridge()
+        identity = None
+        if bridge is not None:
+            identity = self._bridge_identity_for_device(bridge, meta)
+            firmware = self._bridge_firmware_for_device(bridge)
+        else:
+            firmware = FirmwareSnapshot.unknown_snapshot()
+        if identity is None:
+            identity = DeviceIdentity.unknown(
+                model=meta['model'],
+                transport=meta['transport'],
+                link_kind=meta['link_kind'],
+            )
+        return identity, firmware
+
+    @staticmethod
+    def _usb_firmware_from_link(link, is_edge):
+        if link is None:
+            return FirmwareSnapshot.unknown_snapshot()
+        getter = getattr(link, 'get_feature', None)
+        if not callable(getter):
+            return FirmwareSnapshot.unknown_snapshot()
+        try:
+            raw = getter(0x20, 64)
+        except Exception:
+            return FirmwareSnapshot.unknown_snapshot()
+        return FirmwareSnapshot.from_raw(
+            raw, FIRMWARE_SOURCE_USB_LIVE, is_edge=bool(is_edge))
+
+    def _apply_device_capabilities(self, meta, identity, firmware):
+        capabilities = build_capabilities(
+            device={
+                'product': meta['product'],
+                'vendor': meta['vendor'],
+                'bus': meta['bus'],
+                'virtual': meta['virtual'],
+            },
+            model=meta['model'],
+            link_kind=meta['link_kind'],
+            product_id=meta['product'],
+            vendor_id=meta['vendor'],
+            identity=identity,
+            firmware=firmware,
+        )
+        self._device_identity = identity
+        self._firmware_snapshot = firmware
+        if self._capabilities_switch_on():
+            self._capabilities = capabilities
+        else:
+            self._capabilities = None
+
+    def _collect_device_snapshots(self, dev, link=None):
+        """Collect identity/firmware/capabilities in the control thread."""
+        if dev is None or not self._identity_collection_needed():
+            self._clear_device_snapshots()
+            return
+        meta = self._device_model_info(dev)
+        if meta['virtual']:
+            # Virtual USB is fed by the bridge: never issue 0x20 reads on the
+            # virtual hidraw node; use the active Bridge's cached snapshots.
+            identity, firmware = self._virtual_metadata(meta)
+        else:
+            identity = self._identity_from_hid_device(dev, meta)
+            if meta['link_kind'] == LINK_USB_WIRED:
+                firmware = self._usb_firmware_from_link(
+                    link, meta['is_edge'])
+            else:
+                firmware = FirmwareSnapshot.unknown_snapshot()
+        self._apply_device_capabilities(meta, identity, firmware)
+
+    def _refresh_virtual_capabilities(self, dev=None):
+        """Lightweight bridge snapshot refresh (pure memory, control thread)."""
+        if not self._identity_collection_needed():
+            return
+        if dev is None:
+            link = self.link
+            dev = getattr(link, 'dev', None) if link is not None else None
+        if dev is None or not bool(_public_attr(dev, 'virtual', False)):
+            return
+        try:
+            meta = self._device_model_info(dev)
+            identity, firmware = self._virtual_metadata(meta)
+            if (identity == getattr(self, '_device_identity', None)
+                    and firmware == getattr(self, '_firmware_snapshot', None)
+                    and (not self._capabilities_switch_on()
+                         or getattr(self, '_capabilities', None) is not None)):
+                return
+            self._apply_device_capabilities(meta, identity, firmware)
+        except Exception:
+            # Read-only projection must degrade quietly, never disturb audio.
+            pass
+
     # ---------- latency tuning / bridge options (ADR-0015) ----------
     def _audio_tuning(self):
         config = self.config
@@ -461,9 +783,15 @@ class Engine:
         try:
             from .event_server import EventInbox, EventServer
             from .haptic_mixer import HapticMixer
+            config = self.config
+            scheduler_enabled = bool(config.sanitize(
+                'event_scheduler_enabled',
+                config.get('event_scheduler_enabled', False)))
             inbox = EventInbox()
-            mixer = HapticMixer(inbox, clock=self._sample_clock)
-            server = EventServer(inbox)
+            mixer = HapticMixer(inbox, clock=self._sample_clock,
+                                scheduler_enabled=scheduler_enabled,
+                                telemetry=self._telemetry)
+            server = EventServer(inbox, scheduler_enabled=scheduler_enabled)
             ok = server.start()
             st = server.status()
             self.status['event_port'] = st.get('port') if ok else None
@@ -615,6 +943,12 @@ class Engine:
         def state_snapshot():
             return self._debug.snapshot()
 
+        def capabilities_provider():
+            if not bool(self.config.get(
+                    'device_capabilities_enabled', False)):
+                return None
+            return self._capabilities
+
         sources = RuntimeSources(
             status=status_provider,
             link=link_provider,
@@ -633,6 +967,7 @@ class Engine:
             stale_blocks=lambda: self._stale_blocks,
             calibration_session=lambda: self._calibration_session,
             telemetry=lambda: self._telemetry.snapshot(),
+            capabilities=capabilities_provider,
         )
         return RuntimeStatus(sources)
 
@@ -1333,6 +1668,11 @@ class Engine:
                 self._stop_bridge_owned(b)
                 with self._bridge_cond:
                     self.status['bridge'] = 'usb' if usb_phys else 'off'
+            else:
+                try:
+                    self._refresh_virtual_capabilities()
+                except Exception:
+                    pass
             return
         if b is not None:
             err = observation.get('error', None)
@@ -1372,13 +1712,28 @@ class Engine:
             if bt is not None and not self.running.is_set():
                 return
             if bt is not None:
+                bridge_kwargs = {
+                    'backend_options': self._bridge_backend_options,
+                }
+                if self._identity_store is not None:
+                    bridge_kwargs['identity_store'] = self._identity_store
                 try:
-                    b = Bridge(backend_options=self._bridge_backend_options)
+                    b = Bridge(**bridge_kwargs)
                 except TypeError as exc:
-                    if 'backend_options' not in str(exc):
+                    if ('identity_store' in str(exc)
+                            and 'identity_store' in bridge_kwargs):
+                        bridge_kwargs.pop('identity_store', None)
+                        try:
+                            b = Bridge(**bridge_kwargs)
+                        except TypeError as exc2:
+                            if 'backend_options' not in str(exc2):
+                                raise
+                            b = Bridge()
+                    elif 'backend_options' in str(exc):
+                        # Legacy/zero-argument Bridge test doubles.
+                        b = Bridge()
+                    else:
                         raise
-                    # Legacy/zero-argument Bridge test doubles.
-                    b = Bridge()
                 b.debug_state = self._debug
                 if hasattr(b, 'set_mic_controls'):
                     b.set_mic_controls(*self._mic_controls())
@@ -1395,6 +1750,10 @@ class Engine:
                         self.status['bridge'] = 'running'
                         self.status['bridge_error'] = None
                         self._capture_bridge_diagnostics(b)
+                    try:
+                        self._refresh_virtual_capabilities()
+                    except Exception:
+                        pass
                     return
                 if started:
                     # stop() cleared running while start() was in flight;
@@ -1526,6 +1885,10 @@ class Engine:
                     self._close_link(link)
                 return
             self.status.update(device=dev.path, bus=dev.bus, virtual=dev.virtual, error=None)
+            try:
+                self._collect_device_snapshots(dev, self.link)
+            except Exception:
+                self._clear_device_snapshots()
             self._speaker_sig = None
             try:
                 self._setup_pipeline(dev)
@@ -1813,6 +2176,11 @@ class Engine:
             self.status['haptics'] = True
             self._discard_pending_events()
             self._try_open_monitor(force=True)
+            if bool(getattr(dev, 'virtual', False)):
+                try:
+                    self._refresh_virtual_capabilities(dev)
+                except Exception:
+                    pass
             if not self.running.is_set():
                 self._drop_audio_output()
                 return False
@@ -2741,6 +3109,7 @@ class Engine:
         if link is None:
             link = self.link
         if link is None:
+            self._clear_device_snapshots()
             return
         # Cancel any in-progress calibration while the hidraw link is still
         # open so the controller can be reset out of calibration mode.
@@ -2760,6 +3129,7 @@ class Engine:
             close_error = f'{type(exc).__name__}: {exc}'
         if self.link is link:
             self.link = None
+            self._clear_device_snapshots()
         try:
             self._debug.clear_input()
         except Exception:
@@ -2905,3 +3275,9 @@ class Engine:
             self._vol_check_at = now + 2.0
             self._refresh_sink_volume()
         self._sync_mic()
+        try:
+            dev = getattr(self.link, 'dev', None)
+            if dev is not None and bool(getattr(dev, 'virtual', False)):
+                self._refresh_virtual_capabilities(dev)
+        except Exception:
+            pass
