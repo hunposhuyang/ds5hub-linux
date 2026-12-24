@@ -27,6 +27,13 @@
 | [0009](0009-usbip-backend-ports-uac-ownership.md) | USB/IP 设备后端端口显式化与 UAC 状态所有权 | Proposed |
 | [0010](0010-haptic-catalog-single-source.md) | 触觉事件目录单源化与命令构建边界 | Proposed |
 | [0011](0011-haptic-profile-hot-reconfigure.md) | 触觉 DSP 配置原地热重配置 | Proposed |
+| [0012](0012-v040-offline-acceptance-device-identity-capabilities.md) | v0.4.0 离线验收契约、P2-10 范围裁决与设备身份/能力模型 | Proposed |
+| [0013](0013-output-ownership-control-sink-p2-09.md) | 输出字段所有权、ControlSink 与 P2-09 规范门禁 | Proposed |
+| [0014](0014-haptic-bus-waveform-assets-speaker-sync.md) | 触觉两层波形总线、素材播放与扬声器 cue 同步 | Proposed |
+| [0015](0015-quality-bt-downsampler-latency-telemetry-config.md) | 蓝牙高质量降采样器、延迟遥测与配置边界 | Proposed |
+| [0016](0016-event-due-sample-capability-inbox-clock.md) | 事件时间戳、能力协商、inbox 顺序与时钟原点 | Proposed |
+| [0017](0017-audio-capture-policy-pure-pipewire.md) | 低延迟采集策略与纯 PipeWire 监听 | Proposed |
+| [0018](0018-actuator-response-calibration.md) | 执行器响应校准模型与补偿位置 | Proposed |
 
 ## 基线测量
 

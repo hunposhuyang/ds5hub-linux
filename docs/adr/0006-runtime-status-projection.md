@@ -177,3 +177,24 @@
 - `docs/adr/0002-latency-and-clock-contract.md`、
   `docs/adr/0003-output-arbitration.md`、
   `docs/adr/0005-bt-stream-pipeline-boundary.md`
+
+## 勘误/更新（0.3.9，见 ADR-0015、ADR-0013）
+
+- **旧接口不扩**：0.4.0 不扩 `debug_metrics()` 17 键、`Bridge.observe()` 9 键、
+  RuntimeStatus 六视图与 `SCHEMA_VERSION = 1`；新增遥测通过独立
+  `LatencyTelemetry` + `RuntimeStatus.telemetry()` +
+  `TELEMETRY_SCHEMA_VERSION = 1` 提供，默认关闭零记录/零分配/无新线程，
+  `RuntimeSources` 增加可选 telemetry provider（详见
+  [ADR-0015](0015-quality-bt-downsampler-latency-telemetry-config.md)）。
+- **queue meta**：`iso_out_queue` 保持 `deque[bytes]` 形状；并行 `_iso_out_meta`
+  存 `enqueued_monotonic`/`byte_len`，与 data 同锁同增删；外部直接 append/pop
+  导致长度不一致时快照返回 `age_available=False`，不抛异常。
+- **control snapshot**：输出所有权观察通过 `ControlCoordinator.snapshot()`
+  同一固定 schema（`mode/claims/foreign_write_conflicts/pending_unreleased/
+  release_failures` 等）经 `RuntimeStatus.telemetry()['control']` 与
+  `Engine.control_status()` 暴露；`error_message` 截断/脱敏、不含原始身份；
+  不改变六视图/17 键/9 键（详见
+  [ADR-0013](0013-output-ownership-control-sink-p2-09.md)）。
+- `RuntimeSources.capabilities` 为 ADR-0012 的可选只读 provider
+  （`device_capabilities_enabled=False` 时不新增 key）；本 ADR 其余历史结论
+  与防递归/只读约束保持不变。

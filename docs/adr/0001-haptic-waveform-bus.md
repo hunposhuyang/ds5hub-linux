@@ -88,3 +88,18 @@ Source；第三阶段切换默认并保留旧路径至少一个次版本。
 - `ds5/engine.py`、`ds5/dsp.py`、`ds5/haptic_mixer.py`、`ds5/bridge.py`、`ds5/hidproto.py`
 - `docs/adr/0002-latency-and-clock-contract.md`、`0004-bt-downsample-quantization.md`
 - 采访：Astro's Playroom 触觉基于 waveforms（Digital Trends, 2020-11）
+
+## 更新（0.3.9，见 ADR-0014）
+
+- 原“把现有 DSP/事件与 WaveformPlayer 作为同一总线上的 Source 接入”的候选
+  表述已有后续结论：v0.4.0 不重写 `HapticMixer`，`HapticBus` 放在
+  `_apply_mixer()` 之后、`_write_audio()` 之前，采用**两层优先级
+  `WaveformSource > legacy mixed bed`**（事件/DSP 相对优先级不变），默认
+  `waveform_bus_enabled=False` 不构造/不调用。
+- `WaveformSource.render_at` 返回契约、单次 limiter + raw residual 状态机、
+  240 帧精确淡化、`PcmStreamSource` 有界 ring/partial de-click、异常/pause/
+  reset 契约见 [ADR-0014](0014-haptic-bus-waveform-assets-speaker-sync.md)。
+- P1-05 `WaveformPlayer` 实现 `WaveformSource` 并挂在 `HapticBus`；P1-06 补偿
+  不放在 `HapticMixer`，而是经 `HapticOutputStage` 放在 bus 之后、最终
+  limiter 之前；P1-08 `HapticDelayRing` 位于同一 stage 末尾（详见 ADR-0014/
+  ADR-0018）。本 ADR 其余历史结论与验收项保持不变；真机项仍 pending。

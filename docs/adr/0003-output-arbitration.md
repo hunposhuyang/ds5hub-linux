@@ -83,3 +83,28 @@
 
 - `ds5/engine.py`、`ds5/bridge.py`、`ds5/hidproto.py`、`ds5/triggers.py`
 - `docs/adr/0001-haptic-waveform-bus.md`
+
+## 更新（0.3.9，见 ADR-0013）
+
+- **仲裁模式落地定义**：新增配置 `control_arbiter_mode='off'|'observe'|'enforce'`
+  （默认 `'off'`，位于 `OPT_IN_DEFAULTS`/`CONFIG_SCHEMA`）。`off` 完全保留
+  v0.3.8 旧路径（含 `Engine._apply_triggers_off()`/`_close_link()` 与
+  `BridgeBackend.stop_all()` 的旧 mic off+左右 trigger off）；`observe` 为旁路
+  观测（输出逐字节不变，记录 app intent 与 host-side differing write）；`enforce`
+  才经 `ControlSink` 接管并按字段释放 claim。详见
+  [ADR-0013](0013-output-ownership-control-sink-p2-09.md)。
+- 字段级所有权矩阵、`ControlSink` 接口（`claim/write/release/release_all/
+  snapshot` 与 `observability`）、BT `common47` base + `_control_overlay` /
+  `_effective_common47()` 全路径（`on_hid_out` 即时 `0x31`、`stream_step`、
+  `0x32/0x36` 回退）、`LightState`/valid flags/`VALID_FLAG1_RELEASE_LEDS` 释放、
+  `ControlTaskScheduler` 20 ms host tick、有界释放重试与快照 schema 以 ADR-0013
+  为准。
+- **观测边界**：BT `observe` 的冲突计数是“host-side differing write”，无法
+  严格区分 kernel 与其他 host 写入；USB `HidrawControlSink` 为
+  `hidraw_advisory`，无法观测/阻止 kernel 并发写，`foreign_write_conflicts`
+  保持空并标记 `kernel_observable=False`。
+- **P2-09 规范门禁**：仓库仅能查证 `triggers.effect_off()`（`[0x05]+10×0`）；
+  feedback/resistance/weapon/bow/vibration 等模式字节未核实，0.4.0 不猜测/
+  不提供命名 API；trigger 写入只接受调用方原始 11 字节 `TriggerPayload`
+  （仅长度/字节范围校验）。原验收中“常见效果模式覆盖”保持未勾选；真机模式
+  字节捕获/内核共存 pending。

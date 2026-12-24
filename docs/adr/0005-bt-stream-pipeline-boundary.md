@@ -164,3 +164,22 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
 - `tools/baseline_measure.py`、`tools/ds5_benchmark.py`
 - `docs/adr/0001-haptic-waveform-bus.md` ~ `docs/adr/0004-bt-downsample-quantization.md`
 - GitHub issues #11、#12、#13
+
+## 勘误/更新（0.3.9，见 ADR-0015）
+
+- **`HAPTIC_SILENCE_LEVEL` 策略归属**：静音门控阈值不再硬编码为 codec/类常量
+  依赖；`BtStreamPipeline` 通过策略构造参数 `bt_haptic_silence_level`（默认
+  255）持有，保留 `HAPTIC_SILENCE_LEVEL = 255` 类属性与构造参数
+  `haptic_silence_level` 默认 255 以兼容旧测试；quality codec 不提供
+  `input_active/output_all_zero`，门控仍只按输入原始峰值判活；quality 初始
+  阈值也是 255，不凭无实测改阈值。
+- **direct 16:1**：quality downsampler 不保留 45k reservoir，直接 48k→3k
+  16:1；包数/节拍/64 B 对齐与旧实现一致，详见
+  [ADR-0015](0015-quality-bt-downsampler-latency-telemetry-config.md)（默认仍
+  legacy）。
+- **close 所有权**：`QualityHapticDownsampler.close()` 幂等并释放缓冲，由
+  `BtStreamPipeline.close` 通过既有 `getattr(codec, 'close')` 调用，所有权同
+  `SpeakerReservoir`；closed 后 `feed`/`flush` 抛 `RuntimeError`、`reset`
+  no-op。
+- 本 ADR 的蓝牙流所有权、锁层级、发送事务与 **#11/#12/#13 known-current 未
+  修复**结论保持不变；真机 A/B/长跑验证 pending。

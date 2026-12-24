@@ -85,3 +85,29 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
 - `tools/baseline_measure.py`
 - `docs/adr/0005-bt-stream-pipeline-boundary.md`
 - 社区协议资料：DualSense BT `0x32`/`0x36` 触觉 3 kHz 8-bit 立体声 32 帧
+
+## 更新（0.3.9，见 ADR-0015）
+
+- 方案 A 的最终规格已冻结于
+  [ADR-0015](0015-quality-bt-downsampler-latency-telemetry-config.md)：
+  - **直接 48k→3k 16:1**（不保留 45k reservoir）；512 输入帧→32 输出帧/64 B，
+    包数 `floor(N/512)` 与旧 `floor(N*15/16/480)` 相等，48 帧块首包仍在第 11
+    块（528 帧）；`feed` 返回 `list[bytes]`，chunk 48/100/480/512 相位连续；
+  - FIR 512 taps（16 phases×32 taps）、Kaiser β=5.65、线性相位；通带
+    0–1000 Hz 纹波 ≤0.1 dB（相对 100 Hz ≤1.5 dB）、过渡 1000–1400 Hz、阻带
+    ≥1400 Hz ≥60 dB；群延迟 255.5 样本 = 5.323 ms；Q1.23 int32 系数常量表由
+    `tools/gen_haptic_fir.py` 生成/校验，int64 累加；`acc/2^(23+8)`、
+    round-half-away-from-zero、clamp `[-128,127]`；
+  - `dither`/`noise_shaping` **默认关闭**（`'none'`）；TPDF 为两个均匀
+    `[-0.5,+0.5]` LSB 之和（总峰峰 ±1 LSB），seed 默认 `0x5D5EED`（0 视作
+    未指定）；一阶误差反馈系数 1.0；reset/flush 清状态与 PRNG；
+  - **门控解耦**：codec 不提供 `input_active/output_all_zero`；门控阈值由
+    `BtStreamPipeline` 策略构造参数 `bt_haptic_silence_level` 持有（默认 255，
+    保留旧类属性）；quality 初始也 255，不凭无实测改阈值；
+  - `close()` 幂等、closed 后 feed/flush 抛 `RuntimeError`/reset no-op，由
+    `BtStreamPipeline.close` 通过 `getattr(codec,'close')` 调用（所有权同
+    `SpeakerReservoir`）；
+  - 默认保持 **`legacy`** 旧 `HapticDownsampler`（旧字节/golden/测试不变）；
+    quality 为 opt-in，启动构造时选择、不热切换；基线与真机 A/B 后切默认仍
+    pending。
+- 本 ADR 其余历史结论与验收项保持不变；真机 A/B 与主观收益验证 pending。

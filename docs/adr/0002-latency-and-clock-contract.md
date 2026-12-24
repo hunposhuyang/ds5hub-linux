@@ -123,3 +123,26 @@
 - `ds5/engine.py`、`ds5/audio.py`、`ds5/bridge.py`、`ds5/hidproto.py`、`ds5/event_proto.py`、`ds5/haptic_mixer.py`
 - `tools/baseline_measure.py`
 - 社区逆向：PS5 原生振动端口 48 kHz S16 双声道 256 帧颗粒（Prospero 相关公开研究）
+
+## 更新（0.3.9，见 ADR-0015、ADR-0016）
+
+- **wire `due_sample`/能力协商/时钟原点**：0.4.0 在 `Event` 末尾新增
+  `due_sample=None`、wire 校验顺序置于 `seq` 之后、`due_sample:null` 接受为
+  None；hello/welcome 可选 capabilities 与 old-server 回退、scheduler 关闭
+  拒绝 due 不消耗 token、`HapticMixer` 四阶段块顺序与时钟原点四路径（启动新
+  时钟/音频重开保持位置丢 pending/设备重连保持原点/stop-start 新原点）见
+  [ADR-0016](0016-event-due-sample-capability-inbox-clock.md)。
+- **延迟目标裁决（P0-03）**：本轮只交付 host 侧测量能力（独立
+  `LatencyTelemetry` + `RuntimeStatus.telemetry()` +
+  `TELEMETRY_SCHEMA_VERSION=1`）、静态预算模型 `ds5/latency_budget.py` 与
+  `tools/latency_probe.py`（`--generate`/`--analyze` 离线分析）以及队列/延迟
+  字节配置（`bt_max_pending_packets`/`bt_iso_out_queue_max`/
+  `bt_stream_latency_byte∈{16,32,64}`）；**不宣称 USB/BT p50/p95 目标达标**，
+  真机端到端 p50/p95、`0x10` 弱链路与 BT 45k/≥10 min 漂移测量保持 pending。
+- **延迟遥测不扩旧接口**：不扩 `debug_metrics()` 17 键、`Bridge.observe()` 9 键、
+  RuntimeStatus 六视图/`SCHEMA_VERSION=1`；`iso_out_queue` 保持 `deque[bytes]`
+  形状，并行 `_iso_out_meta` 存 age/byte_len；字段/单位/钩子与 `block_process_ms`
+  等口径见 [ADR-0015](0015-quality-bt-downsampler-latency-telemetry-config.md)。
+- 本 ADR 原“达到评审确定的目标值”在 0.4.0 口径下修订为“交付测量能力与静态
+  预算，不以未实测数值宣称达标”；原验收 checkbox 保持 `[ ]`；队列配置默认值
+  `bt_max_pending_packets=3`、`bt_iso_out_queue_max=4` 与旧常量保持一致。

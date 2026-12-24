@@ -296,3 +296,25 @@ P0-04 统一输出调度。
   `docs/adr/0005-bt-stream-pipeline-boundary.md`、
   `docs/adr/0006-runtime-status-projection.md`
 - `docs/roadmap-issues.md`（仅关联说明，未修改）、提交 `34955a6`
+
+## 勘误/更新（0.3.9，见 ADR-0016）
+
+- **`Event.due_sample` 扩展点落地设计**：`Event` 末尾新增
+  `due_sample: int | None = None`（保持位置参数兼容；类仍定义在
+  `ds5/haptic_catalog.py`，冻结/哈希/相等语义不变）；`build_wire_event`
+  新增 `due_sample=MISSING`，缺失或显式 `null` 视为 `None`，非 `None` 非法值
+  返回 `ProtocolError('bad_request', 'due_sample must be an integer in
+  [0, 2**53-1]', fatal=False)`；校验顺序固定为
+  `event → variant → intensity → pan → seq → due_sample`（旧字段优先级与
+  未知额外键忽略不变）；`build_studio_event`/`Engine.studio_event` 不变。详见
+  [ADR-0016](0016-event-due-sample-capability-inbox-clock.md)。
+- **旧 pickle 回落**：0.3.8 同模块路径写入的 5 字段 `Event` pickle 缺少
+  `due_sample` 属性时回落类默认 `None`（`__new__` 5 字段 pickle 往返测试）；
+  0.3.6 旧 `ds5.event_proto` 模块路径 pickle 仍不保证（本 ADR 原兼容说明保持）。
+- **capability**：hello 可选 `capabilities: ["due_sample"]`、`parse_hello`
+  忽略未知键并解析字符串列表（坏格式按空）；`make_welcome(..., capabilities=None)`
+  仅非空时增加字段，默认/旧客户端 welcome 与 pong 形状逐字不变；
+  `event_scheduler_enabled=False` 时服务端拒绝 due（非致命 `bad_request /
+  due_sample is not enabled`，不入队、不消耗 token）；旧服务端无 capabilities
+  时新客户端回退不发送 due。本 ADR 的目录/配方/UI 元数据/双 profile 结论与
+  wire 旧字段契约保持不变。
