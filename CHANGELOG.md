@@ -2,6 +2,31 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.6] - 2026-12-24
+
+### 新增
+
+- 新增 `ds5/usbip/uac.py`（仅标准库）：UAC1 常量（`UAC_MUTE`/`UAC_VOLUME`/单元号/音量范围/采样率）、`decode_audio_value`/`encode_audio_value`/`coerce_audio_value` 与 `speaker_gain`/`mic_gain` 纯函数，以及线程安全的 `UacControlState`（初始为空、无版本/监听、状态锁保护、`read_mute_volume()` 单锁读取 mute+volume、`snapshot()` 返回副本）。
+- 新增 `ds5/usbip/ports.py`（仅标准库）：`HidPort`/`UacPort`/`IsoPort` 端口 mixin 与 `DeviceBackend` 组合、11 个显式钩子及缺省空操作（`submit_iso_out` 默认内联调用 `on_iso_out`、`fill_iso_in` 零填充、feature 钩子默认 stall）；`UacPort` 提供 `uac_set_cur`/`uac_get_cur` 编排与懒加载 `uac_state`；`BackendHookError` 携带钩子名与原因；`_DuckBackendAdapter` 兼容非 `DeviceBackend` 对象。
+
+### 变更
+
+- `ds5/usbip/server.py` 移除按字符串 `getattr` 的 `_backend_call_result`/`_backend_call`、`_audio_state`/`_audio_lock` 与缓存 helper，改为显式调用端口方法及 `backend.uac_set_cur`/`uac_get_cur`；保留各调用点的 STALL/OK/零填充/回退语义、`backend.<name> failed: ...` 记录、`last_error`、trace `log.exception`/非 trace `log.warning` 与断线 `finally` 吞异常行为。`backend` 属性继续返回调用方原始对象，内部经薄 duck adapter 调用（动态解析、缺失或显式 `None` 走缺省、非 callable 仍产生 `TypeError` 并由钩子边界记录、不转发 `uac_*` 编排）；请求入口捕获当前 adapter，请求中替换 backend 下次请求生效，断线复位重新解析当前 adapter。
+- `_handle_uac_ac` 走 `uac_set_cur`/`uac_get_cur`，保留 GET 先走 `get_audio_control` 覆盖、再以解析值调用 `on_audio_control`，get 覆盖不提交而 on 返回非 `None` 才提交，commit-before-encode；`limit=0`/`w_length=0`、GET_MIN/MAX/RES 与 AudioStreaming 采样率分支不变。`uac_get_cur` 仍静默忽略 `coerce_audio_value` 的 `TypeError`/`ValueError`，`OverflowError` 保持旧逃逸边界且不记录为钩子失败。
+- `ds5/bridge.py`：`BridgeBackend` 调用 `super().__init__()`，删除 `audio_values`/`audio_lock`/`_audio_value`；`on_audio_control`/`get_audio_control` 改读写同一 `uac_state`（Base 钩子保持 no-op/`None`）；`_speaker_gain`/`_mic_gain` 保留私有主实现并新增公开 `speaker_gain`/`mic_gain`/`gain` 反向委托；UAC 常量从 `ds5.usbip.uac` re-export（`UAC_VOLUME_RANGES` 为隔离副本）。
+- 行为收敛与记录：仅实现 `on_iso_out` 的 duck 对象经默认 `submit_iso_out` 被内联调用；backend 替换后 UAC 状态随新 backend（旧 backend 状态隔离，同一 backend 新 server 继承状态）；gain 改为单锁读取，消除旧两次锁撕裂读；`BridgeBackend` 初始化补齐 `super()`；不引入跨模块 UAC 事件总线，也不接入 Engine/BtStream/AudioRouting。
+- 范围不含 ADR-0003/P0-04 输出仲裁、UAC 版本/监听机制、协议/描述符/vhci/btstream/engine/audio_routing/UI/CLI/配置修改；已知问题 #11/#12/#13 未在本版修复。
+
+### 构建与测试
+
+- 新增 `tests/test_usbip_ports.py` 38 项：端口 MRO/11 钩子默认值与失败矩阵、UAC 状态/常量/编解码/编排/逃逸边界、日志形态、duck adapter 转发与收敛、请求级/断线 adapter、状态生命周期与断线复位异常不逃逸。
+- 完整测试 1447 项通过，跳过项均为环境相关（硬件/ALSA 4 项；无 PyGObject 环境另跳过 8 项托盘测试）。
+- baseline 确定性字段保持一致，`tools/ds5_benchmark.py --mode boundary --strict` 通过。
+
+### 文档
+
+- 新增 `docs/adr/0009-usbip-backend-ports-uac-ownership.md`，`docs/adr/README.md` 索引加入 0009；`docs/adr/0005-bt-stream-pipeline-boundary.md` 补充 0.3.6 勘误；`GLOSSARY.md` 新增 UAC 控制状态、设备后端端口；更新本变更记录与 `VERSION`。
+
 ## [0.3.5] - 2026-12-24
 
 ### 新增

@@ -103,6 +103,20 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
 - #11/#12/#13 行为由 golden 锁定，仍为 known-current，未在本轮修复；ADR 状态保持
   Proposed，等待评审。
 
+## 勘误/更新（0.3.6，见 ADR-0009）
+
+- 本 ADR 中“`BridgeBackend` 保留 transport 层……UAC 音频控制值与 `audio_lock`”及
+  “`audio_lock` 只做短的音频控制快照”的所有权描述已有后续结论：0.3.6 起 UAC 音频
+  控制值与状态锁迁至 backend 持有的 `UacControlState`（`ds5/usbip/uac.py`/
+  `ports.py`），`BridgeBackend` 不再维护 `audio_values`/`audio_lock`；Base UAC 钩子
+  保持 no-op/`None`，不引入版本、监听器或事件总线。详见
+  [ADR-0009](0009-usbip-backend-ports-uac-ownership.md)。
+- “是否改为单次原子读取另行决定”已有结论：0.3.6 起 speaker/mic gain 通过
+  `UacControlState.read_mute_volume()` 在单次状态锁内读取 mute+volume，消除两次锁
+  之间的撕裂读；backend 替换/生命周期与 duck `on_iso_out` 收敛也在 ADR-0009 记录。
+- 除上述所有权与增益读取更新外，本 ADR 其余历史结论（蓝牙流所有权、锁层级与
+  #11/#12/#13 未修复）保持不变。
+
 ## 候选方案（未采用）
 
 - 保留 `BridgeBackend` 现状只加一层转发：interface 不变窄，复杂度仍在原处。

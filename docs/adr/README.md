@@ -24,6 +24,7 @@
 | [0006](0006-runtime-status-projection.md) | 运行状态只读投影与观察接口 | Proposed |
 | [0007](0007-audio-routing-ownership.md) | 默认输出所有权收敛与音频路由边界 | Proposed |
 | [0008](0008-calibration-workflow-ownership.md) | 校准工作流所有权与基线边界 | Proposed |
+| [0009](0009-usbip-backend-ports-uac-ownership.md) | USB/IP 设备后端端口显式化与 UAC 状态所有权 | Proposed |
 
 ## 基线测量
 
