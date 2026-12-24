@@ -991,5 +991,265 @@ class CliStatusTests(unittest.TestCase):
             'error: boom\n')
 
 
+class RuntimeStatusTelemetryTests(unittest.TestCase):
+    TELEMETRY_KEYS = {
+        'schema', 'enabled', 'blocks', 'sample_pos', 'block_deadline_late',
+        'block_process_ms', 'mixer_process_ms', 'write_ms', 'cue_drain_ms',
+        'due_events_late', 'due_latency_samples', 'monitor_underrun_blocks',
+        'monitor_short_samples', 'iso_queue_len', 'iso_queue_age_ms',
+        'iso_queue_age_available', 'bt_pending_max', 'bt_stream_mode',
+        'host_sample_clock_ppm_60s', 'stale_blocks', 'dropped_events',
+        'inbox_due_rejected',
+    }
+
+    def test_telemetry_schema_version_and_default_without_provider(self):
+        from ds5.runtime_status import TELEMETRY_SCHEMA_VERSION
+
+        self.assertEqual(TELEMETRY_SCHEMA_VERSION, 1)
+        self.assertEqual(SCHEMA_VERSION, 1)
+        rt = RuntimeStatus(RuntimeSources())
+        snap = rt.telemetry()
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+        self.assertEqual(snap['schema'], 1)
+        self.assertIs(snap['enabled'], False)
+        self.assertEqual(snap['blocks'], 0)
+        self.assertEqual(snap['block_deadline_late'],
+                         {'count': 0, 'max_ms': 0.0})
+        self.assertEqual(snap['block_process_ms'],
+                         {'last': None, 'p50': None, 'p95': None})
+        self.assertEqual(snap['iso_queue_age_ms'],
+                         {'p50': None, 'p95': None, 'max': None})
+        self.assertEqual(snap['bt_stream_mode'], '')
+        self.assertIsNone(snap['host_sample_clock_ppm_60s'])
+        self.assertTrue(json.dumps(snap))
+
+        # Six legacy views keep their exact key sets and never expose
+        # telemetry.
+        self.assertEqual(set(rt.overview()), {
+            'device', 'health', 'error', 'audio', 'mic', 'sink', 'bridge',
+            'events'})
+        self.assertEqual(set(rt.haptics()), {
+            'enabled', 'connected', 'path_kind', 'state', 'port', 'error',
+            'sample_pos', 'stale_blocks', 'server', 'mixer'})
+        self.assertEqual(set(rt.debug()), {
+            'input', 'output', 'counters', 'rates', 'capture', 'time',
+            'device', 'bridge', 'audio', 'events', 'haptics',
+            'calibration'})
+        self.assertEqual(set(rt.live()), {
+            'input', 'counters', 'rates', 'capture', 'time', 'device'})
+        self.assertEqual(set(rt.input()), {'input', 'device', 'time'})
+        self.assertEqual(set(rt.calibration()), {
+            'available', 'reason', 'message', 'session_active'})
+
+    def test_telemetry_provider_read_once_deep_copied_and_stable(self):
+        source = {
+            'schema': 1,
+            'enabled': True,
+            'blocks': 5,
+            'sample_pos': 2400,
+            'block_process_ms': {'last': 1.25, 'p50': 1.0, 'p95': 2.0},
+            'iso_queue_age_ms': {'p50': 1.0, 'p95': 2.0, 'max': 3.0},
+            'bt_stream_mode': 'full',
+            'unknown_extra': 'ignored',
+        }
+        counter = _Counter(source)
+        rt = RuntimeStatus(RuntimeSources(telemetry=counter))
+        first = rt.telemetry()
+        self.assertEqual(counter.calls and len(counter.calls), 1)
+        self.assertEqual(set(first), self.TELEMETRY_KEYS)
+        self.assertNotIn('unknown_extra', first)
+        self.assertIs(first['enabled'], True)
+        self.assertEqual(first['blocks'], 5)
+        self.assertEqual(first['sample_pos'], 2400)
+        self.assertEqual(first['block_process_ms'],
+                         {'last': 1.25, 'p50': 1.0, 'p95': 2.0})
+        self.assertEqual(first['iso_queue_age_ms'],
+                         {'p50': 1.0, 'p95': 2.0, 'max': 3.0})
+        self.assertEqual(first['bt_stream_mode'], 'full')
+
+        # Mutating the returned container does not affect the source or a
+        # subsequent snapshot.
+        first['blocks'] = 999
+        first['block_process_ms']['p50'] = 999.0
+        first['iso_queue_age_ms']['max'] = 999.0
+        second = rt.telemetry()
+        self.assertEqual(len(counter.calls), 2)
+        self.assertEqual(second['blocks'], 5)
+        self.assertEqual(second['block_process_ms']['p50'], 1.0)
+        self.assertEqual(second['iso_queue_age_ms']['max'], 3.0)
+        self.assertEqual(source['blocks'], 5)
+        self.assertEqual(source['block_process_ms']['p50'], 1.0)
+        self.assertIsNot(first, second)
+        self.assertIsNot(first['block_process_ms'],
+                         second['block_process_ms'])
+
+    def test_telemetry_provider_failure_and_nonmapping_default(self):
+        for provider in (
+            lambda: (_ for _ in ()).throw(RuntimeError('boom')),
+            lambda: None,
+            lambda: ['not', 'a', 'mapping'],
+            lambda: 'nonsense',
+        ):
+            rt = RuntimeStatus(RuntimeSources(telemetry=provider))
+            snap = rt.telemetry()
+            self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+            self.assertEqual(snap['schema'], 1)
+            self.assertIs(snap['enabled'], False)
+            self.assertEqual(snap['blocks'], 0)
+
+        # Exception providers are called once per view call, and failures
+        # never leak out of telemetry().
+        calls = []
+
+        def broken():
+            calls.append(1)
+            raise ValueError('broken provider')
+
+        rt = RuntimeStatus(RuntimeSources(telemetry=broken))
+        self.assertEqual(rt.telemetry()['schema'], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_telemetry_partial_snapshot_fills_stable_keys(self):
+        def provider():
+            return {
+                'schema': 99,
+                'enabled': True,
+                'blocks': 7,
+                'block_process_ms': {'last': 2.5},
+                'iso_queue_age_ms': {'max': 4.0},
+            }
+
+        snap = RuntimeStatus(
+            RuntimeSources(telemetry=provider)).telemetry()
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+        self.assertEqual(snap['schema'], 1)
+        self.assertIs(snap['enabled'], True)
+        self.assertEqual(snap['blocks'], 7)
+        self.assertEqual(snap['block_process_ms'],
+                         {'last': 2.5, 'p50': None, 'p95': None})
+        self.assertEqual(snap['iso_queue_age_ms'],
+                         {'p50': None, 'p95': None, 'max': 4.0})
+        self.assertEqual(snap['sample_pos'], 0)
+        self.assertEqual(snap['write_ms'], None)
+
+    def test_telemetry_provider_snapshot_property_exception_returns_default(self):
+        class BadPropertyProvider:
+            @property
+            def snapshot(self):
+                raise RuntimeError('snapshot property boom')
+
+        rt = RuntimeStatus(RuntimeSources(telemetry=BadPropertyProvider()))
+        snap = rt.telemetry()
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+        self.assertEqual(snap['schema'], 1)
+        self.assertIs(snap['enabled'], False)
+        self.assertEqual(snap['blocks'], 0)
+        self.assertEqual(snap['block_process_ms'],
+                         {'last': None, 'p50': None, 'p95': None})
+
+        class BadMethodProvider:
+            def snapshot(self):
+                raise ValueError('snapshot method boom')
+
+        rt = RuntimeStatus(RuntimeSources(telemetry=BadMethodProvider()))
+        snap = rt.telemetry()
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+        self.assertEqual(snap['schema'], 1)
+        self.assertIs(snap['enabled'], False)
+
+    def test_telemetry_provider_object_snapshot_supported(self):
+        class Provider:
+            def __init__(self):
+                self.calls = 0
+
+            def snapshot(self):
+                self.calls += 1
+                return {'schema': 1, 'enabled': True, 'blocks': 3}
+
+        provider = Provider()
+        rt = RuntimeStatus(RuntimeSources(telemetry=provider))
+        snap = rt.telemetry()
+        self.assertEqual(provider.calls, 1)
+        self.assertTrue(snap['enabled'])
+        self.assertEqual(snap['blocks'], 3)
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+
+    def test_six_views_do_not_read_telemetry_provider(self):
+        calls = []
+
+        def provider():
+            calls.append(1)
+            return {'schema': 1, 'enabled': True, 'blocks': 1}
+
+        rt = RuntimeStatus(RuntimeSources(
+            telemetry=provider, clock=lambda: 1.0))
+        rt.overview()
+        rt.haptics()
+        rt.debug()
+        rt.live()
+        rt.input()
+        rt.calibration()
+        self.assertEqual(calls, [])
+        rt.telemetry()
+        self.assertEqual(calls, [1])
+
+    def test_default_telemetry_snapshot_is_deep_copy(self):
+        rt = RuntimeStatus(RuntimeSources())
+        first = rt.telemetry()
+        first['block_deadline_late']['max_ms'] = 42.0
+        first['iso_queue_age_ms']['max'] = 42.0
+        first['blocks'] = 42
+        second = rt.telemetry()
+        self.assertEqual(second['block_deadline_late']['max_ms'], 0.0)
+        self.assertIsNone(second['iso_queue_age_ms']['max'])
+        self.assertEqual(second['blocks'], 0)
+
+    def test_from_engine_like_without_telemetry_is_compatible(self):
+        rt = RuntimeStatus.from_engine_like(types.SimpleNamespace())
+        snap = rt.telemetry()
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+        self.assertEqual(snap['schema'], 1)
+        self.assertIs(snap['enabled'], False)
+        self.assertEqual(snap['blocks'], 0)
+        # Legacy views still work for minimal engine-like objects.
+        self.assertEqual(rt.haptics()['sample_pos'], 0)
+        self.assertEqual(rt.input()['device'], {'connected': False})
+
+    def test_from_engine_like_reads_public_telemetry_only_when_requested(self):
+        calls = []
+
+        class FakeEngine:
+            def telemetry(self):
+                calls.append(1)
+                return {'schema': 1, 'enabled': True, 'blocks': 4}
+
+        rt = RuntimeStatus.from_engine_like(FakeEngine())
+        self.assertEqual(calls, [])
+        rt.overview()
+        rt.haptics()
+        rt.debug()
+        rt.live()
+        rt.input()
+        rt.calibration()
+        self.assertEqual(calls, [])
+        snap = rt.telemetry()
+        self.assertEqual(calls, [1])
+        self.assertTrue(snap['enabled'])
+        self.assertEqual(snap['blocks'], 4)
+
+        class ObjectEngine:
+            class _T:
+                def snapshot(self):
+                    return {'schema': 1, 'enabled': True, 'blocks': 6}
+
+            latency_telemetry = _T()
+            telemetry = _T()
+
+        # An object-valued telemetry attribute with .snapshot() is supported;
+        # latency_telemetry is also accepted when telemetry is absent.
+        obj_rt = RuntimeStatus.from_engine_like(ObjectEngine())
+        self.assertEqual(obj_rt.telemetry()['blocks'], 6)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -33,6 +33,7 @@ import time
 from collections.abc import Mapping
 
 SCHEMA_VERSION = 1
+TELEMETRY_SCHEMA_VERSION = 1
 
 _UNSET = object()
 
@@ -112,6 +113,34 @@ _CALIBRATION_DEFAULTS = {
     'message': '未连接手柄',
     'session_active': False,
 }
+_TELEMETRY_DEFAULTS = {
+    'schema': TELEMETRY_SCHEMA_VERSION,
+    'enabled': False,
+    'blocks': 0,
+    'sample_pos': 0,
+    'block_deadline_late': {'count': 0, 'max_ms': 0.0},
+    'block_process_ms': {'last': None, 'p50': None, 'p95': None},
+    'mixer_process_ms': {'last': None, 'p50': None, 'p95': None},
+    'write_ms': None,
+    'cue_drain_ms': None,
+    'due_events_late': 0,
+    'due_latency_samples': {'last': None, 'p50': None, 'p95': None},
+    'monitor_underrun_blocks': 0,
+    'monitor_short_samples': 0,
+    'iso_queue_len': 0,
+    'iso_queue_age_ms': {'p50': None, 'p95': None, 'max': None},
+    'iso_queue_age_available': True,
+    'bt_pending_max': 0,
+    'bt_stream_mode': '',
+    'host_sample_clock_ppm_60s': None,
+    'stale_blocks': 0,
+    'dropped_events': 0,
+    'inbox_due_rejected': 0,
+}
+_TELEMETRY_NESTED_KEYS = (
+    'block_deadline_late', 'block_process_ms', 'mixer_process_ms',
+    'due_latency_samples', 'iso_queue_age_ms',
+)
 
 
 def _copy_value(value):
@@ -185,6 +214,7 @@ class RuntimeSources:
         'sample_pos', 'stale_blocks', 'calibration_session',
         'legacy_haptic_status', 'legacy_debug_snapshot',
         'legacy_debug_input', 'legacy_calibration_availability',
+        'telemetry',
     )
 
     def __init__(
@@ -211,6 +241,7 @@ class RuntimeSources:
         legacy_debug_snapshot=None,
         legacy_debug_input=None,
         legacy_calibration_availability=None,
+        telemetry=None,
     ):
         self.status = status
         self.link = link
@@ -234,6 +265,7 @@ class RuntimeSources:
         self.legacy_debug_input = legacy_debug_input
         self.legacy_calibration_availability = (
             legacy_calibration_availability)
+        self.telemetry = telemetry
 
 
 class RuntimeStatus:
@@ -448,6 +480,53 @@ class RuntimeStatus:
                 if key in raw:
                     out[key] = _copy_value(raw[key])
         return out
+
+    @staticmethod
+    def _normalize_telemetry(raw):
+        """Merge a provider telemetry snapshot into stable schema-1 keys."""
+        out = _copy_value(_TELEMETRY_DEFAULTS)
+        if not isinstance(raw, Mapping):
+            return out
+        for key in _TELEMETRY_DEFAULTS:
+            if key not in raw:
+                continue
+            value = raw[key]
+            if key in _TELEMETRY_NESTED_KEYS:
+                if isinstance(value, Mapping):
+                    nested_defaults = _TELEMETRY_DEFAULTS[key]
+                    nested = out[key]
+                    for nested_key in nested_defaults:
+                        if nested_key in value:
+                            nested[nested_key] = _copy_value(
+                                value[nested_key])
+                continue
+            if key == 'schema':
+                # The projection contract is schema 1 independent of the
+                # legacy six-view SCHEMA_VERSION.
+                candidate = value
+                if not isinstance(candidate, bool) and candidate == 1:
+                    out[key] = TELEMETRY_SCHEMA_VERSION
+                continue
+            out[key] = _copy_value(value)
+        out['schema'] = TELEMETRY_SCHEMA_VERSION
+        return out
+
+    def _read_telemetry_raw(self):
+        provider = self._sources.telemetry
+        if provider is None:
+            return None
+        if callable(provider):
+            return self._call(provider, None)
+        try:
+            snapshot = getattr(provider, 'snapshot', None)
+        except Exception:
+            return None
+        if callable(snapshot):
+            try:
+                return snapshot()
+            except Exception:
+                return None
+        return None
 
     def _haptics_components(self, status):
         legacy = None
@@ -826,6 +905,17 @@ class RuntimeStatus:
         return self._calibration_result(
             link, dev, get_running, get_session)
 
+    def telemetry(self):
+        """Return the independent schema-1 latency telemetry snapshot.
+
+        This view is separate from the six legacy views and from
+        ``SCHEMA_VERSION``; it reads the optional ``telemetry`` provider at
+        most once, tolerates provider errors and returns a fresh deep copy
+        with every schema-1 key present.
+        """
+        raw = self._read_telemetry_raw()
+        return self._normalize_telemetry(raw)
+
     # ---------- compatibility adapter for UI fakes -----------------------
     @classmethod
     def from_engine_like(cls, engine):
@@ -962,6 +1052,29 @@ class RuntimeStatus:
                 return fn()
             return provider
 
+        def telemetry_snapshot():
+            for name in ('telemetry_snapshot', 'latency_telemetry_snapshot'):
+                fn = getattr(engine, name, None)
+                if callable(fn):
+                    return fn()
+            value = getattr(engine, 'telemetry', None)
+            if callable(value):
+                return value()
+            if isinstance(value, Mapping):
+                return value
+            if value is not None:
+                snapshot = getattr(value, 'snapshot', None)
+                if callable(snapshot):
+                    return snapshot()
+            telemetry = getattr(engine, 'latency_telemetry', None)
+            if isinstance(telemetry, Mapping):
+                return telemetry
+            if telemetry is not None:
+                snapshot = getattr(telemetry, 'snapshot', None)
+                if callable(snapshot):
+                    return snapshot()
+            return None
+
         sources = RuntimeSources(
             status=read_status,
             link=read_link,
@@ -978,5 +1091,6 @@ class RuntimeStatus:
             legacy_debug_input=legacy_method('debug_input'),
             legacy_calibration_availability=legacy_method(
                 'calibration_availability'),
+            telemetry=telemetry_snapshot,
         )
         return cls(sources)
