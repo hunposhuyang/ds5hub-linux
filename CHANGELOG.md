@@ -2,6 +2,33 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.4] - 2026-12-24
+
+### 新增
+
+- 新增默认输出路由模块 `ds5/audio_routing.py`（仅标准库），作为默认输出发现/分类、baseline、DualSense 3 s 一次性恢复/guard/manual 记忆、活动虚拟麦克风 claim 目标与 1 s 重试/错误文本、用户切换及 monitor 纯决策的单一所有者；提供不可变 `RoutingSnapshot`、`SwitchOutcome` 与显式 sink 命令 adapter（`BackendSinkCommands`/`AudioModuleSinkCommands`/`MicModuleSinkCommands`），无隐式 raw 回退。
+- 新增共享音频环境模块 `ds5/audio_env.py`（仅标准库），统一 `STRIPPED_ENV_KEYS` 与 `host_env(env=None)`；`ds5/audio.py` 与 `ds5/audio_probe.py` 保留兼容别名/wrapper。
+- `ds5/audio.py` 增加公开接缝 `run_command()`、`set_pulse_sink_volume()` 与 `pw_node_is_managed_null_sink()`，供 backend 与测试替换。
+
+### 变更
+
+- 默认输出路由状态从 `Engine`、`MicBridge` 与 `AudioBackend` 收拢到 `AudioRouting`：两把锁（操作串行锁与短状态锁）分离，所有 sink IO 在短状态锁外执行，IO 前后用 epoch/token 校验并单次提交；`observe`/`capture_baseline`/`ensure_virtual_sink` 支持 `output_sink` sentinel（省略复用、显式替换）。
+- `Engine` 新增可选 `clock=None` 并持有共享路由实例：baseline 捕获、设备接入激活、观察快照（保留 legacy 字符串返回与 `status` 五键）、打开输出/监听刷新/tap 默认输出读取、用户切换、teardown 停用与音频 drop 重置（在 `_audio_io_lock` 外通过 epoch 重置）均委托路由层；`_sync_mic()` 以 2 s 节奏触发麦克风默认输出检查；`RuntimeStatus`/UI 读取形状与已知 drop/teardown 状态矩阵保持。
+- `MicBridge` 新增可选 `sink_commands`/`routing`：启动按“读取 previous → 登记 claim → 创建虚拟 sink → 强制阻塞恢复”执行；`ensure_default_sink()` 签名不变，内部改走 `wait=False` 非阻塞跳过；成功/异常 `finally`/pump 退出/stop 按 token 释放 claim；`status()` 在锁外读取路由错误；兼容私有委托方法与 `MicModule` 动态 patch 保留。
+- `AudioBackend` 移除 `restore_default_sink_after_virtual()`、`default_sink_restore_error` 及 `create_virtual_sink()` 的隐式默认输出恢复，保留传输、虚拟 sink 创建回退与 monitor 应用；命令调用改经公开接缝，已删除的 backend 恢复 API 不保留 wrapper。
+- 行为保持：五键 `status` 键/类型/默认值、监听目标解析的 `AudioError` 包装、虚拟麦克风与 DualSense 恢复结果及 UI/CLI 文案不变；`sanitize_audio_env` 与 `ds5/appimage.py` 未改。
+- 已知收敛：`set_default_sink` 异常时错误文本统一为 `恢复默认输出失败: {target}: {exc}`（旧部分路径缺少 `{target}`）；用户切换目标为 DualSense 时清空 baseline 并记手动 DualSense；非虚拟 `observe`/`ensure` 会让活动 claim 目标跟随用户选择；`observe` 不参与 claim 的 1 s 重试节流；`DEFAULT_SINK_RESTORE_WINDOW` 唯一来源改为路由模块。
+- 范围不含 P0-03/P0-04/P1-07/P1-08、RuntimeStatus schema、`Engine.status` 126 处写入收敛、UI/CLI 文案、appimage profile 与配置项；已知问题 #11/#12/#13 未在本版修复。
+
+### 构建与测试
+
+- 新增 `tests/test_audio_routing.py`、`tests/test_audio_env.py`，并迁移/补充 `tests/test_audio_backend.py`、`tests/test_mic_bridge.py`、`tests/test_engine.py`、`tests/test_behavior_boundaries.py` 的路由、并发、sentinel 与兼容测试；完整测试 1329 项通过（硬件/环境相关用例跳过）。
+- baseline 确定性字段保持一致，`tools/ds5_benchmark.py --mode boundary --strict` 通过。
+
+### 文档
+
+- 新增 `docs/adr/0007-audio-routing-ownership.md`，`docs/adr/README.md` 索引加入 0007；`GLOSSARY.md` 新增默认输出、输出路由/默认输出所有权与虚拟麦克风 claim；更新本变更记录与 `VERSION`。
+
 ## [0.3.3] - 2026-12-24
 
 ### 新增

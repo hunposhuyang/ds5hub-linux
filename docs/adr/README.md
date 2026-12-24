@@ -22,6 +22,7 @@
 | [0004](0004-bt-downsample-quantization.md) | 蓝牙触觉降采样与量化 | Proposed |
 | [0005](0005-bt-stream-pipeline-boundary.md) | 蓝牙音频/触觉流边界与所有权 | Proposed |
 | [0006](0006-runtime-status-projection.md) | 运行状态只读投影与观察接口 | Proposed |
+| [0007](0007-audio-routing-ownership.md) | 默认输出所有权收敛与音频路由边界 | Proposed |
 
 ## 基线测量
 
