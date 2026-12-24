@@ -58,6 +58,13 @@ class AudioProbeTests(unittest.TestCase):
         self.assertIn('pipewire-pulse', probe.server_label())
         for name in ('output', 'monitor', 'virtual_mic', 'volume'):
             self.assertTrue(probe.capability(name).ok, name)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(True, 'Pulse 监听采集 (parec)'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                True, '纯 PipeWire 原生监听（opt-in；真机 4 声道仍待验证）'))
 
     def test_pure_pulseaudio_without_pipewire_tools(self):
         def handle(cmd):
@@ -75,6 +82,12 @@ class AudioProbeTests(unittest.TestCase):
         self.assertEqual(probe.server_label(), 'PulseAudio')
         for name in ('output', 'monitor', 'virtual_mic', 'volume'):
             self.assertTrue(probe.capability(name).ok, name)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(True, 'Pulse 监听采集 (parec)'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
 
     def test_pure_pipewire_without_pulse_server(self):
         def handle(cmd):
@@ -96,6 +109,14 @@ class AudioProbeTests(unittest.TestCase):
         self.assertFalse(probe.capability('monitor').ok)
         self.assertIn('PipeWire', probe.capability('monitor').reason)
         self.assertFalse(probe.capability('volume').ok)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '纯 PipeWire 原生系统监听暂不支持（需要 pipewire-pulse）'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                True, '纯 PipeWire 原生监听（opt-in；真机 4 声道仍待验证）'))
 
     def test_pure_alsa_without_any_server(self):
         with tempfile.TemporaryDirectory() as snd:
@@ -110,6 +131,13 @@ class AudioProbeTests(unittest.TestCase):
         self.assertIn('ALSA', probe.capability('monitor').reason)
         self.assertFalse(probe.capability('virtual_mic').ok)
         self.assertFalse(probe.capability('volume').ok)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '未连接到 PulseAudio/PipeWire-Pulse（纯 ALSA 无系统监听）'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
 
     def test_no_audio_server_or_dev_snd(self):
         probe = audio_probe.probe_audio(
@@ -144,6 +172,13 @@ class AudioProbeTests(unittest.TestCase):
         self.assertFalse(probe.capability('volume').ok)
         self.assertFalse(probe.capability('output').ok)
         self.assertIn('PULSE_SERVER', probe.capability('output').reason)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, 'PULSE_SERVER 指向远程服务，无法捕获本地监听'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
 
     def test_local_pulse_server_paths_are_accepted(self):
         env = {'PULSE_SERVER': 'unix:/run/user/1000/pulse/native',
@@ -177,6 +212,14 @@ class AudioProbeTests(unittest.TestCase):
         self.assertFalse(probe.capability('output').ok)
         self.assertIn('PIPEWIRE_REMOTE', probe.capability('output').reason)
         self.assertFalse(probe.capability('virtual_mic').ok)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, 'PIPEWIRE_REMOTE 指向远程 PipeWire 服务'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                False, 'PIPEWIRE_REMOTE 指向远程 PipeWire 服务'))
 
     def test_pactl_json_failure_falls_back_to_text_listing(self):
         def handle(cmd):
@@ -196,6 +239,12 @@ class AudioProbeTests(unittest.TestCase):
         self.assertTrue(probe.pulse_list_ok)
         self.assertTrue(probe.capability('output').ok)
         self.assertTrue(probe.capability('monitor').ok)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(True, 'Pulse 监听采集 (parec)'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
 
     def test_pactl_listing_failure_disables_pulse_capabilities(self):
         def handle(cmd):
@@ -215,6 +264,12 @@ class AudioProbeTests(unittest.TestCase):
         self.assertFalse(probe.capability('monitor').ok)
         self.assertFalse(probe.capability('virtual_mic').ok)
         self.assertIn('枚举', probe.capability('output').reason)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(False, 'pactl 无法枚举音频端点'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
 
     def test_missing_command_reasons_are_specific(self):
         def handle(cmd):
@@ -235,6 +290,12 @@ class AudioProbeTests(unittest.TestCase):
         self.assertIn('pacat', reason)
         self.assertFalse(probe.capability('output').ok)
         self.assertIn('pacat', probe.capability('output').reason)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(False, '缺少命令: parec'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
 
     def test_pw_cat_without_raw_blocks_native_virtual_mic(self):
         def handle(cmd):
@@ -255,6 +316,14 @@ class AudioProbeTests(unittest.TestCase):
         self.assertIn('pw-cat', probe.capability('virtual_mic').reason)
         self.assertTrue(probe.capability('output').ok)
         self.assertIn('ALSA', probe.capability('output').reason)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '纯 PipeWire 原生系统监听暂不支持（需要 pipewire-pulse）'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                False, '缺少支持 --raw/-P 的 pw-cat'))
 
     def test_pw_dump_failure_falls_back_to_pw_cli_connection(self):
         def handle(cmd):
@@ -277,6 +346,14 @@ class AudioProbeTests(unittest.TestCase):
         self.assertIn('PipeWire', probe.capability('output').reason)
         self.assertTrue(probe.capability('virtual_mic').ok)
         self.assertFalse(probe.capability('monitor').ok)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '纯 PipeWire 原生系统监听暂不支持（需要 pipewire-pulse）'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                True, '纯 PipeWire 原生监听（opt-in；真机 4 声道仍待验证）'))
 
     def test_pw_dump_and_pw_cli_failure_leave_pipewire_disconnected(self):
         def handle(cmd):
@@ -293,6 +370,78 @@ class AudioProbeTests(unittest.TestCase):
         self.assertFalse(probe.pipewire_connected)
         self.assertFalse(probe.capability('output').ok)
         self.assertFalse(probe.capability('virtual_mic').ok)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '未连接到 PulseAudio/PipeWire-Pulse（纯 ALSA 无系统监听）'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '未连接到 PipeWire 原生服务'))
+
+    def test_monitor_pipewire_missing_pw_cat_reason(self):
+        def handle(cmd):
+            if cmd == ('pw-dump',):
+                return 0, '[]', ''
+            return None
+
+        probe = audio_probe.probe_audio(
+            env={'PATH': '/usr/bin'}, resolve=_resolver(('pw-cli', 'pw-dump')),
+            run=_runner(handle), snd_dir='/nonexistent')
+        self.assertTrue(probe.pipewire_connected)
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(False, '缺少命令: pw-cat'))
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '纯 PipeWire 原生系统监听暂不支持（需要 pipewire-pulse）'))
+
+    def test_monitor_pipewire_requires_raw_and_properties(self):
+        def handle(cmd):
+            if cmd == ('pw-dump',):
+                return 0, '[]', ''
+            if cmd == ('pw-cat', '--help'):
+                return 0, 'Usage: pw-cat\n  --raw\n', ''
+            return None
+
+        probe = audio_probe.probe_audio(
+            env={'PATH': '/usr/bin'},
+            resolve=_resolver(('pw-cli', 'pw-dump', 'pw-cat')),
+            run=_runner(handle), snd_dir='/nonexistent')
+        self.assertFalse(probe.pw_cat_raw)
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                False, '缺少支持 --raw/-P 的 pw-cat'))
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, '纯 PipeWire 原生系统监听暂不支持（需要 pipewire-pulse）'))
+
+    def test_remote_pulse_keeps_legacy_reason_and_native_monitor_pipewire(self):
+        def handle(cmd):
+            if cmd == ('pactl', 'info'):
+                return 0, 'Server Name: pulseaudio\n', ''
+            if cmd == ('pw-dump',):
+                return 0, '[]', ''
+            if cmd == ('pw-cat', '--help'):
+                return 0, '--raw\n-P, --properties\n', ''
+            return None
+
+        probe = audio_probe.probe_audio(
+            env={'PATH': '/usr/bin', 'PULSE_SERVER': 'tcp:192.168.1.5:4713'},
+            resolve=_resolver(audio_probe.AUDIO_TOOLS), run=_runner(handle),
+            snd_dir='/nonexistent')
+        self.assertTrue(probe.remote_pulse)
+        self.assertTrue(probe.pipewire_connected)
+        self.assertEqual(
+            probe.capabilities['monitor'],
+            audio_probe.Capability(
+                False, 'PULSE_SERVER 指向远程服务，无法捕获本地监听'))
+        self.assertEqual(
+            probe.capabilities['monitor_pipewire'],
+            audio_probe.Capability(
+                True, '纯 PipeWire 原生监听（opt-in；真机 4 声道仍待验证）'))
 
     def test_exec_probe_requests_replacement_decoding(self):
         proc = mock.Mock(returncode=0, stdout='', stderr='')
