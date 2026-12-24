@@ -15,6 +15,8 @@ from typing import Iterable
 
 import numpy as np
 
+from . import bt_haptic_fir as _haptic_fir
+
 # Opus constants (opus_defines.h)
 OPUS_APPLICATION_AUDIO = 2049
 OPUS_SIGNAL_MUSIC = 3001
@@ -37,6 +39,17 @@ OPUS_PAYLOAD_BYTES = 200
 HAPTIC_BLOCK_SAMPLES_45K = 480
 HAPTIC_OUTPUT_FRAMES = 32
 HAPTIC_PAYLOAD_BYTES = 64
+
+# Quality downsampler (ADR-0015 section 1): direct 16:1 48 kHz -> 3 kHz.
+QUALITY_HAPTIC_INPUT_FRAMES = 512
+QUALITY_HAPTIC_OUTPUT_FRAMES = 32
+QUALITY_HAPTIC_DECIMATION = 16
+QUALITY_HAPTIC_DEFAULT_SEED = 0x5D5EED
+QUALITY_HAPTIC_DITHER_MODES = ("none", "tpdf")
+QUALITY_HAPTIC_NOISE_SHAPING_MODES = ("none", "first_order")
+QUALITY_HAPTIC_DITHER_SEED_MAX = 0xFFFFFFFF
+QUALITY_HAPTIC_GROUP_DELAY_SAMPLES = _haptic_fir.GROUP_DELAY_SAMPLES
+QUALITY_HAPTIC_GROUP_DELAY_MS = _haptic_fir.GROUP_DELAY_MS
 
 _LIBOPUS = None
 _LIBOPUS_WRAPPED = False
@@ -558,6 +571,324 @@ class HapticDownsampler:
         """Drop partial history after an idle gap before resuming streaming."""
         self._resampler.reset()
         self._ring = np.empty((0, 2), dtype=np.int16)
+
+
+def _round_half_away_shift31(values) -> np.ndarray:
+    """Round int64 accumulator values divided by 2^31 half away from zero."""
+    acc = np.asarray(values, dtype=np.int64)
+    negative = acc < 0
+    magnitude = np.where(negative, -acc, acc)
+    rounded = (magnitude + np.int64(1 << 30)) >> np.int64(31)
+    return np.where(negative, -rounded, rounded).astype(np.int64)
+
+
+def quality_acc_to_s8(acc) -> np.ndarray:
+    """Quantize Q1.23 S16 accumulator values to clamped S8 (no dither/NS).
+
+    ``acc / 2^(23+8) = acc / 2^31`` is rounded half away from zero and then
+    clamped to ``[-128, 127]``.
+    """
+    rounded = _round_half_away_shift31(acc)
+    np.clip(rounded, -128, 127, out=rounded)
+    return rounded.astype(np.int8)
+
+
+def _xorshift32_step(state: int) -> int:
+    """Advance a nonzero 32-bit xorshift state (Marsaglia 13/17/5)."""
+    state &= 0xFFFFFFFF
+    state ^= (state << 13) & 0xFFFFFFFF
+    state ^= state >> 17
+    state ^= (state << 5) & 0xFFFFFFFF
+    return state & 0xFFFFFFFF
+
+
+def _splitmix32(value: int) -> int:
+    """Strong 32-bit mixer (SplitMix32 finalizer) for RNG seed derivation."""
+    x = value & 0xFFFFFFFF
+    x = (x + 0x9E3779B9) & 0xFFFFFFFF
+    x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+    x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    x ^= x >> 16
+    return x & 0xFFFFFFFF
+
+
+def _derive_quality_rng_states(seed: int) -> tuple[int, int]:
+    """Derive independent nonzero xorshift32 states for left/right dither.
+
+    Domain-separated SplitMix32 mixing of the effective seed and channel
+    index gives each channel its own nonzero state; right is not a short
+    xorshift shift of left, so the two channels consume independent draws
+    from their own state sequences.
+    """
+    left = _splitmix32((seed ^ 0xA5A5A5A5) & 0xFFFFFFFF)
+    left = _splitmix32((left ^ 0x3C6EF372) & 0xFFFFFFFF)
+    right = _splitmix32((seed ^ 0x5A5A5A5A) & 0xFFFFFFFF)
+    right = _splitmix32((right ^ 0xBB67AE85) & 0xFFFFFFFF)
+    if left == 0:
+        left = 0x6D2B79F5
+    if right == 0:
+        right = 0x9E3779B9
+    if right == left:
+        right = _splitmix32((right ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+        if right == 0 or right == left:
+            right = (right ^ 0xFFFFFFFF) & 0xFFFFFFFF
+            if right == 0:
+                right = 1
+    return left & 0xFFFFFFFF, right & 0xFFFFFFFF
+
+
+def _xorshift32_tpdf_acc(state: int) -> tuple[int, int]:
+    """Consume two xorshift32 draws as TPDF dither in accumulator units.
+
+    Each uniform component lies in ``[-0.5, +0.5)`` LSB in acc units
+    (``[-2^30, 2^30)`` with ``1 LSB == 2^31`` acc units); their sum lies in
+    ``[-1, +1)`` LSB, i.e. 2 LSB peak-to-peak.  Returns
+    ``(dither_acc, new_state)`` and advances the per-channel state by exactly
+    two xorshift32 steps.
+    """
+    x = _xorshift32_step(state)
+    first = (x >> 1) - 0x40000000
+    x = _xorshift32_step(x)
+    second = (x >> 1) - 0x40000000
+    return first + second, x
+
+
+def _validate_quality_rate(value, expected: int, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be {expected}, got {value!r}")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be {expected}, got {value!r}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be {expected}, got {value!r}") from exc
+    if not math.isfinite(numeric) or numeric != float(expected):
+        raise ValueError(f"{name} must be {expected}, got {value!r}")
+    return int(expected)
+
+
+def _validate_quality_seed(seed) -> int:
+    if isinstance(seed, (bool, np.bool_)):
+        raise ValueError(f"dither_seed must be a non-negative int, got {seed!r}")
+    if not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"dither_seed must be a non-negative int, got {seed!r}")
+    seed = int(seed)
+    if seed < 0 or seed > QUALITY_HAPTIC_DITHER_SEED_MAX:
+        raise ValueError(
+            f"dither_seed must be in 0..{QUALITY_HAPTIC_DITHER_SEED_MAX}, "
+            f"got {seed}"
+        )
+    if seed == 0:
+        seed = QUALITY_HAPTIC_DEFAULT_SEED
+    return seed
+
+
+class QualityHapticDownsampler:
+    """Opt-in 48 kHz stereo haptics -> 64-byte BT 0x92 payloads (ADR-0015).
+
+    Direct 48 kHz -> 3 kHz 16:1 decimation with a 512-tap Kaiser beta=5.65
+    linear-phase FIR prototype quantized to Q1.23 int32 and accumulated in
+    int64.  512 input frames produce 32 stereo output frames (64 bytes,
+    interleaved S8 lane0/lane1).  Output frame ``m`` is the causal FIR output
+    at input sample ``16*m + 15`` with zero initial history (first packet is
+    emitted once 512 input frames are available).  The filter group delay is
+    ``255.5`` input samples = ``5.323`` ms at 48 kHz (delay-budget value).
+
+    Accumulator quantization is ``acc / 2^(23+8) = acc / 2^31`` rounded half
+    away from zero and clamped to ``[-128, 127]`` with no intermediate S16
+    rounding.  By default ``dither='none'`` and ``noise_shaping='none'``:
+    zero input produces strictly all-zero payloads.
+
+    Optional ``dither='tpdf'`` adds a deterministic per-channel xorshift32
+    TPDF sequence (two independent uniform ``[-0.5, +0.5)`` LSB values per
+    sample, peak-to-peak 2 LSB, total range ``[-1, +1)`` LSB) before S8
+    quantization.  The effective ``dither_seed`` is in ``1..2^32-1`` with
+    ``0`` mapped to ``0x5D5EED``.  Left and right channel xorshift32 states
+    are derived independently from the effective seed and channel index with
+    domain-separated SplitMix32 mixing (both nonzero and not a short shift of
+    each other); each output sample consumes two draws from each channel's
+    own state, so the channel streams do not share draws.  With dither
+    enabled, zero input is **not** guaranteed to produce zero payloads
+    (silence gating stays in ``BtStreamPipeline`` and is independent of the
+    codec).
+
+    Optional ``noise_shaping='first_order'`` feeds each channel's quantization
+    error (pre-quantization minus rounded value, coefficient 1.0) into the
+    next sample.
+
+    Streaming state is a 512-frame input ring, 511 frames of FIR history and
+    per-channel dither/NS state.  ``flush()`` zero-pads any partial ring into
+    one final 64-byte payload (or returns ``[]``) and resets all state,
+    including the PRNG.  ``reset()`` clears all state idempotently.
+    ``close()`` is idempotent, releases buffers, and makes later ``feed`` /
+    ``flush`` raise ``RuntimeError`` while ``reset()`` becomes a no-op.
+    """
+
+    INPUT_RATE = INPUT_RATE
+    OUTPUT_RATE = HAPTIC_RATE
+    DECIMATION = QUALITY_HAPTIC_DECIMATION
+    INPUT_FRAMES = QUALITY_HAPTIC_INPUT_FRAMES
+    OUTPUT_FRAMES = QUALITY_HAPTIC_OUTPUT_FRAMES
+    PAYLOAD_BYTES = HAPTIC_PAYLOAD_BYTES
+    DEFAULT_DITHER_SEED = QUALITY_HAPTIC_DEFAULT_SEED
+    DITHER_MODES = QUALITY_HAPTIC_DITHER_MODES
+    NOISE_SHAPING_MODES = QUALITY_HAPTIC_NOISE_SHAPING_MODES
+    GROUP_DELAY_SAMPLES = QUALITY_HAPTIC_GROUP_DELAY_SAMPLES
+    GROUP_DELAY_MS = QUALITY_HAPTIC_GROUP_DELAY_MS
+    FIR_TAPS = _haptic_fir.FIR_TAPS
+    FIR_PHASES = _haptic_fir.PHASE_COUNT
+    FIR_TAPS_PER_PHASE = _haptic_fir.TAPS_PER_PHASE
+
+    def __init__(
+        self,
+        input_rate: int = INPUT_RATE,
+        output_rate: int = HAPTIC_RATE,
+        dither: str = "none",
+        noise_shaping: str = "none",
+        dither_seed: int = QUALITY_HAPTIC_DEFAULT_SEED,
+    ):
+        self.input_rate = _validate_quality_rate(
+            input_rate, INPUT_RATE, "input_rate"
+        )
+        self.output_rate = _validate_quality_rate(
+            output_rate, HAPTIC_RATE, "output_rate"
+        )
+        if dither not in QUALITY_HAPTIC_DITHER_MODES:
+            raise ValueError(
+                f"dither must be one of {QUALITY_HAPTIC_DITHER_MODES}, "
+                f"got {dither!r}"
+            )
+        if noise_shaping not in QUALITY_HAPTIC_NOISE_SHAPING_MODES:
+            raise ValueError(
+                "noise_shaping must be one of "
+                f"{QUALITY_HAPTIC_NOISE_SHAPING_MODES}, got {noise_shaping!r}"
+            )
+        self.dither = dither
+        self.noise_shaping = noise_shaping
+        self.dither_seed = _validate_quality_seed(dither_seed)
+        self._initial_rng = _derive_quality_rng_states(self.dither_seed)
+        self._hist = np.zeros(
+            (_haptic_fir.FIR_TAPS - 1, 2), dtype=np.int16
+        )
+        self._ring = np.zeros(
+            (QUALITY_HAPTIC_INPUT_FRAMES, 2), dtype=np.int16
+        )
+        self._fill = 0
+        self._ns_error = [0, 0]
+        self._rng_state = [self._initial_rng[0], self._initial_rng[1]]
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _reset_state(self) -> None:
+        if self._hist is not None:
+            self._hist.fill(0)
+        if self._ring is not None:
+            self._ring.fill(0)
+        self._fill = 0
+        self._ns_error = [0, 0]
+        self._rng_state = [self._initial_rng[0], self._initial_rng[1]]
+
+    def _quantize_payload(self, acc: np.ndarray) -> bytes:
+        use_dither = self.dither == "tpdf"
+        use_ns = self.noise_shaping == "first_order"
+        if not use_dither and not use_ns:
+            return quality_acc_to_s8(acc).tobytes()
+
+        n_frames = int(acc.shape[0])
+        out = np.empty((n_frames, 2), dtype=np.int8)
+        ns = self._ns_error
+        rng = self._rng_state
+        for i in range(n_frames):
+            row = acc[i]
+            for channel in (0, 1):
+                pre = int(row[channel])
+                if use_ns:
+                    pre += ns[channel]
+                if use_dither:
+                    dither_acc, rng[channel] = _xorshift32_tpdf_acc(
+                        rng[channel])
+                    pre += dither_acc
+                if pre >= 0:
+                    q = (pre + 0x40000000) >> 31
+                else:
+                    q = -((-pre + 0x40000000) >> 31)
+                if use_ns:
+                    # Quantization error of the rounded value (bounded even
+                    # when the final S8 output saturates at +/-127/-128).
+                    ns[channel] = pre - q * 0x80000000
+                if q > 127:
+                    q = 127
+                elif q < -128:
+                    q = -128
+                out[i, channel] = q
+        return out.tobytes()
+
+    def feed(self, left, right) -> list[bytes]:
+        if self._closed:
+            raise RuntimeError("QualityHapticDownsampler is closed")
+        stereo = _stereo_pair(left, right)
+        n = stereo.shape[0]
+        if n == 0:
+            return []
+        payloads: list[bytes] = []
+        ring = self._ring
+        pos = 0
+        while pos < n:
+            room = QUALITY_HAPTIC_INPUT_FRAMES - self._fill
+            take = min(room, n - pos)
+            ring[self._fill:self._fill + take] = stereo[pos:pos + take]
+            self._fill += take
+            pos += take
+            if self._fill == QUALITY_HAPTIC_INPUT_FRAMES:
+                acc = _haptic_fir.decimate_block_acc(ring, self._hist)
+                payloads.append(self._quantize_payload(acc))
+                self._hist[:] = ring[1:]
+                self._fill = 0
+        return payloads
+
+    def flush(self) -> list[bytes]:
+        """Zero-pad a partial block into one final payload and reset state."""
+        if self._closed:
+            raise RuntimeError("QualityHapticDownsampler is closed")
+        if self._fill == 0:
+            self._reset_state()
+            return []
+        self._ring[self._fill:, :] = 0
+        acc = _haptic_fir.decimate_block_acc(self._ring, self._hist)
+        payload = self._quantize_payload(acc)
+        self._reset_state()
+        return [payload]
+
+    def reset(self) -> None:
+        if self._closed:
+            return
+        self._reset_state()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._ring = None
+        self._hist = None
+        self._fill = 0
+        self._ns_error = None
+        self._rng_state = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class SpeakerReservoir:

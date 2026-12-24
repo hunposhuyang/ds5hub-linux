@@ -83,6 +83,152 @@ class BaselineMeasureTests(unittest.TestCase):
         self.assertIn('64', low)
         self.assertIn('1024', low)
 
+    def test_quality_downsample_section_cli_and_legacy_unchanged(self):
+        data = baseline.measure_downsample_quality(duration_s=0.12)
+        self.assertEqual(data['input_rate_hz'], 48000)
+        self.assertEqual(data['output_rate_hz'], 3000)
+        self.assertEqual(data['decimation_ratio'], 16)
+        self.assertEqual(data['payload_bytes'], 64)
+        self.assertEqual(data['output_frames_per_packet'], 32)
+        self.assertEqual(data['input_frames_per_packet'], 512)
+
+        fir = data['fir']
+        self.assertEqual(fir['taps'], 512)
+        self.assertEqual(fir['phases'], 16)
+        self.assertEqual(fir['taps_per_phase'], 32)
+        self.assertEqual(fir['phase_count'], 16)
+        self.assertEqual(fir['kaiser_beta'], 5.65)
+        self.assertEqual(fir['cutoff_hz'], 1200)
+        self.assertEqual(fir['group_delay_samples'], 255.5)
+        self.assertEqual(fir['group_delay_ms'], 5.323)
+        self.assertEqual(fir['group_delay_exact_ms'], 5.322917)
+        self.assertEqual(fir['coefficient_format'], 'Q1.23 int32')
+        self.assertEqual(fir['accumulator'], 'int64')
+        self.assertEqual(fir['quantization_shift_bits'], 31)
+        self.assertEqual(fir['quantization_divisor'], 1 << 31)
+        self.assertEqual(fir['rounding'], 'round_half_away_from_zero')
+        self.assertEqual(fir['clamp'], [-128, 127])
+        self.assertTrue(fir['linear_phase'])
+        self.assertEqual(
+            fir['coefficient_checksum_sha256'],
+            '22f301df1864d09eebfdab2cb1fc2b669a5fb1b98572703dd341fb3f99b1af60',
+        )
+        self.assertLessEqual(fir['passband_ripple_db'], 0.1)
+        self.assertLessEqual(fir['passband_max_relative_100hz_db'], 1.5)
+        self.assertGreaterEqual(fir['stopband_attenuation_db'], 60.0)
+
+        self.assertEqual(data['config']['dither'], 'none')
+        self.assertEqual(data['config']['noise_shaping'], 'none')
+        self.assertEqual(data['config']['dither_seed'], '0x5d5eed')
+        responses = data['responses']
+        for freq in ('50', '100', '200', '340', '500', '800', '1000',
+                     '1400', '2000'):
+            self.assertIn(freq, responses)
+        self.assertEqual(responses['100']['relative_to_100hz_db'], 0.0)
+        self.assertLessEqual(abs(responses['1000']['relative_to_100hz_db']),
+                             0.1)
+        self.assertLessEqual(responses['1400']['relative_to_100hz_db'],
+                             -60.0)
+        self.assertLessEqual(responses['1400']['fir_response_db'], -60.0)
+        self.assertIn('legacy_gain_db', responses['1000'])
+        self.assertIn('legacy_relative_to_100hz_db', responses['1000'])
+        self.assertIn('legacy_thd_db', responses['100'])
+        self.assertEqual(responses['100']['legacy_relative_to_100hz_db'], 0.0)
+        self.assertIsNotNone(responses['1000']['gain_db'])
+
+        thd = data['thd_noise_dc_100hz']
+        self.assertIsNotNone(thd['quality_thd_db'])
+        self.assertIsNotNone(thd['legacy_thd_db'])
+        self.assertLess(thd['quality_thd_db'], thd['legacy_thd_db'])
+        self.assertGreater(thd['thd_improvement_db'], 0.0)
+        self.assertIsNotNone(thd['quality_residual_rms_lsb'])
+        self.assertIsNotNone(thd['quality_dc_offset_lsb'])
+        # Current fixed-spec truth: residual/noise floor is worse than legacy.
+        self.assertTrue(thd['residual_worse_than_legacy'])
+        self.assertGreater(thd['residual_delta_vs_legacy_lsb'], 0.0)
+        self.assertGreater(thd['quality_residual_rms_lsb'],
+                           thd['legacy_residual_rms_lsb'])
+        self.assertIn('noise_note', thd)
+        self.assertIn('do not claim noise-floor improvement',
+                      thd['noise_note'])
+
+        low = data['low_level_100hz']
+        for amp in ('64', '128', '256', '512', '1024'):
+            self.assertIn(amp, low)
+        self.assertIsNotNone(low['512']['gain_db'])
+        self.assertIsNotNone(low['512']['legacy_gain_db'])
+        self.assertLess(abs(low['512']['gain_db']),
+                        abs(low['512']['legacy_gain_db']))
+        self.assertGreater(low['256']['output_rms_s8'], 0.0)
+
+        zero = data['zero_input']
+        self.assertTrue(zero['all_zero'])
+        self.assertEqual(zero['payloads'], 9)
+        self.assertEqual(zero['payload_bytes'], 9 * 64)
+        self.assertFalse(zero['dither_tpdf_zero_input_all_zero'])
+        self.assertGreater(zero['dither_tpdf_zero_input_nonzero_bytes'], 0)
+
+        cadence = data['cadence']
+        self.assertEqual(cadence['total_frames'], 24000)
+        self.assertEqual(cadence['expected_packets'], 46)
+        self.assertEqual(cadence['old_formula_floor_n_15_16_480'], 46)
+        self.assertTrue(cadence['phase_continuity_identical'])
+        self.assertEqual(
+            {chunk: item['first_packet_call']
+             for chunk, item in cadence['chunks'].items()},
+            {'48': 11, '100': 6, '480': 2, '512': 1})
+        for item in cadence['chunks'].values():
+            self.assertTrue(item['all_64_bytes'])
+            self.assertEqual(item['payload_bytes'], 46 * 64)
+
+        cpu = data['cpu']
+        self.assertGreater(cpu['chunk_480']['p95_ms'], 0.0)
+        self.assertGreater(cpu['chunk_480']['p99_ms'], 0.0)
+        self.assertGreaterEqual(cpu['chunk_480']['max_ms'],
+                                cpu['chunk_480']['p95_ms'])
+        self.assertGreater(cpu['chunk_48']['p95_ms'], 0.0)
+        self.assertEqual(cpu['chunk_480']['budget_hard_max_ms'], 2.0)
+
+        # Deterministic fields repeat identically; only cpu timing may vary.
+        again = baseline.measure_downsample_quality(duration_s=0.12)
+        for key in ('input_rate_hz', 'output_rate_hz', 'decimation_ratio',
+                    'payload_bytes', 'output_frames_per_packet',
+                    'input_frames_per_packet', 'fir', 'config', 'responses',
+                    'legacy_responses', 'thd_noise_dc_100hz',
+                    'low_level_100hz', 'zero_input', 'cadence', 'info'):
+            self.assertEqual(data[key], again[key], msg=key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'downsample_quality.json')
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = baseline.main(
+                    ['--section', 'downsample-quality', '--json', out])
+            self.assertEqual(rc, 0)
+            with open(out, encoding='utf-8') as fh:
+                cli_data = json.load(fh)
+            self.assertIn('downsample_quality', cli_data)
+            self.assertIn('meta', cli_data)
+            self.assertNotIn('downsample', cli_data)
+            text = buf.getvalue()
+            self.assertIn('[downsample_quality]', text)
+            self.assertIn('checksum=', text)
+            self.assertIn('phase_identical=True', text)
+
+        # The legacy downsample measurement remains a separate section with
+        # its original field shape/values.
+        legacy = baseline.measure_downsample(duration_s=0.12)
+        self.assertEqual(
+            set(legacy),
+            {'input_rate_hz', 'reservoir_rate_hz', 'output_rate_hz',
+             'payload_bytes', 'output_frames_per_packet',
+             'reservoir_block_samples', 'tone_amplitude_s16', 'responses',
+             'low_level_100hz'})
+        self.assertEqual(legacy['reservoir_rate_hz'], 45000)
+        self.assertEqual(legacy['responses']['100']['relative_to_100hz_db'],
+                         0.0)
+        self.assertNotIn('relative_to_100hz_db', legacy)
+
     def test_stream_section_deterministic_metrics_and_opus_version(self):
         data = baseline.measure_stream()
         self.assertEqual(data['mode_transitions'],

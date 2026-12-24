@@ -6,6 +6,7 @@ Deterministic host-side measurements (no controller/audio server required):
 * dsp:        HapticEngine per-block processing time and output band energy
 * mixer:      event -> HapticMixer response and processing statistics
 * downsample: current 48k -> 3k S8 Bluetooth haptics frequency response / THD
+* downsample-quality: opt-in 512-tap FIR 48k -> 3k quality downsampler metrics
 * stream:     deterministic BT 0x36/0x32 stream mode/sequence/queue scenario
 * latency:    documented buffer/queue model (not an end-to-end hardware test)
 
@@ -16,6 +17,7 @@ Run with the project venv (requires numpy/scipy), for example:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -31,7 +33,7 @@ if str(ROOT) not in sys.path:
 
 import numpy as np  # noqa: E402
 
-from ds5 import __version__, hidproto  # noqa: E402
+from ds5 import __version__, bt_haptic_fir, hidproto  # noqa: E402
 from ds5.audio import AUDIO_LATENCY_MS, AUDIO_PROCESS_TIME_MS  # noqa: E402
 from ds5.bridge import BridgeBackend  # noqa: E402
 from ds5.btstream import STREAM_PERIOD, BtStreamPipeline  # noqa: E402
@@ -42,6 +44,7 @@ from ds5.btcodec import (  # noqa: E402
     HAPTIC_RATE,
     INPUT_RATE,
     HapticDownsampler,
+    QualityHapticDownsampler,
     opus_version,
 )
 from ds5.dsp import HOP, RATE, HapticEngine  # noqa: E402
@@ -278,6 +281,358 @@ def measure_downsample(duration_s=0.35):
         'tone_amplitude_s16': 12000.0,
         'responses': responses,
         'low_level_100hz': low_level,
+    }
+
+
+def _quality_tone(freq, amplitude=12000.0, duration_s=0.35, skip_frames=64):
+    """Measure one tone through QualityHapticDownsampler (steady-state).
+
+    The causal 512-tap FIR has a 255.5-sample group delay/fill transient, so
+    analysis skips up to 64 output frames (about two 10.67 ms packets) before
+    fitting THD/noise/DC.  Legacy ``_downsample_tone`` remains untouched.
+    """
+    down = QualityHapticDownsampler()
+    total = int(round(RATE * duration_s))
+    payloads = []
+    t = 0
+    while t < total:
+        n = min(HOP, total - t)
+        tt = (np.arange(n) + t) / RATE
+        wave = np.rint(amplitude * np.sin(2 * np.pi * freq * tt)).astype(np.int16)
+        payloads.extend(down.feed(wave, wave.copy()))
+        t += n
+    if not payloads:
+        return None
+    raw = b''.join(payloads)
+    frames = np.frombuffer(raw, dtype=np.int8).reshape(-1, 2)
+    skip = min(int(skip_frames), max(0, len(frames) // 4))
+    left = frames[skip:, 0].astype(np.float64)
+    fit = _fit_tone(left, HAPTIC_RATE, freq)
+    ideal_rms = (amplitude / math.sqrt(2.0)) / 256.0
+    out_rms = _rms(left)
+    gain_db = (20.0 * math.log10(out_rms / ideal_rms)
+               if ideal_rms > 0 and out_rms > 0 else None)
+    residual = fit['residual_rms'] if fit else None
+    return {
+        'frequency_hz': freq,
+        'input_amplitude_s16': amplitude,
+        'packets': len(payloads),
+        'payload_bytes': len(payloads) * HAPTIC_PAYLOAD_BYTES,
+        'analysis_skip_frames': skip,
+        'output_rms_s8': round(out_rms, 4),
+        'ideal_rms_s8': round(ideal_rms, 4),
+        'gain_db': round(gain_db, 3) if gain_db is not None else None,
+        'thd_db': round(fit['thd_db'], 3)
+        if fit and fit['thd_db'] is not None else None,
+        'dc_offset_lsb': round(fit['mean'], 4) if fit else None,
+        'residual_rms_lsb': round(residual, 4) if residual is not None else None,
+        'noise_floor_rms_lsb': round(residual, 4)
+        if residual is not None else None,
+        'peak_abs_s8': int(np.max(np.abs(frames[skip:])))
+        if frames[skip:].size else 0,
+    }
+
+
+def _fir_quality_fields():
+    coeffs = bt_haptic_fir.coefficients_q23()
+    pass_freqs = np.linspace(0.0, 1000.0, 1001)
+    pass_db = bt_haptic_fir.frequency_response_db(pass_freqs, coeffs)
+    pass_ripple = float(np.max(pass_db) - np.min(pass_db))
+    rel100 = float(np.max(np.abs(pass_db - pass_db[100])))
+    stop_freqs = np.linspace(1400.0, INPUT_RATE / 2.0, 2001)
+    stop_db = bt_haptic_fir.frequency_response_db(stop_freqs, coeffs)
+    stop_max = float(np.max(stop_db))
+    return {
+        'taps': bt_haptic_fir.FIR_TAPS,
+        'phases': bt_haptic_fir.PHASE_COUNT,
+        'phase_count': bt_haptic_fir.PHASE_COUNT,
+        'taps_per_phase': bt_haptic_fir.TAPS_PER_PHASE,
+        'kaiser_beta': bt_haptic_fir.KAISER_BETA,
+        'cutoff_hz': bt_haptic_fir.CUTOFF_HZ,
+        'linear_phase': bool(np.array_equal(coeffs, coeffs[::-1])),
+        'group_delay_samples': bt_haptic_fir.GROUP_DELAY_SAMPLES,
+        'group_delay_ms': bt_haptic_fir.GROUP_DELAY_MS,
+        'group_delay_exact_ms': round(
+            bt_haptic_fir.GROUP_DELAY_SAMPLES / INPUT_RATE * 1000.0, 6),
+        'coefficient_format': 'Q1.23 int32',
+        'coefficient_bits': bt_haptic_fir.COEFF_BITS,
+        'coefficient_scale': bt_haptic_fir.COEFF_SCALE,
+        'coefficient_checksum_sha256': bt_haptic_fir.COEFF_CHECKSUM_SHA256,
+        'accumulator': 'int64',
+        'quantization_shift_bits': bt_haptic_fir.COEFF_BITS + 8,
+        'quantization_divisor': 1 << (bt_haptic_fir.COEFF_BITS + 8),
+        'rounding': 'round_half_away_from_zero',
+        'clamp': [-128, 127],
+        'passband_ripple_db': round(pass_ripple, 6),
+        'passband_max_relative_100hz_db': round(rel100, 6),
+        'stopband_start_hz': 1400,
+        'stopband_attenuation_db': round(-stop_max, 6),
+    }
+
+
+def _quality_zero_input():
+    zeros = np.zeros(HOP, dtype=np.int16)
+    down = QualityHapticDownsampler()
+    payloads = []
+    for _ in range(10):
+        payloads.extend(down.feed(zeros, zeros))
+    all_zero = bool(payloads) and all(p == bytes(64) for p in payloads)
+    dither_down = QualityHapticDownsampler(dither='tpdf')
+    block = np.zeros(512, dtype=np.int16)
+    dither_payloads = dither_down.feed(block, block)
+    nonzero_bytes = (sum(1 for b in dither_payloads[0] if b != 0)
+                     if dither_payloads else 0)
+    return {
+        'frames': 10 * HOP,
+        'payloads': len(payloads),
+        'payload_bytes': sum(len(p) for p in payloads),
+        'all_zero': all_zero,
+        'dither': 'none',
+        'noise_shaping': 'none',
+        'dither_tpdf_zero_input_all_zero': bool(nonzero_bytes == 0),
+        'dither_tpdf_zero_input_nonzero_bytes': int(nonzero_bytes),
+        'note': ('zero input is strictly all-zero only with dither and '
+                 'noise_shaping both none; tpdf dither does not guarantee '
+                 'zero output for zero input'),
+    }
+
+
+def _quality_cadence(total_frames=24000):
+    t = np.arange(int(total_frames), dtype=np.float64)
+    left = np.rint(
+        8000.0 * np.sin(2 * np.pi * 440.0 * t / RATE)
+        + 3000.0 * np.sin(2 * np.pi * 660.0 * t / RATE)
+    ).astype(np.int16)
+    right = np.rint(
+        7000.0 * np.sin(2 * np.pi * 330.0 * t / RATE + 0.3)
+        + 2500.0 * np.sin(2 * np.pi * 880.0 * t / RATE)
+    ).astype(np.int16)
+    chunks = {}
+    hashes = {}
+    for chunk_size in (48, 100, 480, 512):
+        down = QualityHapticDownsampler()
+        payloads = []
+        first_call = None
+        calls = 0
+        for start in range(0, total_frames, chunk_size):
+            out = down.feed(left[start:start + chunk_size],
+                            right[start:start + chunk_size])
+            calls += 1
+            if out and first_call is None:
+                first_call = calls
+            payloads.extend(out)
+        raw = b''.join(payloads)
+        digest = hashlib.sha256(raw).hexdigest()
+        hashes[chunk_size] = digest
+        chunks[str(chunk_size)] = {
+            'calls': calls,
+            'packets': len(payloads),
+            'payload_bytes': len(raw),
+            'first_packet_call': first_call,
+            'all_64_bytes': all(len(p) == 64 for p in payloads),
+            'combined_sha256': digest,
+        }
+    expected = total_frames // 512
+    old_formula = (total_frames * 15 // 16) // 480
+    return {
+        'total_frames': int(total_frames),
+        'expected_packets': expected,
+        'old_formula_floor_n_15_16_480': old_formula,
+        'chunks': chunks,
+        'phase_continuity_identical': len(set(hashes.values())) == 1,
+    }
+
+
+def _quality_cpu(total_frames=48000):
+    rng = np.random.default_rng(20261224)
+    left = rng.integers(-32768, 32768, size=total_frames, dtype=np.int16)
+    right = rng.integers(-32768, 32768, size=total_frames, dtype=np.int16)
+    result = {}
+    for chunk_size in (480, 48):
+        down = QualityHapticDownsampler()
+        times_ms = []
+        packets = 0
+        for start in range(0, total_frames, chunk_size):
+            t0 = time.perf_counter()
+            out = down.feed(left[start:start + chunk_size],
+                            right[start:start + chunk_size])
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+            packets += len(out)
+        result[f'chunk_{chunk_size}'] = {
+            'calls': len(times_ms),
+            'packets': packets,
+            'p50_ms': _percentile(times_ms, 0.5),
+            'p95_ms': _percentile(times_ms, 0.95),
+            'p99_ms': _percentile(times_ms, 0.99),
+            'max_ms': round(max(times_ms), 4) if times_ms else None,
+        }
+    result['chunk_480'].update({
+        'budget_p95_ms': 0.5,
+        'budget_p99_ms': 1.0,
+        'budget_hard_max_ms': 2.0,
+    })
+    result['chunk_48'].update({'budget_p95_ms': 0.15})
+    result['note'] = ('wall-clock timings are informational/non-deterministic; '
+                      'packet cadence is deterministic under cadence')
+    return result
+
+
+def measure_downsample_quality(duration_s=0.35):
+    """Deterministic quality-downsampler metrics plus noisy CPU timings.
+
+    The legacy ``downsample`` section/algorithm is untouched; this section
+    measures the opt-in ``QualityHapticDownsampler`` (ADR-0015 section 1) and
+    records comparisons against the legacy implementation.
+    """
+    freqs = (50, 100, 200, 340, 500, 800, 1000, 1400, 2000)
+    fir_fields = _fir_quality_fields()
+    quality = {}
+    legacy = {}
+    for freq in freqs:
+        key = str(freq)
+        quality[key] = _quality_tone(freq, duration_s=duration_s)
+        legacy[key] = _downsample_tone(freq, duration_s=duration_s)
+        if quality[key] is None:
+            quality[key] = {
+                'frequency_hz': freq,
+                'input_amplitude_s16': 12000.0,
+                'packets': 0,
+                'payload_bytes': 0,
+                'analysis_skip_frames': 0,
+                'output_rms_s8': 0.0,
+                'ideal_rms_s8': 0.0,
+                'gain_db': None,
+                'thd_db': None,
+                'dc_offset_lsb': None,
+                'residual_rms_lsb': None,
+                'noise_floor_rms_lsb': None,
+                'peak_abs_s8': 0,
+            }
+    fir_db = bt_haptic_fir.frequency_response_db(
+        np.array(freqs, dtype=np.float64))
+    fir_ref = float(fir_db[freqs.index(100)])
+    q_base_gain = quality['100'].get('gain_db')
+    l_base_gain = (legacy.get('100') or {}).get('gain_db')
+    for index, freq in enumerate(freqs):
+        key = str(freq)
+        item = quality[key]
+        leg = legacy.get(key) or {}
+        item['fir_response_db'] = round(float(fir_db[index]), 3)
+        item['relative_to_100hz_db'] = round(
+            float(fir_db[index]) - fir_ref, 3)
+        q_gain = item.get('gain_db')
+        item['tone_relative_to_100hz_db'] = (
+            round(q_gain - q_base_gain, 3)
+            if q_gain is not None and q_base_gain is not None else None
+        )
+        leg_gain = leg.get('gain_db')
+        leg_rel = (
+            round(leg_gain - l_base_gain, 3)
+            if leg_gain is not None and l_base_gain is not None else None
+        )
+        item['legacy_gain_db'] = leg_gain
+        item['legacy_relative_to_100hz_db'] = leg_rel
+        if isinstance(leg, dict):
+            leg['relative_to_100hz_db'] = leg_rel
+        item['legacy_thd_db'] = leg.get('thd_db')
+        item['legacy_dc_offset_lsb'] = leg.get('dc_offset_lsb')
+        item['legacy_residual_rms_lsb'] = leg.get('residual_rms_lsb')
+        item['tone_gain_delta_vs_legacy_db'] = (
+            round(q_gain - leg_gain, 3)
+            if q_gain is not None and leg_gain is not None else None
+        )
+        q_thd = item.get('thd_db')
+        leg_thd = leg.get('thd_db')
+        item['thd_delta_vs_legacy_db'] = (
+            round(q_thd - leg_thd, 3)
+            if q_thd is not None and leg_thd is not None else None
+        )
+
+    low_level = {}
+    for amplitude in (64, 128, 256, 512, 1024):
+        key = str(amplitude)
+        item = _quality_tone(100, amplitude=amplitude, duration_s=duration_s)
+        leg = _downsample_tone(100, amplitude=amplitude, duration_s=duration_s)
+        if item is not None:
+            item['legacy_gain_db'] = leg['gain_db'] if leg else None
+            item['legacy_output_rms_s8'] = (
+                leg['output_rms_s8'] if leg else None)
+            item['legacy_thd_db'] = leg['thd_db'] if leg else None
+            item['legacy_residual_rms_lsb'] = (
+                leg['residual_rms_lsb'] if leg else None)
+            q_gain = item.get('gain_db')
+            leg_gain = leg['gain_db'] if leg else None
+            item['gain_error_db'] = (
+                round(abs(q_gain), 3) if q_gain is not None else None)
+            item['legacy_gain_error_db'] = (
+                round(abs(leg_gain), 3) if leg_gain is not None else None)
+        low_level[key] = item
+
+    q100 = quality['100']
+    l100 = legacy.get('100') or {}
+    q_thd = q100.get('thd_db')
+    l_thd = l100.get('thd_db')
+    q_residual = q100.get('residual_rms_lsb')
+    l_residual = l100.get('residual_rms_lsb')
+    residual_worse = (
+        q_residual is not None and l_residual is not None
+        and q_residual > l_residual
+    )
+    thd_summary = {
+        'quality_thd_db': q_thd,
+        'legacy_thd_db': l_thd,
+        'thd_improvement_db': (
+            round(l_thd - q_thd, 3)
+            if q_thd is not None and l_thd is not None else None),
+        'quality_residual_rms_lsb': q_residual,
+        'legacy_residual_rms_lsb': l_residual,
+        'quality_noise_floor_rms_lsb': q100.get('noise_floor_rms_lsb'),
+        'legacy_noise_floor_rms_lsb': l_residual,
+        'quality_dc_offset_lsb': q100.get('dc_offset_lsb'),
+        'legacy_dc_offset_lsb': l100.get('dc_offset_lsb'),
+        'residual_delta_vs_legacy_lsb': (
+            round(q_residual - l_residual, 4)
+            if q_residual is not None and l_residual is not None else None),
+        'residual_worse_than_legacy': residual_worse,
+        'noise_note': (
+            'Current fixed-spec behavior (round-half-away, dither/NS off): '
+            'THD improves vs legacy, but broadband residual/noise-floor RMS '
+            'is higher than legacy truncation at 100 Hz and low levels; do '
+            'not claim noise-floor improvement'
+        ),
+    }
+
+    return {
+        'input_rate_hz': INPUT_RATE,
+        'output_rate_hz': HAPTIC_RATE,
+        'decimation_ratio': 16,
+        'payload_bytes': HAPTIC_PAYLOAD_BYTES,
+        'output_frames_per_packet': HAPTIC_OUTPUT_FRAMES,
+        'input_frames_per_packet': 512,
+        'fir': fir_fields,
+        'config': {
+            'downsampler': 'quality',
+            'dither': 'none',
+            'noise_shaping': 'none',
+            'dither_seed': hex(QualityHapticDownsampler.DEFAULT_DITHER_SEED),
+            'dither_seed_value': QualityHapticDownsampler.DEFAULT_DITHER_SEED,
+            'dither_enabled_default': False,
+            'noise_shaping_enabled_default': False,
+            'output_format': 'S8 stereo interleaved 64B lane0/lane1',
+        },
+        'responses': quality,
+        'legacy_responses': legacy,
+        'thd_noise_dc_100hz': thd_summary,
+        'low_level_100hz': low_level,
+        'zero_input': _quality_zero_input(),
+        'cadence': _quality_cadence(),
+        'cpu': _quality_cpu(),
+        'info': {
+            'note': ('quality section deterministic fields exclude cpu '
+                     'wall-clock timings; legacy downsample section values '
+                     'are unchanged'),
+            'duration_s': float(duration_s),
+        },
     }
 
 
@@ -735,6 +1090,8 @@ def collect(section='all'):
         result['mixer'] = measure_mixer()
     if section in ('all', 'downsample'):
         result['downsample'] = measure_downsample()
+    if section in ('all', 'downsample-quality'):
+        result['downsample_quality'] = measure_downsample_quality()
     if section in ('all', 'stream'):
         result['stream'] = measure_stream()
     if section in ('all', 'latency'):
@@ -781,6 +1138,59 @@ def _format_text(data):
                 lines.append(
                     f"  low-level amp={amp} output_rms={item['output_rms_s8']} "
                     f"ideal_rms={item['ideal_rms_s8']} gain={item['gain_db']}dB")
+    if 'downsample_quality' in data:
+        dq = data['downsample_quality']
+        fir = dq['fir']
+        lines.append(
+            f"[downsample_quality] {dq['input_rate_hz']}->"
+            f"{dq['output_rate_hz']}Hz {dq['payload_bytes']}B/"
+            f"{dq['output_frames_per_packet']}frames "
+            f"ratio=1:{dq['decimation_ratio']}")
+        lines.append(
+            f"  FIR taps={fir['taps']} phases={fir['phases']}x"
+            f"{fir['taps_per_phase']} beta={fir['kaiser_beta']} "
+            f"cutoff={fir['cutoff_hz']}Hz "
+            f"group_delay={fir['group_delay_samples']}samples/"
+            f"{fir['group_delay_ms']}ms "
+            f"checksum={fir['coefficient_checksum_sha256']}")
+        lines.append(
+            f"  passband_ripple={fir['passband_ripple_db']}dB "
+            f"rel100={fir['passband_max_relative_100hz_db']}dB "
+            f"stopband_attenuation={fir['stopband_attenuation_db']}dB "
+            f"dither={dq['config']['dither']} "
+            f"noise_shaping={dq['config']['noise_shaping']}")
+        for freq, item in dq['responses'].items():
+            lines.append(
+                f"  {freq:>4}Hz fir_rel100={item['relative_to_100hz_db']}dB "
+                f"tone_gain={item['gain_db']}dB "
+                f"thd={item['thd_db']}dB "
+                f"legacy_gain={item['legacy_gain_db']}dB "
+                f"legacy_thd={item['legacy_thd_db']}dB")
+        thd = dq['thd_noise_dc_100hz']
+        lines.append(
+            f"  thd100 quality={thd['quality_thd_db']}dB "
+            f"legacy={thd['legacy_thd_db']}dB "
+            f"improvement={thd['thd_improvement_db']}dB "
+            f"dc={thd['quality_dc_offset_lsb']}lsb "
+            f"noise={thd['quality_noise_floor_rms_lsb']}lsb")
+        zero = dq['zero_input']
+        lines.append(
+            f"  zero_input all_zero={zero['all_zero']} "
+            f"payloads={zero['payloads']} "
+            f"tpdf_nonzero_bytes={zero['dither_tpdf_zero_input_nonzero_bytes']}")
+        cad = dq['cadence']
+        lines.append(
+            f"  cadence packets={cad['expected_packets']} "
+            f"old_formula={cad['old_formula_floor_n_15_16_480']} "
+            f"phase_identical={cad['phase_continuity_identical']} "
+            f"first_calls="
+            f"{[cad['chunks'][k]['first_packet_call'] for k in cad['chunks']]}")
+        cpu = dq['cpu']
+        lines.append(
+            f"  cpu chunk480 p95={cpu['chunk_480']['p95_ms']}ms "
+            f"p99={cpu['chunk_480']['p99_ms']}ms "
+            f"max={cpu['chunk_480']['max_ms']}ms | "
+            f"chunk48 p95={cpu['chunk_48']['p95_ms']}ms")
     if 'stream' in data:
         st = data['stream']
         sizes = [r['size'] for r in st['reports']]
@@ -822,7 +1232,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description='Offline baseline measurements for DS5Hub Linux foundation work')
     parser.add_argument('--section', choices=('all', 'dsp', 'mixer',
-                                              'downsample', 'stream',
+                                              'downsample',
+                                              'downsample-quality', 'stream',
                                               'latency', 'timeline'),
                         default='all')
     parser.add_argument('--json', metavar='PATH', default=None,
