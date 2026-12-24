@@ -253,3 +253,42 @@ Wave5（0.4.0）才做最终状态评审。
 - `docs/adr/0003-output-arbitration.md`、`docs/adr/0006-runtime-status-projection.md`、
   `docs/adr/0018-actuator-response-calibration.md`
 - `docs/roadmap-issues.md`（P2-10 与全局验收口径）
+
+## 实现状态（0.3.11，Stage A 离线完成）
+
+- **设备身份（`ds5/device_identity.py`，仅标准库）**：`IdentityStore` 32 字节
+  盐，目录 `0700`/文件 `0600`，损坏盐重命名 `.corrupt` 隔离后新建；加盐
+  HMAC-SHA256 生成固定 32 hex `device_key`；USB serial/sysfs `uniq`、BT MAC 与虚拟桥接映射
+  规范化；原始 serial/uniq/MAC 不进入文件名、JSON、日志、异常文本或
+  RuntimeStatus；`FirmwareSnapshot` 带 `source → usable_for_profile`/指纹映射
+  （仅 live 来源可用）；不可变 `DeviceIdentity`/`BridgeIdentity`（不含原始标识）。
+- **能力表（`ds5/capabilities.py`，仅标准库）**：DualSense `0x0CE6`/Edge
+  `0x0DF2` × `usb_wired`/`bt_hid`/`bt_bridge_virtual_usb`/`unknown` 能力表，
+  启用时固定键集合，未知型号/链路显式降级 `unknown`；导入不引入
+  engine/bridge/audio/UI。
+- **只读发布（`ds5/runtime_status.py`）**：新增可选
+  `RuntimeSources.capabilities`，开启 `device_capabilities_enabled` 时在
+  `/overview`、`/debug` 增加条件 `capabilities` 字段；默认关闭时六视图与
+  `SCHEMA_VERSION=1` 不变；provider 只读已发布不可变快照，无 I/O、无锁、
+  不阻塞音频线程；`from_engine_like()` 兼容无 capabilities 的 fake。
+- **Bridge 固件/身份（`ds5/bridge.py`）**：`BridgeBackend` 区分 0x20 的
+  `usb_live_0x20`/`bridge_live_0x20`/`bridge_local_0x20`/`static_cache`/
+  `synthetic`/`unknown` 来源；静态缓存/合成零数据不产生可用指纹，live 短/坏
+  数据降级 `unknown`，关闭/停止时清理快照与 `_local_features`；
+  `identity_snapshot()`/`firmware_snapshot()` 不含原始标识，`Bridge` 委托
+  backend，`Bridge.observe()` 9 键不变。
+- **Engine 生命周期（`ds5/engine.py`）**：控制线程发布不可变能力快照；USB
+  直连仅对非虚拟 `PadLink` 做一次 0x20 live 读取，虚拟 USB 只读活跃 Bridge
+  快照（零物理 feature 调用）；断连清理快照；开关关闭不新增 RuntimeStatus
+  key；`haptic_compensation_enabled=True` 时可独立生成身份（不依赖
+  capabilities 开关）；隐私测试断言原始标识不泄露。
+- **测试**：新增 `tests/test_device_identity.py`、
+  `tests/test_device_capabilities.py`、
+  `tests/test_bridge_firmware_identity.py`、`tests/test_wave2_integration.py`
+  （13 项）；追加 `tests/test_engine.py`、`tests/test_runtime_status.py` 等；
+  全量 unittest **1763 tests OK（skipped=4）**，默认关闭路径/旧六视图/旧键
+  无回归。
+- **范围与 pending**：Stage A（身份/能力表/固件快照/条件 RuntimeStatus 发布）
+  离线完成；**Stage B/C 仍延期 v0.5.x**，0.4.0 不提供多手柄同时运行；双真实
+  控制器（USB/BT 混合）、真实 0x20 固件读取/断连重连/指纹变化仍为 hardware
+  pending；本 ADR 状态保持 Proposed，原验收 checkbox 保持 `[ ]`。

@@ -186,23 +186,26 @@
 #### v0.4.0 状态
 
 - **离线部分（0.4.0 目标）**：
-  - 协议/时间线（ADR-0016）：`Event.due_sample=None` 尾部字段、旧 pickle 回落、
-    wire 校验顺序 `event→variant→intensity→pan→seq→due_sample` 且
-    `due_sample:null` 接受；hello/welcome 可选 capabilities、old-server 检测、
-    scheduler off 拒绝 due 不消耗 token；`schedule()` 冲突规则；`HapticMixer`
-    四阶段块顺序（同批 `due<=start` 按 drain 顺序立即应用、未来 due 提交
-    timeline、二次 `take_due`、later/new_due 按 `(effective_due, admission_seq)`
-    合并、共享 2 event cap、clear cutoff、容量拒绝计数）；时钟原点四路径；
-    `scheduler_enabled` 条件 status 键；`RuntimeStatus.telemetry()` 拒绝/迟到
-    计数。
-  - 输出所有权/仲裁（ADR-0013）：逐字段所有权矩阵、`ControlSink`
-    （`claim/write/release/release_all/snapshot`）、`control_arbiter_mode=
-    'off'|'observe'|'enforce'`（默认 `off`）；BT `common47` base +
-    `_control_overlay`/`_effective_common47()` 全路径；`observe` 记录 app intent
-    与 host-side differing write（BT）、USB advisory/kernel 不可观测；`enforce`
-    精确归因与只释放自有 claim；默认旧 trigger-off 保留；`LightState`/valid
-    flags/`RELEASE_LEDS`；`ControlTaskScheduler` 20 ms host tick；有界释放重试
-    与快照 schema；无外部 wire。
+  - **P0-04a（0.3.11 已实现，协议/时间线/inbox/能力协商）**：按 ADR-0016 落地
+    `Event.due_sample=None` 尾部字段、旧 pickle 回落、wire 校验顺序
+    `event→variant→intensity→pan→seq→due_sample` 且 `due_sample:null` 接受；
+    hello/welcome 可选 capabilities、old-server 检测、scheduler off 拒绝 due
+    不消耗 token；`schedule()` 冲突规则；`HapticMixer` 四阶段块顺序（同批
+    `due<=start` 按 drain 顺序立即应用、未来 due 提交 timeline、二次 `take_due`、
+    later/new_due 按 `(effective_due, admission_seq)` 合并、共享 2 event cap、
+    clear cutoff、容量拒绝计数）；时钟原点四路径；`scheduler_enabled` 条件
+    status 键；`RuntimeStatus.telemetry()` 拒绝/迟到计数。默认
+    `event_scheduler_enabled=False`，旧形状/旧键保持。
+  - **P0-04b（尚未实现，归 Wave3）**：输出所有权/仲裁（ADR-0013）：逐字段
+    所有权矩阵、`ControlSink`（`claim/write/release/release_all/snapshot`）、
+    `control_arbiter_mode='off'|'observe'|'enforce'`（默认 `off`）；BT
+    `common47` base + `_control_overlay`/`_effective_common47()` 全路径；
+    `observe` 记录 app intent 与 host-side differing write（BT）、USB
+    advisory/kernel 不可观测；`enforce` 精确归因与只释放自有 claim；默认旧
+    trigger-off 保留；`LightState`/valid flags/`RELEASE_LEDS`；
+    `ControlTaskScheduler` 20 ms host tick；有界释放重试与快照 schema；无外部
+    wire。该输出仲裁/`ControlSink`/`observe`/`enforce` 部分在 0.3.11 尚未
+    实现，故 P0-04 仅部分完成。
 - **验收口径修订（v0.4.0）**：原“先旁路观测，再接管事件/DSP 混合，控制字段
   写入需显式启用”落为默认 `off`、`observe`/`enforce` 均 opt-in；0.4.0 默认
   行为仍不抢占内核/游戏控制字段，旧停止 trigger-off 保留；`observe` 对 BT
@@ -472,9 +475,10 @@
 
 #### v0.4.0 状态
 
-- **离线部分（0.4.0 目标，仅 Stage A）**：按 ADR-0012 实现：
-  - `ds5/device_identity.py`：加盐 HMAC-SHA256 身份键（32 hex）、盐目录 0700/
-    文件 0600、损坏 `.corrupt` 新建；USB serial/sysfs `uniq`、BT MAC、虚拟
+- **离线部分（0.4.0 目标，仅 Stage A；0.3.11 离线实现已完成）**：已按
+  ADR-0012 落地身份/能力表/固件快照/条件 RuntimeStatus 发布：
+  - `ds5/device_identity.py`：加盐 HMAC-SHA256 身份键（32 hex）、32 字节盐/
+    目录 0700/文件 0600、损坏 `.corrupt` 新建；USB serial/sysfs `uniq`、BT MAC、虚拟
     桥接映射；原始 serial/MAC 不进入文件名/JSON/日志/RuntimeStatus；
     `BridgeIdentity` 不可变快照（`source/device_key/model/transport/
     link_kind/virtual_busid/virtual_serial_present/firmware_fingerprint`）；

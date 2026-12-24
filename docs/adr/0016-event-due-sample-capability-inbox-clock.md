@@ -245,3 +245,59 @@
   `tests/test_haptic_mixer.py`、`tests/test_event_proto.py`、
   `tests/test_event_server.py`、`tests/test_engine_events.py`、
   `tests/test_sample_clock.py`
+
+## 实现状态（0.3.11，P0-04a）
+
+- **协议/值对象（`ds5/haptic_catalog.py`、`ds5/event_proto.py`）**：
+  `Event` 末尾追加 `due_sample: int | None = None`，位置参数/冻结/哈希/相等
+  语义保持；0.3.8 同模块 5 字段 `Event` pickle 缺少该属性时回落类默认 `None`
+  （0.3.6 旧 `ds5.event_proto` 模块路径仍不保证）。`build_wire_event` 新增
+  `due_sample=MISSING`：缺失或显式 `null` 接受为 `None`，非 `None` 非法值返回
+  精确 `ProtocolError('bad_request', 'due_sample must be an integer in
+  [0, 2**53-1]', fatal=False)`；校验顺序固定为
+  `event → variant → intensity → pan → seq → due_sample`；未知额外键忽略、
+  `build_studio_event`/`Engine.studio_event` 不变。
+- **能力协商（`ds5/event_proto.py`）**：hello 可选 `capabilities:
+  ["due_sample"]`，`parse_hello` 忽略未知键并仅保留字符串项（坏格式按空）；
+  `make_welcome(..., capabilities=None)` 仅非空时添加字段，默认/旧客户端
+  welcome 形状逐字保持、pong 不变；欢迎消息无 capabilities 时按 old-server
+  回退，新客户端不发送 `due_sample`。
+- **EventServer（`ds5/event_server.py`）**：新增 `scheduler_enabled=False/True`
+  参数；仅当启用且客户端在 hello 请求 `due_sample` 时，welcome 才广告
+  `["due_sample"]`；关闭时收到携带 `due_sample` 的事件返回非致命
+  `bad_request / due_sample is not enabled`，不入队、不消耗 token，限流/token
+  语义不变。
+- **HapticMixer（`ds5/haptic_mixer.py`）**：`schedule()` 实现 Event 自身
+  `due_sample` 与显式参数冲突 `ValueError`、同值接受一次、非 Event 仍拒绝；
+  `process()` 实现四阶段块顺序：旧 `take_due` + `at_start` → drain inbox
+  （同批无 due 与 `due <= start` 在命令原位置立即应用、未来 due 提交 Timeline、
+  clear/SessionClosed cutoff 语义保留）→ 第二次 `take_due` → 阶段 1 `later`
+  与阶段 3 `new_due` 按 `(effective_due, admission_seq)` 合并；共享
+  `_EVENTS_PER_BLOCK=2` event cap、容量拒绝计数、late/late_samples、drop 统计
+  与 clear 跳过不计语义。`scheduler_enabled=False` 默认 `status()` 键集合
+  不变；仅 `scheduler_enabled=True` 时新增固定键 `due_scheduler` 子字典
+  （`inbox_due_rejected`/`timeline_rejected_capacity`/`late`/`late_samples`/
+  `dropped`）。
+- **Engine 接线与遥测（`ds5/engine.py`、`ds5/latency_telemetry.py`）**：
+  `_start_event_server` 按 `event_scheduler_enabled`（默认 False）向
+  EventServer/HapticMixer 传入 `scheduler_enabled` 并共享 `SampleClock`；
+  `LatencyTelemetry.record_scheduler` 接入 mixer 迟到/容量拒绝/drop 计数，
+  `RuntimeStatus.telemetry()` 始终提供字段（关闭时计数为 0）。
+- **时钟原点四路径测试**：Engine 启动新建 `SampleClock`；音频输出重开保持
+  位置并丢弃 pending；无音频不推进位置；stop/start 新建原点使旧 `due_sample`
+  失效。
+- **测试**：新增 `tests/test_event_due_protocol.py`、
+  `tests/test_haptic_mixer_due.py`、`tests/test_wave2_integration.py`（13 项）；
+  追加 `tests/test_haptic_catalog.py`、`tests/test_event_proto.py`、
+  `tests/test_event_server.py`、`tests/test_haptic_mixer.py`、
+  `tests/test_runtime_status.py`、`tests/test_engine.py` 等；全量 unittest
+  **1763 tests OK（skipped=4）**，`git diff --check` 通过，默认行为/旧形状/旧键
+  无回归。
+- **默认与兼容**：`event_scheduler_enabled=False` 为默认，不广告 due，旧
+  hello/welcome/事件形状与默认 status 键保持不变；关闭开关即回退。真机并发
+  （事件+系统音频+扬声器+内核 FF/灯效同时运行）、真实 BT 分块/延迟下 due
+  误差与真实设备重连/音频重开行为仍为 hardware pending。
+- **范围**：本版仅完成 P0-04a（协议/时间线/inbox/能力协商/时钟原点）；
+  **P0-04b 输出仲裁/ControlSink/`observe`/`enforce` 尚未实现，归 Wave3**，
+  因此 P0-04 仅部分完成；本 ADR 状态保持 Proposed，原验收 checkbox 保持
+  `[ ]`。

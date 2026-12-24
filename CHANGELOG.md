@@ -2,6 +2,82 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.11] - 2026-12-24
+
+> v0.4.0 Wave2：交付 P0-04a（协议/时间线/inbox/能力协商，opt-in）与 P2-10
+> Stage A（设备身份/能力表/固件快照/只读发布）；**默认 `event_scheduler_enabled=False`、
+> `device_capabilities_enabled=False`，旧形状/旧键/默认行为无回归**。P0-04b
+> 输出仲裁/`ControlSink`/`observe`/`enforce` 尚未实现（Wave3）；真机并发/内核
+> FF/重连与双真实控制器仍 pending，原验收 checkbox 保持 `[ ]`。
+
+### 新增
+
+- P0-04a 协议/调度（ADR-0016）：`Event.due_sample: int | None = None` 追加末尾
+  （位置参数/冻结/哈希/相等保持），0.3.8 同模块 5 字段 pickle 缺少属性时回落类
+  默认 `None`；wire `due_sample` 缺失/显式 `null` 接受，校验顺序
+  `event → variant → intensity → pan → seq → due_sample`，非法值精确返回非致命
+  `bad_request / due_sample must be an integer in [0, 2**53-1]`，未知额外键忽略、
+  studio 路径不变。
+- 能力协商：hello/welcome 可选 `capabilities: ["due_sample"]`，`parse_hello`
+  忽略未知键/仅保留字符串项（坏格式按空），`make_welcome(..., capabilities=None)`
+  不增字段，默认/旧客户端形状逐字保持、pong 不变；old-server 无 capabilities
+  时新客户端回退不发送 due。`EventServer(scheduler_enabled=False/True)` 仅启用且
+  客户端请求时 welcome 广告 `due_sample`；关闭时收到 due 事件返回非致命
+  `bad_request / due_sample is not enabled`，不入队、不消耗 token，限流/token
+  语义不变。
+- `HapticMixer` 调度：`schedule()` 实现 Event.due 与显式参数冲突 `ValueError`、
+  同值接受一次、非 Event 拒绝；四阶段 `process`（旧 `take_due`+at_start →
+  drain inbox 同批 `due<=start` 按 drain 顺序立即应用/未来 due 交 Timeline →
+  二次 `take_due` → later+new_due 按 `(effective_due, admission_seq)` 合并）、
+  clear cutoff、共享 2 event cap、容量拒绝/迟到/drop 统计；默认 status 键集合
+  不变，`scheduler_enabled=True` 时新增固定键 `due_scheduler` 子字典。Engine
+  `_start_event_server` 按 `event_scheduler_enabled` 接线 EventServer/
+  HapticMixer；`LatencyTelemetry.record_scheduler` 接入 mixer 迟到/拒绝/drop
+  计数，`RuntimeStatus.telemetry()` 始终提供字段（关闭为 0）；时钟原点四路径
+  测试（启动新 clock、音频重开保持位置丢 pending、无音频不推进、stop/start 新
+  原点旧 due 失效）。
+- P2-10 Stage A（ADR-0012）：新增仅标准库 `ds5/device_identity.py`
+  （`IdentityStore` 32 字节盐、目录 0700/文件 0600、损坏 `.corrupt` 隔离、
+  加盐 HMAC-SHA256 32 hex `device_key`、规范化、原始标识不泄露；`FirmwareSnapshot`
+  `source → usable_for_profile`/指纹；不可变 `DeviceIdentity`/`BridgeIdentity`）
+  与 `ds5/capabilities.py`（DualSense `0x0CE6`/Edge `0x0DF2` × `usb_wired`/
+  `bt_hid`/`bt_bridge_virtual_usb`/`unknown` 能力表、固定键、unknown 降级）。
+- `ds5/runtime_status.py` 可选 `RuntimeSources.capabilities`（`/overview`、
+  `/debug` 条件字段）；默认关闭旧六视图/`SCHEMA_VERSION=1` 不变，无 I/O/锁，
+  `from_engine_like()` 兼容。`ds5/bridge.py` `BridgeBackend` 区分 0x20
+  live/local/static/synthetic/unknown 来源（静态/合成不产生可用指纹，live
+  短/坏降级 unknown，关闭清理），`identity_snapshot` 无原始标识、Bridge 委托、
+  `observe()` 9 键不变。
+- `ds5/engine.py` 生命周期发布不可变能力快照：USB 仅非虚拟 0x20 一次 live 读取，
+  虚拟 USB 只读 Bridge 快照/零物理 feature 调用；开关关闭不新增 RuntimeStatus
+  key，`haptic_compensation_enabled` 独立生成身份，断连清理，隐私测试。
+- 测试：新增 `tests/test_event_due_protocol.py`、`tests/test_haptic_mixer_due.py`、
+  `tests/test_device_identity.py`、`tests/test_device_capabilities.py`、
+  `tests/test_bridge_firmware_identity.py` 与 `tests/test_wave2_integration.py`
+  （13 项），并追加/覆盖既有 catalog/proto/server/mixer/engine/runtime_status/
+  bridge 测试。
+
+### 变更
+
+- 兼容与默认：`event_scheduler_enabled`/`device_capabilities_enabled` 默认
+  False；旧 hello/welcome/事件形状、默认 `HapticMixer.status()` 键、六视图/
+  `SCHEMA_VERSION=1`、`Bridge.observe()` 9 键与 `RuntimeStatus.telemetry()` 旧
+  字段语义保持；关闭开关即回退。
+- 文档：ADR-0016 追加“实现状态（0.3.11，P0-04a）”、ADR-0012 追加“实现状态
+  （0.3.11，Stage A 离线完成）”、ADR-0010 追加实现注记（状态均保持 Proposed，
+  原 checkbox 保持 `[ ]`）；`docs/roadmap-issues.md` 更新 P0-04/P2-10 的
+  v0.4.0 状态；更新本变更记录与 `VERSION`。
+- 范围：P0-04b 输出仲裁/`ControlSink`/`observe`/`enforce` 尚未实现（Wave3），
+  P0-04 仅部分完成；P2-10 Stage B/C 仍延期 v0.5.x，0.4.0 不提供多手柄同时运行，
+  双真实控制器 pending。
+
+### 构建与测试
+
+- 全量 unittest **1763 tests OK（skipped=4）**；`tests/test_wave2_integration.py`
+  13 项通过（Engine 接线/遥测/时钟原点/能力发布）；默认行为、旧形状与旧键无
+  回归；`git diff --check` 通过。真机并发事件+系统音频+扬声器+内核 FF/灯效、
+  真实 BT 分块 due 误差、真实设备重连/音频重开与双真实控制器仍 pending。
+
 ## [0.3.10] - 2026-12-24
 
 > v0.4.0 Wave1：交付 P0-02 高品质蓝牙降采样（opt-in）与 P0-03 host 侧延迟

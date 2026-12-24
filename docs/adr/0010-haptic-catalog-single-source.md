@@ -318,3 +318,11 @@ P0-04 统一输出调度。
   due_sample is not enabled`，不入队、不消耗 token）；旧服务端无 capabilities
   时新客户端回退不发送 due。本 ADR 的目录/配方/UI 元数据/双 profile 结论与
   wire 旧字段契约保持不变。
+
+## 实现注记（0.3.11）
+
+- 本 ADR 预留的 `Event.due_sample` 扩展点已在 0.3.11 落地：`Event` 末尾追加
+  `due_sample`、0.3.8 同模块旧 pickle 回落、wire 校验顺序
+  `event → variant → intensity → pan → seq → due_sample` 与共享 catalog 构建
+  均已实现，详见 [ADR-0016](0016-event-due-sample-capability-inbox-clock.md)
+  的“实现状态（0.3.11，P0-04a）”；本 ADR 历史结论不变。
