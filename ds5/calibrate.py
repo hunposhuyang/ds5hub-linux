@@ -661,6 +661,13 @@ class FinetuneModel:
         self.values = [int(v) for v in values]
         return list(self.values)
 
+    def set_saved(self, values):
+        """Replace the saved baseline without touching values/undo/redo."""
+        if not validate_finetune(values, self.is_edge):
+            raise CalibrationError('bad-values', 'invalid fine-tune values')
+        self.saved = [int(v) for v in values]
+        return list(self.saved)
+
     def set_value(self, index, value, record=True):
         if not 0 <= index < 12:
             raise IndexError(index)
@@ -909,6 +916,13 @@ class CalibrationSession:
         self._hold = False
 
     # -- availability ------------------------------------------------------
+    @property
+    def saved_baseline(self):
+        """Copy of the last saved fine-tune baseline, or None."""
+        if self._saved_ft_baseline is None:
+            return None
+        return list(self._saved_ft_baseline)
+
     def check_availability(self):
         if self.bus != 'usb':
             raise CalibrationError('bluetooth', '仅支持 USB 有线连接校准')
@@ -956,6 +970,10 @@ class CalibrationSession:
             self.transport.sleep(seconds)
         except Exception:
             time.sleep(seconds)
+
+    def sleep(self, seconds):
+        """Public sleep seam used by workflow workers; delegates to _sleep."""
+        self._sleep(seconds)
 
     def _test_command(self, device, action, length):
         # SET 0x80 [device, action]; poll 0x81 until echo matches.
@@ -1262,20 +1280,26 @@ class CalibrationSession:
 
     # -- fine-tune ---------------------------------------------------------
     @_session_locked
-    def load_finetune(self):
-        if self._info is None:
-            self.preflight()
+    def reload_finetune(self):
+        """Reload fine-tune values under the lock without preflight/model changes."""
         self._require_ready()
         self.ensure_locked()
         ft = self.read_finetune()
         if ft is None:
             raise CalibrationError('clone', '读不到微调数据')
         self._finetune = list(ft)
+        return list(ft)
+
+    @_session_locked
+    def load_finetune(self):
+        if self._info is None:
+            self.preflight()
+        values = self.reload_finetune()
         if self._ft_model is None:
-            self._ft_model = FinetuneModel(ft, is_edge=self.is_edge)
+            self._ft_model = FinetuneModel(values, is_edge=self.is_edge)
             if self._saved_ft_baseline:
                 self._ft_model.saved = list(self._saved_ft_baseline)
-        return list(ft)
+        return list(values)
 
     def make_finetune_model(self, values, saved=None):
         model = FinetuneModel(values, is_edge=self.is_edge)
@@ -1338,7 +1362,7 @@ class CalibrationSession:
 
     # -- save --------------------------------------------------------------
     @_session_locked
-    def save_permanent(self, *, expected_values=None):
+    def save_permanent(self, expected_values=None, *, history_entry=None):
         self._require_ready()
         if not self.battery_ok():
             raise CalibrationError('low-battery',
@@ -1383,7 +1407,39 @@ class CalibrationSession:
             if expected is None or back is None or list(back) != list(expected):
                 raise CalibrationError(
                     'verify-failed', '保存后回读微调值与预期不一致，请重新检查')
-        return {'success': True, 'pending_reboot': pending, 'nvs': nv}
+        # Device persistence succeeded (including pending_reboot): commit the
+        # saved baseline and optional history entry inside the same tx.
+        source = (expected_values if expected_values is not None
+                  else self._finetune)
+        baseline = None
+        if source is not None:
+            baseline = [int(v) for v in source]
+            self._saved_ft_baseline = list(baseline)
+            if self._ft_model is not None:
+                if validate_finetune(baseline, self.is_edge):
+                    self._ft_model.set_saved(baseline)
+                else:
+                    self._ft_model.saved = list(baseline)
+        history_error = None
+        if history_entry is not None and self.history is not None:
+            serial = ''
+            info = self._info if self._info is not None else self._preflight
+            if info is not None:
+                try:
+                    serial = getattr(info, 'serial', '') or ''
+                except Exception:
+                    serial = ''
+            key = history_key(serial) if serial else ''
+            if key:
+                try:
+                    values = (list(baseline) if baseline is not None
+                              else list(history_entry.get('values') or []))
+                    self.history.set_saved_values(key, values)
+                    self.history.add_entry(key, history_entry)
+                except Exception as exc:
+                    history_error = str(exc) or type(exc).__name__
+        return {'success': True, 'pending_reboot': pending, 'nvs': nv,
+                'history_error': history_error}
 
     def _restore_lock_best_effort(self):
         """Re-establish NVS write protection after a failed save."""
@@ -1713,6 +1769,9 @@ class CalibrationHistory:
         if not validate_finetune(values, True) and not validate_finetune(values, False):
             raise ValueError('invalid fine-tune values')
         with self._lock:
+            # Memory is authoritative within this process: update it before
+            # touching disk so a failed write leaves the latest saved values
+            # visible to a subsequent preflight/session (disk may lag/fail).
             container = self._ensure_controller_locked(key)
             container['saved_values'] = [int(v) for v in values]
             self._save_locked()
@@ -1736,6 +1795,8 @@ class CalibrationHistory:
 
     def add_entry(self, key, entry):
         with self._lock:
+            # As with set_saved_values(), memory commits before the disk write:
+            # a failed persist leaves entries/saved_values updated in-process.
             container = self._ensure_controller_locked(key)
             entries = container.setdefault('entries', [])
             if entry.get('id'):

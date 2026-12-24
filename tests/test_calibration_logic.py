@@ -210,6 +210,26 @@ class FinetuneTests(unittest.TestCase):
         self.assertLessEqual(len(trace), 21)
         self.assertFalse(AutoOuterSearch(model, 'left', 0.1, 0.1).active)
 
+    def test_auto_outer_search_max_20_rounds_trajectory(self):
+        model = FinetuneModel([1000] * 12, is_edge=False)
+        search = AutoOuterSearch(model, 'left', 0.9, 0.1)
+        search.lo = 0
+        search.hi = 1 << 20
+        values = list(model.values)
+        candidates = []
+        for _ in range(25):
+            value = search.candidate(values)
+            if value is None:
+                break
+            candidates.append(value)
+            values[search.idx] = int(value)
+            if search.observe(0.0):
+                break
+        self.assertEqual(len(candidates), 20)
+        self.assertFalse(search.active)
+        self.assertEqual(search.iter, 20)
+        self.assertIsNone(search.candidate(values))
+
 
 class HistoryTests(unittest.TestCase):
     def setUp(self):
@@ -300,6 +320,57 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(validate_finetune([True] + [0] * 11, False))
         self.assertEqual(model_max_ft(False), 65535)
         self.assertEqual(model_max_ft(True), 4095)
+
+
+class FinetuneIncrementTests(unittest.TestCase):
+    def test_set_saved_and_set_values_preserve_undo_redo(self):
+        model = FinetuneModel([1000] * 12, is_edge=False)
+        model.adjust(0, 5)
+        self.assertEqual(model.values[0], 1005)
+        self.assertTrue(model.can_undo())
+        # set_saved validates and only updates the saved baseline.
+        model.set_saved([2000] * 12)
+        self.assertEqual(model.saved, [2000] * 12)
+        self.assertEqual(model.values[0], 1005)
+        self.assertTrue(model.can_undo())
+        with self.assertRaises(CalibrationError):
+            model.set_saved([1] * 11)
+        with self.assertRaises(CalibrationError):
+            model.set_saved([70000] + [0] * 11)
+        # Failure rollback with record=False leaves undo/redo stacks intact.
+        model.set_values([3000] * 12, record=True)
+        self.assertTrue(model.can_undo())
+        model.set_values([1005] + [1000] * 11, record=False)
+        self.assertEqual(model.values[0], 1005)
+        self.assertTrue(model.can_undo())
+        self.assertTrue(model.undo())
+        self.assertEqual(model.values[0], 1005)
+        self.assertTrue(model.can_redo())
+        self.assertTrue(model.undo())
+        self.assertEqual(model.values, [1000] * 12)
+
+    def test_history_memory_commits_before_failed_disk_write(self):
+        tmp = tempfile.mkdtemp(prefix='ds5-calib-disk-fail-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, 'history.json')
+        hist = CalibrationHistory(path)
+        key = 'SER1'
+        base = [1000] * 12
+        hist.add_original(key, base, serial=key)
+        import unittest.mock as mock_mod
+        with mock_mod.patch.object(hist, '_save_locked',
+                                   side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                hist.set_saved_values(key, [2222] * 12)
+            self.assertEqual(hist.get_saved_values(key), [2222] * 12)
+            with self.assertRaises(OSError):
+                hist.add_entry(key, {
+                    'id': 'saved-disk-fail', 'ts': 1.0, 'type': 'save',
+                    'values': [3333] * 12, 'saved': True, 'note': '',
+                })
+            entry = hist.get(key)
+            self.assertEqual(hist.get_saved_values(key), [3333] * 12)
+            self.assertEqual(entry['entries'][-1]['id'], 'saved-disk-fail')
 
 
 if __name__ == '__main__':

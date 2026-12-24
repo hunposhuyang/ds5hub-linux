@@ -712,5 +712,246 @@ class HidTransportTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'io-error')
 
 
+class SessionIncrementTests(unittest.TestCase):
+    def setUp(self):
+        self.emu = FakeDualSense()
+        self.factory = SessionFactory(self.emu)
+
+    def tearDown(self):
+        self.factory.close()
+
+    def test_saved_baseline_copy_and_sleep_public(self):
+        session = self.factory.session()
+        self.assertIsNone(session.saved_baseline)
+        session.preflight()
+        baseline = session.saved_baseline
+        self.assertEqual(baseline, self.emu.finetune)
+        baseline[0] = 1234
+        self.assertEqual(session.saved_baseline, self.emu.finetune)
+        self.emu.sleeps.clear()
+        session.sleep(0.25)
+        self.assertEqual(self.emu.sleeps, [0.25])
+        session.sleep(0.1)
+        self.assertEqual(self.emu.sleeps, [0.25, 0.1])
+
+    def test_reload_finetune_trace_and_errors(self):
+        session = self.factory.session()
+        with self.assertRaises(CalibrationError) as ctx:
+            session.reload_finetune()
+        self.assertEqual(ctx.exception.code, 'not-ready')
+        self.assertEqual(self.emu.calls, [])
+
+        session.preflight()
+        self.emu.calls.clear()
+        self.emu.sleeps.clear()
+        values = session.reload_finetune()
+        self.assertEqual(values, self.emu.finetune)
+        self.assertEqual(self.emu.sleeps, [0.1])
+        self.assertEqual(self.emu.calls, [
+            ('set', 0x80, '0303'), ('get', 0x81),
+            ('set', 0x80, '0c02'), ('get', 0x81)])
+        # _finetune updated, _ft_model untouched (still None).
+        self.assertEqual(session._finetune, self.emu.finetune)
+        self.assertIsNone(session._ft_model)
+
+        self.emu.calls.clear()
+        self.emu.fail_finetune_read = True
+        with self.assertRaises(CalibrationError) as ctx:
+            session.reload_finetune()
+        self.assertEqual(ctx.exception.code, 'clone')
+        self.assertEqual(self.emu.calls, [
+            ('set', 0x80, '0303'), ('get', 0x81),
+            ('set', 0x80, '0c02'), ('get', 0x81)])
+        self.assertEqual(self.emu.sleeps, [0.1, 0.1])
+
+    def test_load_finetune_wrapper_trace_model_and_baseline(self):
+        # No info => implicit preflight happens once.
+        session = self.factory.session()
+        values = session.load_finetune()
+        self.assertEqual(values, self.emu.finetune)
+        infos = [c for c in self.emu.calls if c[0] == 'get' and c[1] == 0x20]
+        self.assertEqual(len(infos), 1)
+        model = session._ft_model
+        self.assertIsNotNone(model)
+        self.assertEqual(model.saved, self.emu.finetune)
+
+        # Info present => no new preflight; existing model not modified.
+        session2 = self.factory.session()
+        session2.preflight()
+        existing = FinetuneModel([50] * 12, is_edge=False)
+        existing.saved = [60] * 12
+        session2._ft_model = existing
+        session2._saved_ft_baseline = [777] * 12
+        self.emu.calls.clear()
+        self.emu.sleeps.clear()
+        vals2 = session2.load_finetune()
+        self.assertEqual(vals2, self.emu.finetune)
+        self.assertIs(session2._ft_model, existing)
+        self.assertEqual(existing.saved, [60] * 12)
+        self.assertFalse(any(c[0] == 'get' and c[1] == 0x20
+                             for c in self.emu.calls))
+        self.assertEqual(self.emu.calls, [
+            ('set', 0x80, '0303'), ('get', 0x81),
+            ('set', 0x80, '0c02'), ('get', 0x81)])
+        self.assertEqual(self.emu.sleeps, [0.1])
+
+        # Model created from reload values, baseline copied when truthy.
+        session3 = self.factory.session()
+        session3.preflight()
+        session3._saved_ft_baseline = [888] * 12
+        session3._ft_model = None
+        session3.load_finetune()
+        self.assertEqual(session3._ft_model.saved, [888] * 12)
+
+    def _entry(self, values, *, note=''):
+        return {
+            'id': 'flash-123456', 'ts': 123.456, 'type': 'save',
+            'values': list(values), 'saved': True, 'note': note,
+            'before': {'L': {'drift': 0.01}}, 'after': None,
+        }
+
+    def test_save_permanent_history_entry_and_baseline_ds5(self):
+        session = self.factory.session()
+        info = session.preflight()
+        base = info['finetune']
+        session.load_finetune()
+        expected = [v + 5 for v in base]
+        entry = self._entry(expected)
+        result = session.save_permanent(expected_values=expected,
+                                       history_entry=entry)
+        self.assertTrue(result['success'])
+        self.assertFalse(result['pending_reboot'])
+        self.assertIsNone(result['history_error'])
+        self.assertEqual(session.saved_baseline, expected)
+        self.assertEqual(session._saved_ft_baseline, expected)
+        self.assertEqual(session._ft_model.saved, expected)
+        key = history_key(self.emu.serial)
+        record = self.factory.history.get(key)
+        self.assertEqual(record['saved_values'], expected)
+        self.assertEqual(record['entries'][-1]['id'], 'flash-123456')
+        self.assertEqual(record['entries'][-1]['values'], expected)
+        self.assertTrue(record['entries'][-1]['saved'])
+        self.assertEqual(record['entries'][-1]['type'], 'save')
+
+    def test_save_permanent_pending_reboot_edge_updates_baseline_history(self):
+        import unittest.mock as mock_mod
+        emu = FakeDualSense(is_edge=True, finetune=[4000 + i for i in range(12)])
+        factory = SessionFactory(emu)
+        try:
+            session = factory.session()
+            info = session.preflight()
+            base = info['finetune']
+            expected = [v + 3 for v in base]
+            entry = self._entry(expected, note='Edge 保存后需重启')
+            q = {'status': 'locked', 'locked': True}
+            q2 = {'status': 'unlocked', 'locked': False}
+            q3 = {'status': 'pending_reboot', 'locked': None}
+            with mock_mod.patch.object(
+                    session, 'query_nv_status', side_effect=[q, q2, q3]):
+                result = session.save_permanent(
+                    expected_values=expected, history_entry=entry)
+            self.assertTrue(result['pending_reboot'])
+            self.assertIsNone(result['history_error'])
+            self.assertEqual(session.saved_baseline, expected)
+            key = history_key(emu.serial)
+            self.assertEqual(factory.history.get_saved_values(key), expected)
+            self.assertEqual(
+                factory.history.get(key)['entries'][-1]['note'],
+                'Edge 保存后需重启')
+        finally:
+            factory.close()
+
+    def test_save_permanent_history_error_skipped_without_serial(self):
+        class BrokenHistory:
+            def set_saved_values(self, *_a, **_k):
+                raise OSError('disk full')
+
+            def add_entry(self, *_a, **_k):
+                raise AssertionError('add_entry must be skipped after failure')
+
+        session = self.factory.session()
+        info = session.preflight()
+        expected = [v + 1 for v in info['finetune']]
+        session.history = BrokenHistory()
+        result = session.save_permanent(
+            expected_values=expected,
+            history_entry=self._entry(expected))
+        self.assertTrue(result['success'])
+        self.assertEqual(result['history_error'], 'disk full')
+        self.assertEqual(session.saved_baseline, expected)
+
+        emu = FakeDualSense(serial='')
+        factory = SessionFactory(emu)
+        try:
+            s = factory.session(serial_hint='')
+            info = s.preflight()
+            self.assertEqual(info['serial'], '')
+            expected = [v + 2 for v in info['finetune']]
+            result = s.save_permanent(
+                expected_values=expected,
+                history_entry=self._entry(expected))
+            self.assertIsNone(result['history_error'])
+            self.assertEqual(s.saved_baseline, expected)
+            self.assertEqual(factory.history.controllers(), {})
+        finally:
+            factory.close()
+
+    def test_save_permanent_history_error_empty_message_uses_type_name(self):
+        class EmptyErrorHistory:
+            def set_saved_values(self, *_a, **_k):
+                raise OSError()
+
+            def add_entry(self, *_a, **_k):
+                raise AssertionError('add_entry must be skipped after failure')
+
+        session = self.factory.session()
+        info = session.preflight()
+        expected = [v + 2 for v in info['finetune']]
+        session.history = EmptyErrorHistory()
+        result = session.save_permanent(
+            expected_values=expected,
+            history_entry=self._entry(expected))
+        self.assertTrue(result['success'])
+        self.assertEqual(result['history_error'], 'OSError')
+        self.assertEqual(session.saved_baseline, expected)
+
+    def test_save_failure_does_not_touch_baseline_or_history(self):
+        session = self.factory.session()
+        info = session.preflight()
+        base = info['finetune']
+        session.load_finetune()
+        key = history_key(self.emu.serial)
+        before_entries = list(self.factory.history.get(key)['entries'])
+        self.emu.ignore_writes = True
+        expected = [v + 9 for v in base]
+        with self.assertRaises(CalibrationError) as ctx:
+            session.save_permanent(expected_values=expected,
+                                   history_entry=self._entry(expected))
+        self.assertEqual(ctx.exception.code, 'verify-failed')
+        self.assertEqual(session.saved_baseline, base)
+        self.assertEqual(session._ft_model.saved, base)
+        record = self.factory.history.get(key)
+        self.assertEqual(record['saved_values'], base)
+        self.assertEqual(record['entries'], before_entries)
+
+    def test_undo_temporary_trace_single_range_end(self):
+        session = self.factory.session()
+        session.preflight()
+        session.start_range()
+        self.emu.calls.clear()
+        self.emu.sleeps.clear()
+        self.assertTrue(session.undo_temporary())
+        calib = [c[2] for c in self.emu.calls
+                 if c[0] == 'set' and c[1] == 0x82]
+        self.assertEqual(calib.count('020102'), 1)
+        self.assertEqual(calib, ['020102'])
+        # Reset is sent after range end; verify sleep order/values.
+        test_sets = [c[2] for c in self.emu.calls
+                     if c[0] == 'set' and c[1] == 0x80]
+        self.assertIn('0101', test_sets)
+        self.assertEqual(self.emu.sleeps[0], cal.RESET_SETTLE)
+        self.assertIn(0.1, self.emu.sleeps)
+
+
 if __name__ == '__main__':
     unittest.main()
