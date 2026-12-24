@@ -9,8 +9,41 @@ fallback for systems with no audio server at all.
 from __future__ import annotations
 
 from . import audio as audio_mod
+from . import audio_capture as _audio_capture
+from . import audio_capture  # noqa: F401  (module alias for tests/tools)
 from .audio import AudioError
-from .audio_probe import probe_audio
+from .audio_probe import Capability, probe_audio
+
+
+def open_pulse_monitor_policy(*args, **kwargs):
+    """Delegate to the capture policy helper (patchable seam)."""
+    return _audio_capture.open_pulse_monitor_policy(*args, **kwargs)
+
+
+def open_pure_pipewire_monitor(*args, **kwargs):
+    """Delegate to the capture policy helper (patchable seam)."""
+    return _audio_capture.open_pure_pipewire_monitor(*args, **kwargs)
+
+
+def _pulse_monitor_available(probe):
+    """Whether the probe reports a usable local Pulse monitor path."""
+    try:
+        cap = probe.capability('monitor')
+    except Exception:
+        return False
+    if not getattr(cap, 'ok', False):
+        return False
+    for attr in ('pulse_connected', 'pulse_local', 'pulse_list_ok'):
+        if hasattr(probe, attr) and not bool(getattr(probe, attr)):
+            return False
+    has_tool = getattr(probe, 'has_tool', None)
+    if callable(has_tool):
+        try:
+            if not has_tool('pactl') or not has_tool('parec'):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _pulse_error_is_recoverable(exc):
@@ -83,6 +116,47 @@ class AudioBackend:
 
     def open_monitor(self, sink=None):
         raise AudioError('当前音频后端不支持系统音频监听')
+
+    def monitor_policy_capability(self, policy='legacy'):
+        """Capability for a capture policy without changing legacy ``monitor``."""
+
+        def probe_cap(name):
+            try:
+                cap = self.probe.capability(name)
+            except Exception:
+                cap = None
+            if cap is None:
+                return Capability(False, '未知能力')
+            return cap
+
+        policy = str(policy or 'legacy').strip().lower()
+        if policy in ('legacy', 'pulse'):
+            return probe_cap('monitor')
+        if policy == 'pipewire':
+            return probe_cap('monitor_pipewire')
+        if policy == 'auto':
+            pulse_cap = probe_cap('monitor')
+            pw_cap = probe_cap('monitor_pipewire')
+            if pulse_cap.ok:
+                return pulse_cap
+            if pw_cap.ok:
+                return pw_cap
+            reason = '; '.join(
+                part for part in (
+                    getattr(pulse_cap, 'reason', ''),
+                    getattr(pw_cap, 'reason', '')) if part)
+            return Capability(False, reason or '系统音频监听不可用')
+        return probe_cap('monitor')
+
+    def open_monitor_policy(self, sink=None, *, policy='legacy', tuning=None,
+                            default_sink=''):
+        """Open a monitor tap according to an ADR-0017 capture policy."""
+        policy = str(policy or 'legacy').strip().lower()
+        if policy == 'legacy':
+            return self.open_monitor(sink)
+        # Backends without native monitor support (e.g. direct ALSA) keep
+        # their legacy error for every policy.
+        return self.open_monitor(sink)
 
     def create_virtual_sink(self, name, description=None, channels=2):
         raise AudioError('当前音频后端不支持虚拟麦克风')
@@ -179,6 +253,34 @@ class PulseBackend(AudioBackend):
         tap = audio_mod.MonitorTap(**kwargs)
         tap.start()
         return tap
+
+    def open_monitor_policy(self, sink=None, *, policy='legacy', tuning=None,
+                            default_sink=''):
+        policy = str(policy or 'legacy').strip().lower()
+        if policy == 'legacy':
+            return self.open_monitor(sink)
+        active_tuning = tuning if tuning is not None else self.tuning
+        if policy in ('pulse', 'auto'):
+            pulse_default = default_sink or self.default_sink()
+            if policy == 'pulse':
+                return open_pulse_monitor_policy(
+                    self.probe, sink, active_tuning,
+                    default_sink=pulse_default,
+                    sink_channels_fn=audio_mod.pulse_sink_channels)
+            try:
+                return open_pulse_monitor_policy(
+                    self.probe, sink, active_tuning,
+                    default_sink=pulse_default,
+                    sink_channels_fn=audio_mod.pulse_sink_channels)
+            except Exception:
+                if not self.monitor_policy_capability('pipewire').ok:
+                    raise
+                return open_pure_pipewire_monitor(
+                    self.probe, sink, active_tuning)
+        if policy == 'pipewire':
+            return open_pure_pipewire_monitor(
+                self.probe, sink, active_tuning)
+        return self.open_monitor(sink)
 
     def create_virtual_sink(self, name, description=None, channels=2):
         cap = self.probe.capability('virtual_mic')
@@ -303,6 +405,37 @@ class PipeWireBackend(AudioBackend):
             return PulseBackend(self.probe, self.tuning).open_monitor(sink)
         cap = self.probe.capability('monitor')
         raise AudioError(cap.reason or '纯 PipeWire 原生系统监听暂不支持')
+
+    def open_monitor_policy(self, sink=None, *, policy='legacy', tuning=None,
+                            default_sink=''):
+        policy = str(policy or 'legacy').strip().lower()
+        if policy == 'legacy':
+            return self.open_monitor(sink)
+        active_tuning = tuning if tuning is not None else self.tuning
+        if policy == 'pulse':
+            return open_pulse_monitor_policy(
+                self.probe, sink, active_tuning,
+                default_sink=default_sink or self.default_sink(),
+                sink_channels_fn=audio_mod.pulse_sink_channels)
+        if policy == 'pipewire':
+            return open_pure_pipewire_monitor(
+                self.probe, sink, active_tuning)
+        if policy == 'auto':
+            if _pulse_monitor_available(self.probe):
+                pulse_default = default_sink or self.default_sink()
+                try:
+                    return open_pulse_monitor_policy(
+                        self.probe, sink, active_tuning,
+                        default_sink=pulse_default,
+                        sink_channels_fn=audio_mod.pulse_sink_channels)
+                except Exception:
+                    # PipeWireBackend always has pure PipeWire as the
+                    # alternate capture mode; fall back exactly once.
+                    return open_pure_pipewire_monitor(
+                        self.probe, sink, active_tuning)
+            return open_pure_pipewire_monitor(
+                self.probe, sink, active_tuning)
+        return self.open_monitor(sink)
 
     def create_virtual_sink(self, name, description=None, channels=2):
         cap = self.probe.capability('virtual_mic')

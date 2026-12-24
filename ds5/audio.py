@@ -696,6 +696,201 @@ def resolve_monitor_source(sink=None, source=None):
     return default_sink if default_sink.endswith('.monitor') else default_sink + '.monitor'
 
 
+# ---------------------------------------------------------------------------
+# Pure PipeWire sink/default/layout queries (no pactl/pulse dependency)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PwSinkLayout:
+    """Channel layout advertised by a native PipeWire Audio/Sink node."""
+
+    node_name: str = ''
+    channels: int | None = None
+    channel_map: str | None = None
+    source: str = ''
+
+
+def _valid_pw_node_name(name):
+    if not isinstance(name, str):
+        return False
+    if not name or len(name) > 512 or name.startswith('-'):
+        return False
+    for ch in name:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7f:
+            return False
+    return True
+
+
+def _parse_pw_audio_channels(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        count = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return count if count > 0 else None
+
+
+def _parse_pw_audio_position(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        tokens = [str(part).strip() for part in value]
+    else:
+        text = str(value).strip()
+        if text.startswith('[') and text.endswith(']'):
+            text = text[1:-1]
+        tokens = [part.strip() for part in text.split(',')]
+        if len(tokens) == 1 and ' ' in tokens[0]:
+            tokens = tokens[0].split()
+    tokens = [token.strip().strip('"').strip("'") for token in tokens]
+    tokens = [token for token in tokens if token]
+    if not tokens:
+        return None
+    return ','.join(tokens)
+
+
+def _pw_dump_node_sinks(data):
+    sinks = []
+    if not isinstance(data, list):
+        return sinks
+    for obj in data:
+        if not isinstance(obj, dict):
+            continue
+        if obj.get('type') != 'PipeWire:Interface:Node':
+            continue
+        info = obj.get('info') or {}
+        props = info.get('props') or {}
+        if not isinstance(props, dict):
+            continue
+        if str(props.get('media.class', '')) != 'Audio/Sink':
+            continue
+        name = str(props.get('node.name', '')).strip()
+        if not _valid_pw_node_name(name):
+            continue
+        node_id = obj.get('id')
+        sinks.append({
+            'id': node_id,
+            'node_id': node_id,
+            'object_id': node_id,
+            'name': name,
+            'node_name': name,
+            'description': str(
+                props.get('node.description', '')
+                or props.get('device.description', '')),
+            'channels': _parse_pw_audio_channels(
+                props.get('audio.channels')),
+            'channel_map': _parse_pw_audio_position(
+                props.get('audio.position')),
+        })
+    return sinks
+
+
+def pw_list_sinks(timeout=2.0, env=None):
+    """Return native PipeWire Audio/Sink nodes from ``pw-dump``."""
+    data = _pw_dump_objects(timeout=timeout, env=env)
+    return _pw_dump_node_sinks(data)
+
+
+def _pw_metadata_sink_name(value):
+    if isinstance(value, dict):
+        name = value.get('name')
+        return name.strip() if isinstance(name, str) else ''
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ''
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            name = parsed.get('name')
+            if isinstance(name, str):
+                return name.strip()
+            return ''
+        if isinstance(parsed, str):
+            return parsed.strip()
+        return text
+    return ''
+
+
+def pw_default_sink(env=None):
+    """Default PipeWire sink node name from WirePlumber metadata, or None.
+
+    Parses the real ``pw-dump`` WirePlumber ``default.audio.sink`` metadata
+    whose value is ``{"name": "<node-name>"}`` (JSON string values are also
+    accepted).  Any parse failure or invalid name returns ``None``.
+    """
+    data = _pw_dump_objects(timeout=2.0, env=env)
+    if not isinstance(data, list):
+        return None
+    candidates = []
+    for obj in data:
+        if not isinstance(obj, dict):
+            continue
+        if obj.get('type') != 'PipeWire:Interface:Metadata':
+            continue
+        metadata = obj.get('metadata')
+        if not isinstance(metadata, list):
+            continue
+        meta_props = obj.get('props') or {}
+        meta_name = (str(meta_props.get('metadata.name', ''))
+                     if isinstance(meta_props, dict) else '')
+        for item in metadata:
+            if not isinstance(item, dict):
+                continue
+            if item.get('key') != 'default.audio.sink':
+                continue
+            name = _pw_metadata_sink_name(item.get('value'))
+            if name and _valid_pw_node_name(name):
+                candidates.append((0 if meta_name == 'default' else 1, name))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda entry: entry[0])
+    return candidates[0][1]
+
+
+def pw_sink_node_id(sink_name):
+    """PipeWire node id for a sink node name (delegates to node lookup)."""
+    if not isinstance(sink_name, str) or not sink_name.strip():
+        return None
+    return pw_node_id_by_name(sink_name.strip())
+
+
+def pw_sink_layout(sink_name, env=None):
+    """Channel layout of a native PipeWire Audio/Sink node from ``pw-dump``."""
+    name = str(sink_name or '').strip() if isinstance(sink_name, str) else ''
+    if not name or not _valid_pw_node_name(name):
+        return PwSinkLayout(node_name=name, channels=None,
+                            channel_map=None, source='')
+    data = _pw_dump_objects(timeout=2.0, env=env)
+    if not isinstance(data, list):
+        return PwSinkLayout(node_name=name, channels=None,
+                            channel_map=None, source='')
+    for obj in data:
+        if not isinstance(obj, dict):
+            continue
+        if obj.get('type') != 'PipeWire:Interface:Node':
+            continue
+        info = obj.get('info') or {}
+        props = info.get('props') or {}
+        if not isinstance(props, dict):
+            continue
+        if str(props.get('media.class', '')) != 'Audio/Sink':
+            continue
+        if str(props.get('node.name', '')).strip() != name:
+            continue
+        return PwSinkLayout(
+            node_name=name,
+            channels=_parse_pw_audio_channels(props.get('audio.channels')),
+            channel_map=_parse_pw_audio_position(props.get('audio.position')),
+            source='pw-dump')
+    return PwSinkLayout(node_name=name, channels=None,
+                        channel_map=None, source='')
+
+
 def _looks_like_dualsense(text):
     return _routing.looks_like_dualsense(text)
 
@@ -1436,7 +1631,8 @@ class MonitorTap:
     def __init__(self, sink=None, source=None, rate=48000, channels=2,
                  backend='auto', fallback=True, channel_map=None,
                  latency_ms=AUDIO_LATENCY_MS,
-                 process_time_ms=AUDIO_PROCESS_TIME_MS):
+                 process_time_ms=AUDIO_PROCESS_TIME_MS,
+                 pure_pipewire=False):
         if source and sink:
             raise ValueError('pass either sink or source, not both')
         self.sink = sink
@@ -1444,6 +1640,7 @@ class MonitorTap:
         self.channels = int(channels)
         self.backend = backend
         self.fallback = bool(fallback)
+        self.pure_pipewire = bool(pure_pipewire)
         if isinstance(latency_ms, bool) or not isinstance(latency_ms, int) \
                 or latency_ms <= 0:
             raise ValueError(
@@ -1463,9 +1660,18 @@ class MonitorTap:
         if source:
             self.source = source
         elif sink:
-            self.source = sink if sink.endswith('.monitor') else sink + '.monitor'
+            if self.pure_pipewire:
+                # Pure PipeWire targets are node names, never Pulse-style
+                # monitor source names.
+                self.source = sink
+            else:
+                self.source = (
+                    sink if sink.endswith('.monitor')
+                    else sink + '.monitor')
         else:
             self.source = None
+        self.capture_mode = None
+        self.target = None
         self._proc = None
         self._out_fd = None
         self._buf = bytearray()
@@ -1512,7 +1718,16 @@ class MonitorTap:
             names = [self._PW_CHANNEL_NAMES.get(n.strip(), n.strip())
                      for n in self.channel_map.split(',')]
             cmd.append(f'--channel-map={",".join(names)}')
-        cmd += [f'--latency={self.latency_ms}ms', f'--target={source}', '-']
+        if self.pure_pipewire:
+            # Pure PipeWire monitor capture: target is already a PipeWire
+            # node name and must be captured from the sink node directly.
+            cmd += [
+                f'--latency={self.latency_ms}ms',
+                '-P', 'stream.capture.sink=true',
+                f'--target={source}', '-',
+            ]
+        else:
+            cmd += [f'--latency={self.latency_ms}ms', f'--target={source}', '-']
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0,

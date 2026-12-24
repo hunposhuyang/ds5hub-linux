@@ -488,7 +488,8 @@ class MicBridge:
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
                  enabled=True, rnnoise=False, backend=None, sink_commands=None,
                  routing=None, capture_latency_ms=20,
-                 capture_process_time_ms=10):
+                 capture_process_time_ms=10, capture_policy='legacy',
+                 source_pipewire=None):
         self.source = source
         self.sink_name = sink_name
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
@@ -496,6 +497,11 @@ class MicBridge:
                                   threshold_db=threshold_db, rnnoise=rnnoise)
         self._denoise = self.denoise
         self.capture_backend = capture_backend
+        policy = str(capture_policy or 'legacy').strip().lower()
+        if policy not in ('legacy', 'auto', 'pulse', 'pipewire'):
+            policy = 'legacy'
+        self.capture_policy = policy
+        self.source_pipewire = source_pipewire
         self.capture_latency_ms = _capture_int_option(capture_latency_ms, 20)
         self.capture_process_time_ms = min(
             _capture_int_option(capture_process_time_ms, 10),
@@ -618,7 +624,31 @@ class MicBridge:
         return self._routing.ensure_virtual_sink(
             self._sink_commands, self.sink_name, force=force, wait=False)
 
+    def _capture_pwcat_cmd(self, source):
+        latency_ms = self.capture_latency_ms
+        pw_cmd = [
+            'pw-cat', '--record', '--raw', '--format=f32',
+            f'--rate={RATE}', '--channels=1']
+        if latency_ms != 20:
+            pw_cmd.append(f'--latency={latency_ms}ms')
+        pw_cmd += [f'--target={source}', '-']
+        return pw_cmd
+
+    def _capture_parec_cmd(self, source):
+        latency_ms = self.capture_latency_ms
+        process_time_ms = self.capture_process_time_ms
+        return [
+            'parec', '--raw', '--format=float32le',
+            f'--rate={RATE}', '--channels=1', f'--device={source}',
+            f'--latency-msec={latency_ms}',
+            f'--process-time-msec={process_time_ms}']
+
     def _spawn_capture(self, source, env=None):
+        if self.capture_policy != 'legacy':
+            return self._spawn_capture_policy(source, env=env)
+        return self._spawn_capture_legacy(source, env=env)
+
+    def _spawn_capture_legacy(self, source, env=None):
         mode = self.capture_backend
         backend_obj = self._backend
         if backend_obj is not None and mode == 'auto':
@@ -681,6 +711,90 @@ class MicBridge:
                 proc.stdout.close()
             except Exception:
                 pass
+        raise AudioError(
+            f'MicBridge: cannot capture source {source}: {"; ".join(errors)}')
+
+    def _spawn_capture_policy(self, source, env=None):
+        policy = self.capture_policy
+        backend_name = ''
+        if self._backend is not None:
+            backend_name = str(getattr(self._backend, 'name', '') or '')
+        pw_source = self.source_pipewire or source
+        errors = []
+        proc_env = host_env() if env is None else env
+
+        def _pwcat_candidate(target):
+            if not target:
+                return []
+            if not pw_cat_supports_raw():
+                return []
+            return [('pwcat', self._capture_pwcat_cmd(target))]
+
+        fallback_factory = None
+        if policy == 'pulse':
+            cmds = [('parec', self._capture_parec_cmd(source))]
+        elif policy == 'pipewire':
+            if not pw_cat_supports_raw():
+                raise AudioError(
+                    'MicBridge: pw-cat raw mode is unsupported on this '
+                    'PipeWire version; use capture_backend=parec or auto')
+            if not pw_source:
+                raise AudioError(
+                    f'MicBridge: cannot capture source {source}: '
+                    'no PipeWire source')
+            cmds = [('pwcat', self._capture_pwcat_cmd(pw_source))]
+        elif policy == 'auto':
+            if backend_name == 'pulse' and source:
+                cmds = [('parec', self._capture_parec_cmd(source))]
+
+                def fallback_factory():
+                    return _pwcat_candidate(pw_source)
+            elif backend_name == 'pulse':
+                pw_cmds = _pwcat_candidate(pw_source)
+                cmds = (pw_cmds if pw_cmds
+                        else [('parec', self._capture_parec_cmd(source))])
+            else:
+                pw_cmds = _pwcat_candidate(pw_source)
+                if pw_cmds:
+                    cmds = pw_cmds
+
+                    def fallback_factory():
+                        if not source:
+                            return []
+                        return [('parec', self._capture_parec_cmd(source))]
+                else:
+                    cmds = [('parec', self._capture_parec_cmd(source))]
+        else:
+            cmds = [('parec', self._capture_parec_cmd(source))]
+
+        index = 0
+        fallback_used = False
+        while index < len(cmds):
+            name, cmd = cmds[index]
+            index += 1
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0, env=proc_env)
+            except (FileNotFoundError, OSError) as exc:
+                errors.append(f'{name}: {exc}')
+                proc = None
+            if proc is not None:
+                time.sleep(0.05)
+                rc = proc.poll()
+                if rc is None:
+                    return proc, name
+                errors.append(f'{name} exited rc={rc}')
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if index >= len(cmds) and fallback_factory is not None \
+                    and not fallback_used:
+                fallback_used = True
+                extra = fallback_factory()
+                if extra:
+                    cmds.extend(extra)
         raise AudioError(
             f'MicBridge: cannot capture source {source}: {"; ".join(errors)}')
 

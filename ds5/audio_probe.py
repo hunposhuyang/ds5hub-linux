@@ -328,6 +328,28 @@ def probe_audio(env=None, *, resolve=None, run=None, snd_dir=None):
             reason = '未连接到 PulseAudio/PipeWire-Pulse（纯 ALSA 无系统监听）'
         capabilities['monitor'] = Capability(False, reason)
 
+    # Opt-in pure PipeWire system monitor capture (ADR-0017).  The legacy
+    # ``monitor`` key above stays unchanged; this key is never reported as
+    # working out-of-the-box by envcheck.
+    if (pipewire_connected and pw_cat_raw and tools['pw-cat']
+            and (tools['pw-cli'] or tools['pw-dump'])):
+        capabilities['monitor_pipewire'] = Capability(
+            True, '纯 PipeWire 原生监听（opt-in；真机 4 声道仍待验证）')
+    else:
+        if remote_pipewire:
+            reason = 'PIPEWIRE_REMOTE 指向远程 PipeWire 服务'
+        elif not pipewire_connected:
+            reason = '未连接到 PipeWire 原生服务'
+        elif not tools['pw-cat']:
+            reason = '缺少命令: pw-cat'
+        elif not pw_cat_raw:
+            reason = '缺少支持 --raw/-P 的 pw-cat'
+        elif not (tools['pw-cli'] or tools['pw-dump']):
+            reason = '缺少 pw-cli/pw-dump'
+        else:
+            reason = '纯 PipeWire 原生系统监听不可用'
+        capabilities['monitor_pipewire'] = Capability(False, reason)
+
     # Virtual denoised microphone source.
     if (pulse_connected and pulse_local and pulse_list_ok
             and tools['pactl'] and tools['parec'] and tools['pacat']):
