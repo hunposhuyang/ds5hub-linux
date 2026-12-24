@@ -2,6 +2,31 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.5] - 2026-12-24
+
+### 新增
+
+- 新增 `ds5/calibration_workflow.py`（GTK-free，仅标准库与 `ds5.calibrate`）：`CalibrationWorkflow` 深模块与不可变 `WorkflowSnapshot`/`WorkflowEvent`，拥有 preflight/会话、中心/四步/外圈引导、12 项微调、90 ms 防抖写入与失败回退、自动找外圈（顺序、取消 token、部分成功）、撤销/保存/历史命令、50 ms tick 与输入跟踪范围与关闭/重入 generation；完成结果经队列邮箱 + scheduler wake/tick drain 回到所有者线程，事件队列统一提示。
+- 新增 `ui/calibration_presenter.py`（纯函数 reducer、中文文案、按钮与历史行动态使能）与 `ui/calibration_runtime.py`（`EngineCalibrationHost` 的 `read_input()` 优先 `runtime_status().input()` 且不调用 `debug_snapshot()`，`availability()` 走可用性投影/回退；`GtkCalibrationScheduler` 提供 daemon worker、`GLib.idle_add` 唤醒、`timeout_add` 防抖与 `source_remove` 取消）。
+- 可用性与历史视图只经显式 `refresh_availability()`/`refresh_history()` 读取；`tick()` 注入输入时不访问 host/历史，省略输入时只读取一次输入，`snapshot()`/`history_view()` 不访问 host/历史。
+
+### 变更
+
+- `ds5/calibrate.py`：`CalibrationSession` 新增 `saved_baseline` 副本属性、公开 `sleep()` 与 `reload_finetune()`（保持旧协议序列、不碰 `_ft_model`）；`load_finetune()` 保留旧 wrapper 语义（info 缺失隐式 preflight、仅 `None` 创建模型、baseline 条件复制）；`FinetuneModel.set_saved()` 仅替换已保存基线而保留当前值与 undo/redo。
+- `save_permanent(expected_values=None, *, history_entry=None)` 在设备保存成功（含 `pending_reboot`）后于同一会话事务内更新 `_saved_ft_baseline`/`_ft_model.saved`，并按 `saved_values` → 历史条目顺序写入；历史层内存先更新，写盘异常以 `history_error` 返回且不影响设备保存成功；保存失败不改基线、模型已保存值或历史。
+- `ui/calibration_window.py` 变薄为控件渲染/按钮转发/50 ms tick 的 GTK adapter，保留 `_closed`/`_cleanup`/`open_calibration_window` 兼容；旧白盒测试替换为 workflow/presenter/adapter 等价测试。
+- 行为收敛：微调写失败清 pending 不自动重试、仅值未变时回滚并保 undo/redo；保存成功清 `ft_error`、令 `sent`/模型值对齐保存值；撤销成功清 four/range/temp/after，失败保持状态并重排 pending；preflight 仅空闲重入、清会话 UI 状态但不主动撤销设备侧已完成的临时校准；save 前置拒绝不取消 timer/pending（battery/confirm 只更新 `save_result` 文案）；保存失败不改基线/历史；历史清空失败保留旧行；无新增 `baseline_measure` calibration 段，协议/工作流 trace 冻结。
+- 范围不含路线图 P1-06 执行器响应校准（与本次校准交互工作流/基线重构无关；`docs/roadmap-issues.md` 未修改）；已知问题 #11/#12/#13 未在本版修复。
+
+### 构建与测试
+
+- 新增 `tests/test_calibration_workflow.py`、`tests/test_calibration_presenter.py`，并补充/迁移 `tests/test_calibration_protocol.py`、`tests/test_calibration_logic.py`、`tests/test_ui_logic.py`（含不调 `debug_snapshot`、轻量输入与 auto 顺序断言）；完整测试 1409 项通过、4 项跳过（硬件/环境相关）。
+- baseline 确定性字段保持一致，`tools/ds5_benchmark.py --mode boundary --strict` 通过。
+
+### 文档
+
+- 新增 `docs/adr/0008-calibration-workflow-ownership.md`，`docs/adr/README.md` 索引加入 0008；`GLOSSARY.md` 新增校准基线、校准工作流；更新本变更记录与 `VERSION`。
+
 ## [0.3.4] - 2026-12-24
 
 ### 新增
