@@ -20,10 +20,11 @@ import threading
 import time
 import weakref
 from collections import deque
+from collections.abc import Mapping
 
 import numpy as np
 
-from . import hidproto, triggers
+from . import control_sink, hidproto, triggers
 from .btmic import MIC_REPORT_TYPE, MicStream, mic_control_report
 from .btstream import (
     STREAM_PERIOD,
@@ -521,7 +522,7 @@ class BridgeBackend(DeviceBackend):
                  haptic_silence_level=None, max_pending_packets=None,
                  latency_byte=None, iso_out_queue_max=None, telemetry=None,
                  identity_store=None, busid=None, virtual_busid=None,
-                 virtual_serial_present=False):
+                 virtual_serial_present=False, control_arbiter_mode='off'):
         super().__init__()
         self.bt = bt
         self.debug = None
@@ -537,8 +538,22 @@ class BridgeBackend(DeviceBackend):
         self.lock = threading.Lock()
         self.ioctl_lock = threading.Lock()
         self._feature_lock = threading.Lock()
+        self._observe_lock = threading.Lock()
         self._iso_out_cv = threading.Condition(self.lock)
         self.common47 = bytearray(47)
+        self._control_mode = 'off'
+        self.control_mode = 'off'
+        self.control_arbiter_mode = 'off'
+        self._control_overlay = {}
+        self._control_overlay_valid_flags = {
+            key: 0 for key in control_sink.VALID_FLAG_KEYS}
+        self._control_base_seen = {
+            field: False for field in control_sink.RESTORABLE_FIELDS}
+        self._app_control_intent = {}
+        self._app_control_intent_flags = {}
+        self.control_coordinator = None
+        self._control_coordinator = None
+        self._last_control_release_report = None
         self.hid_in = None
         self.hid_in_queue = deque()
         self.iso_out_queue = deque()
@@ -613,6 +628,7 @@ class BridgeBackend(DeviceBackend):
         self.iso_in_packets = 0
         self._mic_times = deque(maxlen=400)
         self._iso_times = deque(maxlen=400)
+        self.configure_control_arbiter(control_arbiter_mode)
 
     def _guard_denoise_lifecycle(self, denoise):
         """Block lazy RNNoise recreation once the denoiser/backend is closed."""
@@ -801,6 +817,242 @@ class BridgeBackend(DeviceBackend):
             report = builder(seq)
             return self._write_bt_locked(report)
 
+    # --- control ownership / observe+enforce (ADR-0013) ---
+    @staticmethod
+    def _normalize_control_mode(mode):
+        if not isinstance(mode, str) or mode not in ('off', 'observe',
+                                                      'enforce'):
+            raise ValueError(f'invalid control_arbiter_mode: {mode!r}')
+        return mode
+
+    def configure_control_arbiter(self, mode='off'):
+        """Select off / observe / enforce; off keeps the legacy byte paths."""
+        mode = self._normalize_control_mode(mode)
+        with self.ioctl_lock:
+            with self.lock:
+                self._control_overlay.clear()
+                self._control_overlay_valid_flags = {
+                    key: 0 for key in control_sink.VALID_FLAG_KEYS}
+                self._control_mode = mode
+                self.control_mode = mode
+                self.control_arbiter_mode = mode
+        with self._observe_lock:
+            self._app_control_intent.clear()
+            self._app_control_intent_flags.clear()
+        coordinator = None
+        if mode != 'off':
+            sink = control_sink.BtControlSink(self)
+            coordinator = control_sink.ControlCoordinator(
+                sink, mode=mode, clock=self._now, sleep=self._sleep)
+        self.control_coordinator = coordinator
+        self._control_coordinator = coordinator
+        return self
+
+    def _refresh_control_overlay_flags_locked(self):
+        overlay = self._control_overlay
+        if overlay:
+            self._control_overlay_valid_flags = (
+                control_sink.derive_valid_flags(overlay.keys()))
+        else:
+            self._control_overlay_valid_flags = {
+                key: 0 for key in control_sink.VALID_FLAG_KEYS}
+
+    def _effective_common47_locked(self):
+        """Return base common47 with only owned overlay fields/flags applied."""
+        base = bytes(self.common47)
+        overlay = self._control_overlay
+        if not overlay:
+            return base
+        buf = bytearray(base)
+        for field, value in overlay.items():
+            control_sink.write_field_to_common(buf, field, value)
+        flags = self._control_overlay_valid_flags
+        if not any(flags.values()):
+            flags = control_sink.derive_valid_flags(overlay.keys())
+        buf[0] |= int(flags.get('valid_flag0', 0)) & 0xFF
+        buf[1] |= int(flags.get('valid_flag1', 0)) & 0xFF
+        buf[38] |= int(flags.get('valid_flag2', 0)) & 0xFF
+        return bytes(buf)
+
+    def _effective_common47(self):
+        """Effective controller-facing common47 (base when no overlay)."""
+        with self.lock:
+            return self._effective_common47_locked()
+
+    def clear_control_overlay(self, fields=None):
+        """Remove owned overlay fields (all when fields is None)."""
+        if fields is None:
+            names = None
+        elif isinstance(fields, str):
+            names = [fields]
+        else:
+            names = list(fields)
+            for field in names:
+                if field not in control_sink.CONTROL_FIELDS:
+                    raise ValueError(f'unknown control field: {field!r}')
+        with self.ioctl_lock:
+            with self.lock:
+                if names is None:
+                    self._control_overlay.clear()
+                else:
+                    for field in names:
+                        self._control_overlay.pop(field, None)
+                self._refresh_control_overlay_flags_locked()
+
+    def control_base_value(self, field):
+        """Return (base_seen, base_value) for a restorable control field."""
+        if field not in control_sink.CONTROL_FIELDS:
+            raise ValueError(f'unknown control field: {field!r}')
+        if field not in control_sink.RESTORABLE_FIELDS:
+            return False, None
+        with self.lock:
+            seen = bool(self._control_base_seen.get(field, False))
+            if not seen:
+                return False, None
+            value = int(self.common47[hidproto.COMMON_OFFSETS[field]])
+            return True, value
+
+    def control_write(self, claim, values, valid_flags=None) -> bool:
+        """Write only claimed fields through the BT bridge (ADR-0013).
+
+        Runs under ioctl_lock so 4-bit sequence allocation matches wire order,
+        records debug/error counters through the existing BT write path and
+        updates only ``_control_overlay`` (never ``common47`` base).  Allowed
+        while ``stop`` is set (for release reports) until resources close.
+        """
+        if not isinstance(claim, control_sink.ControlClaim):
+            raise ValueError('control claim is required')
+        raw_values = values
+        if isinstance(raw_values, control_sink.LightState):
+            raw_values = raw_values.as_dict()
+        release_leds = False
+        if isinstance(raw_values, Mapping) and not raw_values:
+            supplied = (None if valid_flags is None
+                        else control_sink.normalize_valid_flags(valid_flags))
+            if (supplied == control_sink.RELEASE_LEDS_FLAGS
+                    and bool(set(claim.fields) & control_sink.LED_FIELDS)):
+                normalized = {}
+                flags = dict(supplied)
+                release_leds = True
+            else:
+                raise ValueError('control values must not be empty')
+        else:
+            normalized = control_sink.normalize_write_values(
+                raw_values, allowed_fields=claim.fields)
+            derived = control_sink.derive_valid_flags(normalized.keys())
+            if valid_flags is None:
+                flags = derived
+            else:
+                supplied = control_sink.normalize_valid_flags(valid_flags)
+                if supplied != derived:
+                    raise ValueError(
+                        'valid_flags do not match written fields')
+                flags = derived
+        kwargs = control_sink.fields_to_hid_kwargs(normalized, flags)
+        with self.ioctl_lock:
+            if self._resources_closed:
+                return False
+            with self.lock:
+                seq = self._next_seq_locked()
+            report = hidproto.bt_output(seq, **kwargs)
+            ok = self._write_bt_locked(report)
+            if ok and normalized:
+                with self.lock:
+                    self._control_overlay.update(normalized)
+                    self._refresh_control_overlay_flags_locked()
+            return ok
+
+    def note_app_control_write(self, fields=None, values=None,
+                               valid_flags=None):
+        """Record application control intent for observe-mode comparison.
+
+        Only in-memory bookkeeping under _observe_lock; no device write and no
+        lock on ioctl_lock/self.lock.  Legacy non-arbiter fields (mic LED,
+        power save, etc.) are ignored because they are not claimable here.
+        """
+        if values is None:
+            if isinstance(fields, control_sink.LightState):
+                values = fields.as_dict()
+                field_names = list(values)
+            elif isinstance(fields, Mapping):
+                values = fields
+                field_names = list(values)
+            else:
+                raise ValueError('control intent values are required')
+        else:
+            if isinstance(values, control_sink.LightState):
+                values = values.as_dict()
+            if fields is None:
+                if isinstance(values, Mapping):
+                    field_names = list(values)
+                else:
+                    raise ValueError('control intent fields are required')
+            elif isinstance(fields, str):
+                field_names = [fields]
+            elif isinstance(fields, Mapping):
+                field_names = list(fields)
+            else:
+                field_names = list(fields)
+        if not isinstance(values, Mapping):
+            raise ValueError('control intent values must be a mapping')
+        flags = (None if valid_flags is None
+                 else control_sink.normalize_valid_flags(valid_flags))
+        normalized = {}
+        flag_presence = {}
+        for field in field_names:
+            if field not in control_sink.CONTROL_FIELDS:
+                continue
+            if field not in values:
+                continue
+            normalized[field] = control_sink.normalize_field_value(
+                field, values[field])
+            if flags is None:
+                flag_presence[field] = True
+            else:
+                key, mask = control_sink.field_flag(field)
+                flag_presence[field] = bool(flags[key] & mask)
+        if normalized:
+            with self._observe_lock:
+                self._app_control_intent.update(normalized)
+                self._app_control_intent_flags.update(flag_presence)
+        return None
+
+    def clear_app_control_intent(self):
+        with self._observe_lock:
+            self._app_control_intent.clear()
+            self._app_control_intent_flags.clear()
+
+    def _observe_conflicts_locked(self, common, host_valid):
+        # Caller holds _observe_lock.
+        conflicts = []
+        for field, intent_value in self._app_control_intent.items():
+            if field not in host_valid:
+                continue
+            host_value = control_sink.read_field_from_common(common, field)
+            if (host_value != intent_value
+                    or not self._app_control_intent_flags.get(field, True)):
+                conflicts.append(field)
+        return conflicts
+
+    def control_snapshot(self):
+        coordinator = getattr(self, 'control_coordinator', None)
+        if coordinator is not None:
+            try:
+                return coordinator.snapshot()
+            except Exception:
+                pass
+        mode = getattr(self, 'control_arbiter_mode', 'off') or 'off'
+        return {
+            'mode': mode,
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        }
+
+    def control_status(self):
+        return self.control_snapshot()
+
     # --- host (virtual USB) -> backend ---
     def on_hid_out(self, report: bytes) -> None:
         try:
@@ -812,19 +1064,50 @@ class BridgeBackend(DeviceBackend):
         common = data[1:48]
         if len(common) < 47:
             return
+        mode = self._control_mode
+        host_valid = control_sink.valid_fields_in_common(common)
+        conflict_enforce = []
+        conflict_observe = []
         with self.ioctl_lock:
             with self.lock:
                 self.common47[:] = common
                 self.rx_usb_out += 1
+                for field in control_sink.RESTORABLE_FIELDS:
+                    if field in host_valid:
+                        self._control_base_seen[field] = True
+                if mode == 'enforce':
+                    effective = self._effective_common47_locked()
+                    for field, app_value in self._control_overlay.items():
+                        if field not in host_valid:
+                            continue
+                        host_value = control_sink.read_field_from_common(
+                            common, field)
+                        if host_value != app_value:
+                            conflict_enforce.append(field)
+                else:
+                    effective = common
+                if mode == 'observe':
+                    with self._observe_lock:
+                        conflict_observe = self._observe_conflicts_locked(
+                            common, host_valid)
                 seq = self._next_seq_locked()
             rep = bytearray(78)
             rep[0] = hidproto.BT_OUTPUT_ID
             rep[1] = seq << 4
             rep[2] = 0x10
-            rep[3:50] = common
+            rep[3:50] = effective
             rep[74:78] = hidproto.crc32_for(hidproto.CRC_SEED_OUTPUT, rep)
             if not self._write_bt_locked(rep) and not self.stop.is_set():
                 self.stop.set()
+        coordinator = self.control_coordinator
+        if coordinator is not None:
+            conflicts = (conflict_enforce if mode == 'enforce'
+                         else conflict_observe)
+            if conflicts:
+                try:
+                    coordinator.record_foreign_write_conflicts(conflicts)
+                except Exception:
+                    pass
 
     def take_hid_in(self, maxlen: int):
         with self.lock:
@@ -1422,7 +1705,7 @@ class BridgeBackend(DeviceBackend):
                 # report written while we slept can never be reordered
                 # behind a stream packet carrying the old mic flag.
                 with self.lock:
-                    common = bytes(self.common47)
+                    common = self._effective_common47_locked()
                     mic = self.mic_enabled
                     plan = self.pipeline.prepare_write(
                         ticket, common47=common, mic=mic)
@@ -1695,6 +1978,16 @@ class BridgeBackend(DeviceBackend):
             run_cleanup = not self._cleanup_done
             if run_cleanup:
                 self._cleanup_done = True
+        control_mode = self._control_mode
+        if run_cleanup and control_mode == 'enforce':
+            coordinator = self.control_coordinator
+            if coordinator is not None:
+                try:
+                    self._last_control_release_report = (
+                        coordinator.release_all(
+                            max_attempts=2, retry_delay_ms=5))
+                except Exception as exc:
+                    log.warning('control release_all failed: %s', exc)
         mic_reset = False
         try:
             if run_cleanup:
@@ -1719,13 +2012,14 @@ class BridgeBackend(DeviceBackend):
                             except Exception:
                                 pass
                         self._write_bt_locked(mic_control_report(seq, False))
-                try:
-                    off = triggers.effect_off()
-                    self._send_bt_report(
-                        lambda seq: hidproto.bt_output(
-                            seq, right_effect=off, left_effect=off))
-                except Exception:
-                    pass
+                if control_mode != 'enforce':
+                    try:
+                        off = triggers.effect_off()
+                        self._send_bt_report(
+                            lambda seq: hidproto.bt_output(
+                                seq, right_effect=off, left_effect=off))
+                    except Exception:
+                        pass
         finally:
             if not alive:
                 self._finish_close(reset_mic=not mic_reset)
@@ -1743,11 +2037,13 @@ class Bridge:
                  vhci_root=None, helper_runner=None, sleep=None,
                  input_timeout=None, poll_interval=None,
                  backend_options=None, identity_store=None,
-                 virtual_serial_present=False):
+                 virtual_serial_present=False, control_arbiter_mode='off'):
+        mode = BridgeBackend._normalize_control_mode(control_arbiter_mode)
         self._requested_port = int(port)
         self.backend_options = backend_options
         self.identity_store = identity_store
         self.virtual_serial_present = bool(virtual_serial_present)
+        self.control_arbiter_mode = mode
         self.port = int(port)
         self.busid = busid
         self.sysfs_root = sysfs_root
@@ -1829,6 +2125,47 @@ class Bridge:
             return backend.debug_metrics()
         except Exception:
             return {}
+
+    def control_snapshot(self):
+        """Delegate the fixed-schema control ownership snapshot to backend."""
+        backend = _safe_attr(self, 'backend', None)
+        getter = getattr(backend, 'control_snapshot', None)
+        if callable(getter):
+            try:
+                result = getter()
+                if isinstance(result, dict):
+                    return result
+            except Exception:
+                pass
+        mode = str(getattr(self, 'control_arbiter_mode', 'off') or 'off')
+        return {
+            'mode': mode,
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        }
+
+    def control_status(self):
+        """Alias for control_snapshot() (Engine/RuntimeStatus integration)."""
+        return self.control_snapshot()
+
+    def note_app_control_write(self, fields=None, values=None,
+                               valid_flags=None):
+        """Forward observe-mode app intent notes to the backend."""
+        backend = _safe_attr(self, 'backend', None)
+        note = getattr(backend, 'note_app_control_write', None)
+        if not callable(note):
+            return None
+        try:
+            return note(fields, values, valid_flags)
+        except Exception:
+            return None
+
+    @property
+    def control_coordinator(self):
+        backend = _safe_attr(self, 'backend', None)
+        return getattr(backend, 'control_coordinator', None)
 
     def mic_summary(self):
         """Lightweight bridge microphone summary (packets/enabled/stream)."""
@@ -2416,7 +2753,12 @@ class Bridge:
                 options = getattr(self, 'backend_options', None)
                 if callable(options):
                     options = options()
-                backend = BridgeBackend(dev, **(options or {}))
+                merged_options = dict(options or {})
+                mode = getattr(self, 'control_arbiter_mode', 'off') or 'off'
+                if ('control_arbiter_mode' not in merged_options
+                        and mode != 'off'):
+                    merged_options['control_arbiter_mode'] = mode
+                backend = BridgeBackend(dev, **merged_options)
                 # Configure identity/bus metadata after construction so the
                 # historical backend_options forwarding stays exact.
                 try:
