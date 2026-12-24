@@ -32,6 +32,114 @@ DEFAULTS = {
     'minimize_to_tray': False,
 }
 
+# Opt-in settings: every default preserves the v0.3.8 behaviour.  These keys
+# are kept separate from DEFAULTS so the default saved file stays unchanged.
+OPT_IN_DEFAULTS = {
+    'waveform_bus_enabled': False,
+    'haptic_waveform_enabled': False,
+    'event_scheduler_enabled': False,
+    'latency_telemetry_enabled': False,
+    'speaker_cue_enabled': False,
+    'speaker_sync_enabled': False,
+    'haptic_compensation_enabled': False,
+    'haptic_compensation_allow_firmware_mismatch': False,
+    'device_capabilities_enabled': False,
+    'bt_haptics_downsampler': 'legacy',
+    'bt_haptics_dither': 'none',
+    'bt_haptics_noise_shaping': 'none',
+    'control_arbiter_mode': 'off',
+    'audio_capture_backend': 'legacy',
+    'speaker_sync_target': 'auto',
+    'haptic_compensation_profile': 'auto',
+    'bt_haptic_silence_level': 255,
+    'bt_stream_latency_byte': 32,
+    'bt_max_pending_packets': 3,
+    'bt_iso_out_queue_max': 4,
+    'audio_output_latency_ms': 20,
+    'audio_capture_latency_ms': 20,
+    'audio_capture_process_time_ms': 10,
+    'speaker_cue_delay_ms': 0,
+    'haptic_asset_max_file_bytes': 16777216,
+    'haptic_asset_cache_bytes': 33554432,
+    'haptic_asset_max_files': 256,
+    'haptic_waveform_max_voices': 8,
+    'haptic_waveform_seed': 0,
+    'haptic_asset_max_duration_s': 30.0,
+    'haptic_compensation_max_boost_db': 6.0,
+    'haptic_compensation_headroom_db': 3.0,
+    'audio_capture_sink': '',
+    'haptic_assets_dir': '',
+}
+
+# Descriptor per opt-in key.  The key set matches OPT_IN_DEFAULTS exactly.
+CONFIG_SCHEMA = {
+    'waveform_bus_enabled': {'type': 'bool', 'default': False},
+    'haptic_waveform_enabled': {'type': 'bool', 'default': False},
+    'event_scheduler_enabled': {'type': 'bool', 'default': False},
+    'latency_telemetry_enabled': {'type': 'bool', 'default': False},
+    'speaker_cue_enabled': {'type': 'bool', 'default': False},
+    'speaker_sync_enabled': {'type': 'bool', 'default': False},
+    'haptic_compensation_enabled': {'type': 'bool', 'default': False},
+    'haptic_compensation_allow_firmware_mismatch': {
+        'type': 'bool', 'default': False},
+    'device_capabilities_enabled': {'type': 'bool', 'default': False},
+    'bt_haptics_downsampler': {
+        'type': 'enum', 'default': 'legacy', 'values': ('legacy', 'quality')},
+    'bt_haptics_dither': {
+        'type': 'enum', 'default': 'none', 'values': ('none', 'tpdf')},
+    'bt_haptics_noise_shaping': {
+        'type': 'enum', 'default': 'none', 'values': ('none', 'first_order')},
+    'control_arbiter_mode': {
+        'type': 'enum', 'default': 'off',
+        'values': ('off', 'observe', 'enforce')},
+    'audio_capture_backend': {
+        'type': 'enum', 'default': 'legacy',
+        'values': ('legacy', 'auto', 'pulse', 'pipewire')},
+    'speaker_sync_target': {
+        'type': 'enum', 'default': 'auto',
+        'values': ('auto', 'speaker', 'haptic')},
+    'haptic_compensation_profile': {
+        'type': 'enum', 'default': 'auto', 'values': ('auto', 'none')},
+    'bt_haptic_silence_level': {
+        'type': 'int', 'default': 255, 'min': 0, 'max': 32767},
+    'bt_stream_latency_byte': {
+        'type': 'int', 'default': 32, 'values': (16, 32, 64)},
+    'bt_max_pending_packets': {
+        'type': 'int', 'default': 3, 'min': 1, 'max': 8},
+    'bt_iso_out_queue_max': {
+        'type': 'int', 'default': 4, 'min': 1, 'max': 16},
+    'audio_output_latency_ms': {
+        'type': 'int', 'default': 20, 'min': 2, 'max': 1000},
+    'audio_capture_latency_ms': {
+        'type': 'int', 'default': 20, 'min': 2, 'max': 1000},
+    'audio_capture_process_time_ms': {
+        'type': 'int', 'default': 10, 'min': 1, 'max': 100},
+    'speaker_cue_delay_ms': {
+        'type': 'int', 'default': 0, 'min': 0, 'max': 200},
+    'haptic_asset_max_file_bytes': {
+        'type': 'int', 'default': 16777216,
+        'min': 65536, 'max': 134217728},
+    'haptic_asset_cache_bytes': {
+        'type': 'int', 'default': 33554432,
+        'min': 1048576, 'max': 268435456},
+    'haptic_asset_max_files': {
+        'type': 'int', 'default': 256, 'min': 1, 'max': 4096},
+    'haptic_waveform_max_voices': {
+        'type': 'int', 'default': 8, 'min': 1, 'max': 8},
+    'haptic_waveform_seed': {
+        'type': 'int', 'default': 0, 'min': 0, 'max': 4294967295},
+    'haptic_asset_max_duration_s': {
+        'type': 'float', 'default': 30.0, 'min': 0.05, 'max': 120.0},
+    'haptic_compensation_max_boost_db': {
+        'type': 'float', 'default': 6.0, 'min': 0.0, 'max': 12.0},
+    'haptic_compensation_headroom_db': {
+        'type': 'float', 'default': 3.0, 'min': 0.0, 'max': 12.0},
+    'audio_capture_sink': {
+        'type': 'str', 'default': '', 'kind': 'node_name', 'max_length': 256},
+    'haptic_assets_dir': {
+        'type': 'str', 'default': '', 'kind': 'path', 'max_length': 4096},
+}
+
 APP_DIR_NAME = 'ds5hub-linux'
 LEGACY_DIR_NAME = 'dualsense-linux'
 
@@ -113,6 +221,65 @@ def _sanitize_value(key, value):
     return default
 
 
+def _has_control_char(text):
+    # Control characters plus Unicode surrogate code points: lone surrogates
+    # cannot be encoded when saving the JSON file.
+    return any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f
+               or 0xd800 <= ord(ch) <= 0xdfff for ch in text)
+
+
+def _sanitize_opt_in_str(spec, value):
+    if not isinstance(value, str):
+        return spec.get('default', '')
+    if _has_control_char(value):
+        return spec.get('default', '')
+    if spec.get('kind') == 'node_name':
+        name = value.strip()
+        limit = spec.get('max_length', 256)
+        if not name or len(name) > limit or name.startswith('-'):
+            return spec.get('default', '')
+        return name
+    if spec.get('kind') == 'path':
+        limit = spec.get('max_length', 4096)
+        if not value or len(value) > limit:
+            return spec.get('default', '')
+        if not (value == '~' or value.startswith('~/')
+                or os.path.isabs(value)):
+            return spec.get('default', '')
+        return value
+    return spec.get('default', '')
+
+
+def _sanitize_opt_in_value(key, value):
+    """Sanitize an opt-in schema key; unknown keys fall back to None."""
+    spec = CONFIG_SCHEMA.get(key)
+    if spec is None:
+        return OPT_IN_DEFAULTS.get(key)
+    default = spec.get('default', OPT_IN_DEFAULTS.get(key))
+    kind = spec.get('type')
+    if kind == 'bool':
+        return value if isinstance(value, bool) else default
+    if kind == 'enum':
+        return (value if isinstance(value, str)
+                and value in spec.get('values', ()) else default)
+    if kind == 'int':
+        number = _finite_number(value)
+        if number is None:
+            return default
+        rounded = int(round(number))
+        if 'values' in spec:
+            return rounded if rounded in spec['values'] else default
+        return max(spec['min'], min(spec['max'], rounded))
+    if kind == 'float':
+        number = _finite_number(value)
+        if number is None:
+            return default
+        return max(spec['min'], min(spec['max'], number))
+    if kind == 'str':
+        return _sanitize_opt_in_str(spec, value)
+    return default
+
+
 class Config:
     def __init__(self, path=CONFIG_PATH):
         self.path = path
@@ -143,6 +310,8 @@ class Config:
                     for k, v in stored.items():
                         if k in DEFAULTS:
                             self.data[k] = _sanitize_value(k, v)
+                        elif k in OPT_IN_DEFAULTS:
+                            self.data[k] = _sanitize_opt_in_value(k, v)
                 if index > 0:
                     # Copy the legacy settings into the new location; keep the
                     # old file as a read-only rollback backup.
@@ -171,12 +340,27 @@ class Config:
                     pass
                 raise
 
+    def sanitize(self, key, value):
+        if key in DEFAULTS:
+            return _sanitize_value(key, value)
+        if key in OPT_IN_DEFAULTS:
+            return _sanitize_opt_in_value(key, value)
+        return value
+
     def get(self, key, default=None):
         with self.lock:
-            return self.data.get(key, DEFAULTS.get(key, default))
+            if key in self.data:
+                return self.data[key]
+            if key in DEFAULTS:
+                return DEFAULTS[key]
+            if key in OPT_IN_DEFAULTS:
+                return OPT_IN_DEFAULTS[key]
+            return default
 
     def set(self, key, value, save=True):
         with self.lock:
+            if key in OPT_IN_DEFAULTS:
+                value = _sanitize_opt_in_value(key, value)
             missing = object()
             old = self.data.get(key, missing)
             self.data[key] = value
@@ -192,8 +376,13 @@ class Config:
 
     def update(self, values, save=True):
         with self.lock:
+            prepared = {}
+            for k, v in dict(values).items():
+                if k in OPT_IN_DEFAULTS:
+                    v = _sanitize_opt_in_value(k, v)
+                prepared[k] = v
             previous = self.data.copy()
-            self.data.update(values)
+            self.data.update(prepared)
             if save:
                 try:
                     self.save()
