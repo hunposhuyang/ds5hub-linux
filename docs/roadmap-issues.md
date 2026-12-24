@@ -90,16 +90,25 @@
 
 #### v0.4.0 状态
 
-- **离线部分（0.4.0 目标）**：按 ADR-0015 实现 opt-in
-  `QualityHapticDownsampler`：直接 48k→3k 16:1（不保留 45k reservoir）、
-  512 inputs→32 帧/64 B、512 taps（16×32）Kaiser β=5.65 线性相位、Q1.23
-  定点 int64 累加、round-half-away-from-zero、群延迟 5.323 ms；通带/过渡/
-  阻带指标测试；`dither`/`noise_shaping` 默认全关（TPDF/一阶误差反馈为
-  opt-in，seed 默认 0x5D5EED）；flush/reset/close 语义；门控与 codec 解耦
-  （`bt_haptic_silence_level` 默认 255，保留旧类属性）；旧 `downsample`
-  baseline/golden 不变，新增 `downsample_quality` 段与独立 golden；CPU 预算；
-  启动构造注入、不支持流中热切换。**默认仍为 `legacy`**
-  （`bt_haptics_downsampler='legacy'`，非法→legacy）。
+- **离线部分（0.3.10 Wave1 已实现，opt-in）**：opt-in
+  `QualityHapticDownsampler` 已落地：`ds5/bt_haptic_fir.py`（512 taps/16
+  phases×32、Kaiser β=5.65、cutoff 1200 Hz、Q1.23 int32/int64、
+  round-half-away-from-zero、群延迟 255.5 样本=5.323 ms）与
+  `ds5/btcodec.py`（直接 48k→3k 16:1、512 帧→32 帧/64 B、TPDF dither 左右
+  独立 PRNG、一阶误差反馈噪声整形默认关闭、零输入仅 `none/none` 全零；
+  flush/reset/close 语义）；`tools/gen_haptic_fir.py`（`--check` 通过，校验和
+  `22f301df...`）、`tools/baseline_measure.py --section downsample-quality` 与
+  独立 golden、`tests/test_bt_haptics_quality.py`、`tests/test_wave1_integration.py`
+  （36 项）等；门控与 codec 解耦（`bt_haptic_silence_level` 默认 255，保留旧类
+  属性）；旧 `downsample`/旧默认 argv/golden 不变；启动构造注入、不支持流中
+  热切换。**默认仍为 `legacy`**（`bt_haptics_downsampler='legacy'`，非法→
+  legacy）。
+- **实测与未达成子项（如实记录）**：通带纹波 0.014122 dB（相对 100 Hz
+  0.009488 dB）、≥1400 Hz 阻带衰减 60.377379 dB；100 Hz THD quality -43.023 dB
+  vs legacy -42.358 dB（改善约 0.676 dB）；dither 左右相关系数约 0.0294；480
+  帧 p95≈0.06 ms。但 `residual_rms` quality 0.2251 LSB vs legacy 0.1285 LSB，
+  低电平 512/1024 同样更差——**固定规格下原验收“底噪/噪声优于旧实现”子项
+  未达成，已记录，不宣称 noise 达标**；原验收 checkbox 保持 `[ ]`。
 - **验收口径修订（v0.4.0）**：原验收第 3 条“实机 A/B 后可切默认”修订为：
   0.4.0 **不切默认**，保持 legacy 默认并保留回退/选择开关；切默认需真机 A/B
   后再评估。
@@ -127,22 +136,25 @@
 
 #### v0.4.0 状态
 
-- **离线部分（0.4.0 目标）**：按 ADR-0015 交付 host 侧测量与配置基础：
-  - 独立 `LatencyTelemetry`（`RuntimeStatus.telemetry()` +
-    `TELEMETRY_SCHEMA_VERSION=1`，不扩 17 键/9 键/六视图），关闭时零记录/
-    零分配/无新线程；字段/单位/钩子、`block_process_ms`/`write_ms`/
-    `cue_drain_ms`/`due_latency_samples`/`iso_queue_age_ms`/
-    `host_sample_clock_ppm_60s` 等口径；
+- **离线部分（0.3.10 Wave1 已实现）**：host 侧测量与配置基础已交付：
+  - 独立 `ds5/latency_telemetry.py`（仅标准库、默认关闭零计时/零分配、固定
+    600 ring、`RuntimeStatus.telemetry()` + `TELEMETRY_SCHEMA_VERSION=1`，
+    不扩 17 键/9 键/六视图；60 s host ppm、`time.monotonic_ns` 默认基准；
+    `block_process_ms`/`write_ms`/`cue_drain_ms`/`due_latency_samples`/
+    `iso_queue_age_ms` 等口径）；
   - `iso_out_queue` 保持 `deque[bytes]` 形状 + 并行 `_iso_out_meta`，外部直接
     append/pop 时 `age_available=False` 不抛异常；
   - 静态预算模型 `ds5/latency_budget.py`（组件表含 `measured=False`/
-    `pending_hardware`，不宣称数值目标）；
+    `pending_hardware`，output process 规则 `10 if latency==20 else
+    max(1, latency//2)`，不宣称数值目标）；
   - `tools/latency_probe.py`（`--generate` 合成标记 WAV/JSON、`--analyze`
-    离线分析 p50/p95/max 与错误码；真实录制 pending）；
-  - 队列/延迟字节配置：`bt_max_pending_packets=3`（1..8）、
-    `bt_iso_out_queue_max=4`（1..16）、
-    `bt_stream_latency_byte∈{16,32,64}` 默认 32（0x20）并透传到
-    `stream_report`/`haptics_only_report`（含 0x32 fallback）；
+    离线分析 p50/p95/max 与错误码；真实硬件录制 pending）；
+  - `AudioTuning` 配置透传（默认 20/10 argv 逐字不变）与队列/延迟字节配置：
+    `bt_haptic_silence_level`、`bt_max_pending_packets`、`bt_iso_out_queue_max`、
+    `bt_stream_latency_byte {16,32,64}`、quality/dither/NS 接线；Engine/
+    MonitorTap/Bridge 遥测钩子；`tests/test_wave1_integration.py`（36 项）与
+    `tests/test_latency_telemetry.py`/`test_latency_budget.py`/`test_latency_probe.py`
+    覆盖；
   - 默认 argv（PwOut/MonitorTap/MicBridge）与门控/0x32 行为逐字不变。
 - **验收口径修订（v0.4.0）**：**不宣称 p50/p95 目标达标**；原“记录改造前/
   后 USB 与 BT 端到端延迟 p50/p95”“达到评审确定的延迟目标”保留为真机项，

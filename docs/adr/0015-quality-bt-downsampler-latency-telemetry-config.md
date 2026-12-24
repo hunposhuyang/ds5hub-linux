@@ -367,3 +367,38 @@
   `docs/adr/0006-runtime-status-projection.md`、
   `docs/adr/0014-haptic-bus-waveform-assets-speaker-sync.md`
 - `docs/roadmap-issues.md`（P0-02、P0-03、P0-04）
+
+## 实现状态（0.3.10，部分）
+
+- **P0-02（opt-in 已实现）**：`ds5/bt_haptic_fir.py` 与 `ds5/btcodec.py`
+  `QualityHapticDownsampler` 实现直接 48k→3k 16:1（512 taps、16 phases×32、
+  Kaiser β=5.65、cutoff 1200 Hz、Q1.23 int32/int64、round-half-away-from-zero、
+  群延迟 255.5 样本=5.323 ms；TPDF dither 左右独立 PRNG、一阶误差反馈噪声整形
+  默认关闭、零输入仅 `none/none` 全零；`flush`/`reset`/`close`）；`tools/gen_haptic_fir.py`
+  通过 `--check`（校验和 `22f301df...`）；`tools/baseline_measure.py --section
+  downsample-quality`、`tests/test_bt_haptics_quality.py` 与
+  `tests/test_wave1_integration.py`（36 项）等覆盖；旧 `downsample`/旧默认 argv/
+  golden 不变。离线实测：通带纹波 0.014122 dB（相对 100 Hz 0.009488 dB）、
+  ≥1400 Hz 阻带衰减 60.377379 dB、100 Hz THD quality -43.023 dB vs legacy
+  -42.358 dB（改善约 0.676 dB）、dither 左右相关系数约 0.0294、480 帧 p95≈0.06 ms。
+  **残余噪声 caveat（与 ADR-0004 一致）**：`residual_rms` quality 0.2251 LSB vs
+  legacy 0.1285 LSB，低电平 512/1024 同样更差；当前固定规格下“底噪优于旧实现”
+  未达成，已如实记录，不宣称 noise 达标。默认仍为 `legacy`，真机 A/B 与切默认
+  pending。
+- **P0-03（host 侧离线已实现）**：`ds5/latency_telemetry.py`（仅标准库、默认关闭
+  零计时/零分配、固定 600 ring、`TELEMETRY_SCHEMA_VERSION=1`、60 s host ppm、
+  `time.monotonic_ns` 默认基准）、`ds5/latency_budget.py`（静态组件表、
+  `measured=False`/`pending_hardware`、output process 规则
+  `10 if latency==20 else max(1, latency//2)`）、`tools/latency_probe.py`
+  （`--generate`/`--analyze` 合成标记 WAV、错误码；硬件录制 pending）、
+  `RuntimeStatus.telemetry()` 独立视图（六视图/`SCHEMA_VERSION=1` 不变）、
+  `AudioTuning` 配置透传（默认 20/10 argv 逐字不变）以及
+  `bt_haptic_silence_level`/`bt_max_pending_packets`/`bt_iso_out_queue_max`/
+  `bt_stream_latency_byte {16,32,64}`/quality/dither/NS 接线，Engine/MonitorTap/
+  Bridge 遥测钩子；`tests/test_latency_telemetry.py`/`test_latency_budget.py`/
+  `test_latency_probe.py`/`test_wave1_integration.py`（36 项）覆盖。全量 unittest
+  **1669 tests OK（skipped=4）**，`tools/gen_haptic_fir.py --check`、
+  `tools/ds5_benchmark.py --mode boundary --strict` 与 `--mode performance
+  --strict` 通过。真机 USB/BT 端到端 p50/p95 与目标值仍 pending，不宣称达标。
+- 本 ADR 状态保持 Proposed（部分实现，不代表验收完成）；原验收 checkbox 保持
+  `[ ]`。

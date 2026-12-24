@@ -146,3 +146,7 @@
 - 本 ADR 原“达到评审确定的目标值”在 0.4.0 口径下修订为“交付测量能力与静态
   预算，不以未实测数值宣称达标”；原验收 checkbox 保持 `[ ]`；队列配置默认值
   `bt_max_pending_packets=3`、`bt_iso_out_queue_max=4` 与旧常量保持一致。
+- **实现状态（0.3.10）**：host 遥测（`ds5/latency_telemetry.py` +
+  `RuntimeStatus.telemetry()`）、静态预算（`ds5/latency_budget.py`）与
+  `tools/latency_probe.py` 已交付并完成配置/引擎/桥接接线；真机 USB/BT 端到端
+  p50/p95 目标仍 pending，不宣称数值达标。

@@ -111,3 +111,28 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
     quality 为 opt-in，启动构造时选择、不热切换；基线与真机 A/B 后切默认仍
     pending。
 - 本 ADR 其余历史结论与验收项保持不变；真机 A/B 与主观收益验证 pending。
+
+## 实现状态（0.3.10）
+
+- P0-02 的 opt-in `QualityHapticDownsampler` 已实现：`ds5/bt_haptic_fir.py`
+  （512 taps、16 phases×32、Kaiser β=5.65、cutoff 1200 Hz、线性相位、Q1.23
+  int32 系数常量表、int64 累加、round-half-away-from-zero、群延迟 255.5 样本
+  =5.323 ms）与 `ds5/btcodec.py` 的 `QualityHapticDownsampler`（直接 48k→3k
+  16:1、512 输入帧→32 帧/64 B；TPDF dither 左右声道独立 PRNG、一阶误差反馈
+  噪声整形，默认关闭，零输入仅在 `none/none` 下严格全零；`flush`/`reset`/
+  `close` 语义）。默认仍为旧 `legacy` `HapticDownsampler`，旧字节/golden/默认
+  argv 不变。
+- 工具与测试：`tools/gen_haptic_fir.py` 生成/校验常量表（`--check` 通过，校验和
+  `22f301df...`）；`tools/baseline_measure.py --section downsample-quality` 新增
+  独立质量基线；`tests/test_bt_haptics_quality.py`、`tests/test_wave1_integration.py`
+  （36 项）等覆盖；全量 unittest **1669 tests OK（skipped=4）**。
+- 离线实测指标：通带纹波 0.014122 dB（相对 100 Hz 0.009488 dB），≥1400 Hz
+  阻带衰减 60.377379 dB；100 Hz 测试音 THD quality -43.023 dB vs legacy
+  -42.358 dB（改善约 0.676 dB）；dither RNG 左右相关系数约 0.0294（独立状态）；
+  480 帧 `feed` CPU p95≈0.06 ms。
+- **未达成项（如实记录）**：残余噪声指标 `residual_rms` quality 0.2251 LSB vs
+  legacy 0.1285 LSB，低电平 512/1024 同样更差——当前固定规格下原验收“底噪优于
+  旧实现”**未达成，待评估**，不宣称 noise/底噪达标，原验收 checkbox 保持
+  `[ ]`。
+- 真机 A/B（扫频/真实音效、听感/无丢帧/省电门控）及是否将默认切到 `quality`
+  仍 pending；本 ADR 历史内容与状态保持 Proposed。
