@@ -30,6 +30,10 @@ SYS_SOUND = '/sys/class/sound'
 
 RATE = 48000
 CHANNELS = 4
+# Pulse/PipeWire capture/playback buffering defaults (also referenced by the
+# offline latency baseline model).
+AUDIO_LATENCY_MS = 20
+AUDIO_PROCESS_TIME_MS = 10
 
 # ALSA enum values (stable ABI).
 SND_PCM_STREAM_PLAYBACK = 0
@@ -1483,7 +1487,8 @@ class MonitorTap:
             cmd.append(f'--channel-map={self.channel_map}')
         cmd += [
             f'--device={source}',
-            '--latency-msec=20', '--process-time-msec=10',
+            f'--latency-msec={AUDIO_LATENCY_MS}',
+            f'--process-time-msec={AUDIO_PROCESS_TIME_MS}',
         ]
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1499,7 +1504,7 @@ class MonitorTap:
             names = [self._PW_CHANNEL_NAMES.get(n.strip(), n.strip())
                      for n in self.channel_map.split(',')]
             cmd.append(f'--channel-map={",".join(names)}')
-        cmd += ['--latency=20ms', f'--target={source}', '-']
+        cmd += [f'--latency={AUDIO_LATENCY_MS}ms', f'--target={source}', '-']
         return subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0,
@@ -2373,8 +2378,8 @@ class PwOut:
 
     WRITE_TIMEOUT = 0.5
 
-    def __init__(self, sink, rate=RATE, channels=CHANNELS, latency_ms=20,
-                 env=None, transport='auto'):
+    def __init__(self, sink, rate=RATE, channels=CHANNELS,
+                 latency_ms=AUDIO_LATENCY_MS, env=None, transport='auto'):
         sink = validate_sink_target(sink)
         try:
             rate = int(rate)
@@ -2445,9 +2450,12 @@ class PwOut:
             cmd.append(
                 '--channel-map=front-left,front-right,rear-left,rear-right')
         cmd.append(f'--device={self.sink}')
+        process_ms = (AUDIO_PROCESS_TIME_MS
+                      if self.latency_ms == AUDIO_LATENCY_MS
+                      else max(1, self.latency_ms // 2))
         cmd += [
             f'--latency-msec={self.latency_ms}',
-            f'--process-time-msec={max(1, self.latency_ms // 2)}',
+            f'--process-time-msec={process_ms}',
             f'--client-name={APP_NAME}',
             f'--stream-name={self.node_name}',
         ]

@@ -132,7 +132,12 @@ class BaselineMeasureTests(unittest.TestCase):
         model = baseline.measure_latency_model()
         self.assertIn('components', model)
         self.assertEqual(model['components']['engine_hop_ms'], 10.0)
+        self.assertEqual(model['components']['audio_server_latency_ms'], 20.0)
+        self.assertEqual(model['components']['audio_server_process_ms'], 10.0)
+        self.assertEqual(model['components']['bt_stream_period_ms'], 10.667)
         self.assertEqual(model['bridge_queue_limits']['iso_out_queue_max'], 4)
+        self.assertEqual(model['bridge_queue_limits']['max_pending_packets'], 3)
+        self.assertEqual(model['system_capture_latency_ms_default'], 20.0)
         self.assertGreater(model['static_sum_ms_approx'], 0.0)
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, 'nested', 'baseline.json')
@@ -145,6 +150,79 @@ class BaselineMeasureTests(unittest.TestCase):
             self.assertIn('latency', data)
             self.assertIn('meta', data)
             self.assertIn('baseline measurement', buf.getvalue())
+
+    def test_timeline_section_is_deterministic_and_covers_scheduling(self):
+        data = baseline.measure_timeline()
+        self.assertEqual(data['rate_hz'], 48000)
+        self.assertEqual(data['block_samples'], 480)
+        self.assertEqual(data['clock_positions'], [0, 480, 960, 1440])
+        self.assertEqual([b['offsets'] for b in data['blocks']],
+                         [[0, 100, 250], [0], [0, 0, 240]])
+        self.assertEqual(data['blocks'][0]['submits_accepted'],
+                         [True, True, True, True, True])
+        self.assertEqual(data['blocks'][0]['pending_after'], 2)
+        self.assertEqual(data['blocks'][1]['pending_after'], 1)
+        self.assertEqual(data['blocks'][2]['pending_after'], 0)
+        late_ops = [op for op in data['blocks'][2]['ops']
+                    if op['command'] == 'late_100']
+        self.assertEqual(len(late_ops), 1)
+        self.assertEqual(late_ops[0]['offset'], 0)
+        self.assertEqual(late_ops[0]['effective_due'], 960)
+        self.assertEqual(late_ops[0]['late_samples'], 860)
+        counters = data['counters']
+        self.assertEqual(
+            (counters['submitted'], counters['taken'], counters['late'],
+             counters['late_samples'], counters['pending']),
+            (7, 7, 1, 860, 0))
+        self.assertEqual(counters['rejected_capacity'], 0)
+        self.assertEqual(counters['cancelled_pending'], 0)
+
+        zero = data['zero_length']
+        self.assertEqual(zero['offsets'], [0, 0])
+        self.assertEqual(zero['pending_after_empty'], 1)
+        self.assertEqual(zero['next_offsets'], [1])
+        self.assertEqual(zero['counters']['taken'], 3)
+
+        cap = data['capacity']
+        self.assertEqual(cap['submits_accepted'], [True, True, False])
+        self.assertEqual(cap['pending_after_reject'], 2)
+        self.assertEqual(cap['offsets'], [0, 0])
+        self.assertEqual(cap['counters']['submitted'], 2)
+        self.assertEqual(cap['counters']['taken'], 2)
+        self.assertEqual(cap['counters']['rejected_capacity'], 1)
+        self.assertEqual(cap['counters']['pending'], 0)
+
+        cut = data['clear_cutoff']
+        self.assertEqual(cut['cutoff_admission_seq'], 4)
+        self.assertEqual(cut['due_offsets'], [0, 200])
+        self.assertEqual(cut['skipped_offsets'], [200])
+        self.assertEqual(cut['cancelled_pending'], 1)
+        self.assertEqual(cut['timeline_cancelled'], 2)
+        self.assertEqual(cut['remaining_pending'], 1)
+        self.assertEqual(cut['counters']['taken'], 2)
+        self.assertEqual(cut['counters']['cancelled_pending'], 1)
+        self.assertIn('no wall-clock', data['info']['note'])
+
+        again = baseline.measure_timeline()
+        self.assertEqual(data, again)
+
+    def test_timeline_cli_json_and_text_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'timeline.json')
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = baseline.main(['--section', 'timeline', '--json', out])
+            self.assertEqual(rc, 0)
+            with open(out, encoding='utf-8') as fh:
+                data = json.load(fh)
+            self.assertIn('timeline', data)
+            self.assertIn('meta', data)
+            self.assertIn('blocks', data['timeline'])
+            text = buf.getvalue()
+            self.assertIn('[timeline]', text)
+            self.assertIn('late_samples=860', text)
+            self.assertIn('clear_cancelled=2', text)
+
 
 
 if __name__ == '__main__':

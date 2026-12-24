@@ -32,6 +32,7 @@ if str(ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from ds5 import __version__, hidproto  # noqa: E402
+from ds5.audio import AUDIO_LATENCY_MS, AUDIO_PROCESS_TIME_MS  # noqa: E402
 from ds5.bridge import BridgeBackend  # noqa: E402
 from ds5.btstream import STREAM_PERIOD, BtStreamPipeline  # noqa: E402
 from ds5.btcodec import (  # noqa: E402
@@ -48,6 +49,8 @@ from ds5.event_proto import Event  # noqa: E402
 from ds5.event_server import EventInbox  # noqa: E402
 from ds5.haptic_mixer import HapticMixer  # noqa: E402
 from ds5.haptic_profiles import resolve_profile  # noqa: E402
+from ds5.sample_clock import SampleClock  # noqa: E402
+from ds5.timeline import Timeline  # noqa: E402
 
 
 def _percentile(values, p):
@@ -519,12 +522,174 @@ def measure_stream():
     }
 
 
+def _due_op_summary(op):
+    return {
+        'offset': int(op.offset),
+        'session_id': int(op.session_id),
+        'command': str(op.command),
+        'effective_due': int(op.effective_due),
+        'late_samples': int(op.late_samples),
+        'admission_seq': int(op.admission_seq),
+    }
+
+
+def measure_timeline():
+    """Deterministic SampleClock/Timeline scheduling scenario (no wall clock).
+
+    Covers ASAP and future due submits, half-open block boundaries, late
+    resolution, zero-length blocks, capacity rejection and clear cutoff
+    (pending cancellation plus in-batch skip counts/offsets).  Every returned
+    field is sample-domain deterministic; ``info`` is descriptive only.
+    """
+    block = HOP
+    clock = SampleClock(RATE)
+    timeline = Timeline(max_pending=8)
+    blocks = []
+
+    # Block 0 [0, 480): ASAP, due inside, due at block end, future block.
+    submits = [
+        timeline.submit(1, 'asap'),
+        timeline.submit(1, 'at_100', 100),
+        timeline.submit(2, 'at_250', 250),
+        timeline.submit(1, 'at_end_480', 480),
+        timeline.submit(2, 'future_960', 960),
+    ]
+    start = clock.position
+    due = timeline.take_due(start, start + block)
+    after = clock.advance(block)
+    blocks.append({
+        'block_start': start,
+        'block_end': start + block,
+        'clock_after': after,
+        'submits_accepted': [bool(v) for v in submits],
+        'ops': [_due_op_summary(op) for op in due],
+        'offsets': [int(op.offset) for op in due],
+        'pending_after': timeline.pending_count(),
+    })
+
+    # Block 1 [480, 960): due-at-end triggers at offset 0; future due 960
+    # stays pending because the block interval is half-open.
+    start = clock.position
+    due = timeline.take_due(start, start + block)
+    after = clock.advance(block)
+    blocks.append({
+        'block_start': start,
+        'block_end': start + block,
+        'clock_after': after,
+        'submits_accepted': [],
+        'ops': [_due_op_summary(op) for op in due],
+        'offsets': [int(op.offset) for op in due],
+        'pending_after': timeline.pending_count(),
+    })
+
+    # Block 2 [960, 1440): late due=100 resolves at block start (860 late
+    # samples); pending due=960 triggers at offset 0; due=1200 at offset 240.
+    submits_late = [
+        timeline.submit(1, 'late_100', 100),
+        timeline.submit(1, 'future_1200', 1200),
+    ]
+    start = clock.position
+    due = timeline.take_due(start, start + block)
+    after = clock.advance(block)
+    blocks.append({
+        'block_start': start,
+        'block_end': start + block,
+        'clock_after': after,
+        'submits_accepted': [bool(v) for v in submits_late],
+        'ops': [_due_op_summary(op) for op in due],
+        'offsets': [int(op.offset) for op in due],
+        'pending_after': timeline.pending_count(),
+    })
+
+    # Zero-length block: ASAP and requested==start are taken at offset 0;
+    # requested>start stays pending and is taken normally next block.
+    ztl = Timeline()
+    z_submits = [
+        ztl.submit(7, 'asap'),
+        ztl.submit(7, 'due_at_start', 0),
+        ztl.submit(7, 'after_start', 1),
+    ]
+    z_due0 = ztl.take_due(0, 0)
+    z_pending = ztl.pending_count()
+    z_due1 = ztl.take_due(0, block)
+    zero_length = {
+        'submits_accepted': [bool(v) for v in z_submits],
+        'ops': [_due_op_summary(op) for op in z_due0],
+        'offsets': [int(op.offset) for op in z_due0],
+        'pending_after_empty': int(z_pending),
+        'next_offsets': [int(op.offset) for op in z_due1],
+        'counters': ztl.stats(),
+    }
+
+    # Capacity rejection still advances admission_seq.
+    ctl = Timeline(max_pending=2)
+    c_accept = [
+        ctl.submit(1, 'cap_1'),
+        ctl.submit(1, 'cap_2'),
+        ctl.submit(1, 'cap_3', 10),
+    ]
+    c_pending = ctl.pending_count()
+    c_due = ctl.take_due(0, block)
+    capacity = {
+        'max_pending': 2,
+        'submits_accepted': [bool(v) for v in c_accept],
+        'pending_after_reject': int(c_pending),
+        'offsets': [int(op.offset) for op in c_due],
+        'counters': ctl.stats(),
+    }
+
+    # Clear cutoff: Control('clear') admitted at seq 4 removes pending session
+    # 5 entries with seq < 4 and skips an already-due session 5 op (seq 3)
+    # from the current batch; a later session 6 entry remains pending.
+    cut = Timeline()
+    cut.submit(5, 's5_future_1000', 1000)   # seq 1
+    cut.submit(6, 's6_future_1000', 1000)   # seq 2
+    cut.submit(5, 's5_due_200', 200)        # seq 3
+    cut.submit(5, 'clear', None)            # seq 4
+    cut_due = cut.take_due(0, block)
+    clear_op = next(op for op in cut_due if op.command == 'clear')
+    skipped = [
+        op for op in cut_due
+        if op is not clear_op
+        and op.session_id == clear_op.session_id
+        and op.admission_seq < clear_op.admission_seq
+    ]
+    cancelled = cut.cancel_session_before(
+        clear_op.session_id, clear_op.admission_seq)
+    clear_cutoff = {
+        'cutoff_admission_seq': int(clear_op.admission_seq),
+        'due_ops': [_due_op_summary(op) for op in cut_due],
+        'due_offsets': [int(op.offset) for op in cut_due],
+        'skipped_ops': [_due_op_summary(op) for op in skipped],
+        'skipped_offsets': [int(op.offset) for op in skipped],
+        'cancelled_pending': int(cancelled),
+        'timeline_cancelled': int(cancelled + len(skipped)),
+        'remaining_pending': int(cut.pending_count()),
+        'counters': cut.stats(),
+    }
+
+    return {
+        'rate_hz': int(RATE),
+        'block_samples': int(block),
+        'clock_positions': [0] + [b['clock_after'] for b in blocks],
+        'blocks': blocks,
+        'zero_length': zero_length,
+        'capacity': capacity,
+        'clear_cutoff': clear_cutoff,
+        'counters': timeline.stats(),
+        'info': {
+            'note': ('deterministic sample-domain scenario; no wall-clock '
+                     'time is used or reported'),
+        },
+    }
+
+
 def measure_latency_model():
     """Document current buffer/queue constants; NOT an end-to-end measurement."""
     hop_ms = HOP / RATE * 1000.0
-    stream_period_ms = 480 / 45000.0 * 1000.0
-    pw_latency_ms = 20.0
-    pw_process_ms = 10.0
+    stream_period_ms = STREAM_PERIOD * 1000.0
+    pw_latency_ms = float(AUDIO_LATENCY_MS)
+    pw_process_ms = float(AUDIO_PROCESS_TIME_MS)
     controller_depth_byte = hidproto.STREAM_DEFAULT_LATENCY
     controller_depth_ms = {0x10: 28.0, 0x20: 40.0, 0x40: 62.5}.get(
         controller_depth_byte)
@@ -544,11 +709,11 @@ def measure_latency_model():
                  'must be measured on hardware.'),
         'components': known_components,
         'bridge_queue_limits': {
-            'iso_out_queue_max': 4,
-            'max_pending_packets': 3,
+            'iso_out_queue_max': BridgeBackend.ISO_OUT_QUEUE_MAX,
+            'max_pending_packets': BtStreamPipeline.MAX_PENDING_PACKETS,
         },
         'event_time_quantization_ms': round(hop_ms, 3),
-        'system_capture_latency_ms_default': 20.0,
+        'system_capture_latency_ms_default': float(AUDIO_LATENCY_MS),
         'static_sum_ms_approx': round(total, 3),
     }
 
@@ -574,6 +739,8 @@ def collect(section='all'):
         result['stream'] = measure_stream()
     if section in ('all', 'latency'):
         result['latency'] = measure_latency_model()
+    if section in ('all', 'timeline'):
+        result['timeline'] = measure_timeline()
     return result
 
 
@@ -634,6 +801,20 @@ def _format_text(data):
         lines.append(f"[latency] {lat['note']}")
         lines.append(f"  components: {lat['components']}")
         lines.append(f"  static_sum_ms_approx={lat['static_sum_ms_approx']}")
+    if 'timeline' in data:
+        tl = data['timeline']
+        c = tl['counters']
+        lines.append(
+            f"[timeline] rate={tl['rate_hz']} block={tl['block_samples']} "
+            f"offsets={[b['offsets'] for b in tl['blocks']]} "
+            f"submitted={c['submitted']} taken={c['taken']} "
+            f"late={c['late']} late_samples={c['late_samples']} "
+            f"capacity_rejected={tl['capacity']['counters']['rejected_capacity']} "
+            f"clear_cancelled={tl['clear_cutoff']['timeline_cancelled']}")
+        lines.append(f"[timeline] blocks: {tl['blocks']}")
+        lines.append(f"[timeline] zero_length: {tl['zero_length']}")
+        lines.append(f"[timeline] capacity: {tl['capacity']}")
+        lines.append(f"[timeline] clear_cutoff: {tl['clear_cutoff']}")
     return '\n'.join(lines)
 
 
@@ -642,7 +823,7 @@ def main(argv=None):
         description='Offline baseline measurements for DS5Hub Linux foundation work')
     parser.add_argument('--section', choices=('all', 'dsp', 'mixer',
                                               'downsample', 'stream',
-                                              'latency'),
+                                              'latency', 'timeline'),
                         default='all')
     parser.add_argument('--json', metavar='PATH', default=None,
                         help='write full JSON result to PATH')
