@@ -1,8 +1,10 @@
 """Tests for haptic profiles, config keys and mixer latency stats."""
 from __future__ import annotations
 
+import copy
 import math
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -129,6 +131,323 @@ class HapticConfigTests(unittest.TestCase):
                       haptic_low_boost=1.0, haptic_detail_boost=1.0)
         self.assertNotEqual(hp.config_signature(base), hp.config_signature(changed))
         self.assertEqual(hp.resolve_from_config(changed)['output_gain'], 1.1)
+
+
+class HapticProfileValidationTests(unittest.TestCase):
+    def _base(self):
+        return hp.validate_profile(hp.BASE_GRIP_PROFILE)
+
+    def test_default_profile_is_validated_normalized_and_deep_copied(self):
+        raw = copy.deepcopy(hp.BASE_GRIP_PROFILE)
+        raw_before = copy.deepcopy(raw)
+        validated = hp.validate_profile(raw)
+        self.assertEqual(raw, raw_before)
+        self.assertEqual(set(validated), {
+            'floor_pct', 'floor_ms', 'span_hz', 'mask_floor', 'onset',
+            'accent_db', 'bands', 'output_gain'})
+        self.assertIsInstance(validated['bands'], list)
+        self.assertEqual(len(validated['bands']), 3)
+        for band in validated['bands']:
+            self.assertIsInstance(band, tuple)
+            self.assertEqual(len(band), 6)
+            for value in band:
+                self.assertIsInstance(value, float)
+        self.assertEqual(validated['bands'], hp.BASE_GRIP_PROFILE['bands'])
+        self.assertEqual(validated['output_gain'], 1.0)
+        # Deep copy: mutating the returned profile cannot touch the input.
+        validated['floor_pct'] = 99.0
+        validated['bands'][0] = (0.0, 1.0, 0.0, 0.0, 1.0, 1.0)
+        self.assertEqual(raw, raw_before)
+        again = hp.validate_profile(hp.BASE_GRIP_PROFILE)
+        self.assertEqual(again['floor_pct'], 30.0)
+        self.assertEqual(again['bands'][0], (120.0, 2000.0, -35.0, 9.0, 60.0, 65.0))
+        # Missing output_gain defaults to 1.0; tuple bands are normalized.
+        no_gain = copy.deepcopy(hp.BASE_GRIP_PROFILE)
+        no_gain.pop('output_gain')
+        no_gain['bands'] = tuple(no_gain['bands'])
+        normalized = hp.validate_profile(no_gain)
+        self.assertEqual(normalized['output_gain'], 1.0)
+        self.assertIsInstance(normalized['bands'], list)
+        self.assertEqual(normalized['bands'], hp.BASE_GRIP_PROFILE['bands'])
+
+    def test_min_max_boundaries_are_accepted(self):
+        minimum = {
+            'floor_pct': 0.1,
+            'floor_ms': 1.0,
+            'span_hz': 1.0,
+            'mask_floor': 0.0,
+            'onset': 1e-3,
+            'accent_db': -120.0,
+            'bands': [(0.0, hp.RATE / 2.0, -200.0, -240.0, 1.0, 1.0)],
+            'output_gain': 0.0,
+        }
+        maximum = {
+            'floor_pct': 100.0,
+            'floor_ms': 60000.0,
+            'span_hz': 2000.0,
+            'mask_floor': 1.0,
+            'onset': 1000.0,
+            'accent_db': 120.0,
+            'bands': [tuple([hp.RATE / 2.0 - 1.0, hp.RATE / 2.0, 0.0, 120.0,
+                             60000.0, hp.RATE / 2.0 - 1.0])],
+            'output_gain': 4.0,
+        }
+        for profile in (minimum, maximum):
+            with self.subTest(profile=profile):
+                out = hp.validate_profile(profile)
+                self.assertEqual(out['bands'], [tuple(float(v) for v in profile['bands'][0])])
+                self.assertEqual(out['output_gain'], float(profile['output_gain']))
+
+    def test_resolve_profile_boundaries_validate(self):
+        cases = (
+            {}, {'intensity': 0.0}, {'intensity': 1.5},
+            {'intensity': 99}, {'intensity': -2}, {'intensity': float('nan')},
+            {'intensity': True}, {'intensity': 'bad'},
+            {'low_boost': 0.0}, {'low_boost': 2.0}, {'low_boost': 99},
+            {'low_boost': -1}, {'low_boost': float('inf')},
+            {'detail_boost': 0.0}, {'detail_boost': 2.0},
+            {'detail_boost': 99}, {'detail_boost': float('-inf')},
+            {'intensity': 0.5, 'low_boost': 0.0, 'detail_boost': 2.0},
+        )
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                resolved = hp.resolve_profile('default', **kwargs)
+                validated = hp.validate_profile(resolved)
+                self.assertEqual(validated['bands'],
+                                 [tuple(float(v) for v in b)
+                                  for b in resolved['bands']])
+                self.assertEqual(validated['output_gain'],
+                                 float(resolved['output_gain']))
+        self.assertEqual(
+            hp.validate_profile(hp.resolve_profile(intensity=99))['output_gain'],
+            1.5)
+        invalid_preset = hp.resolve_profile('nope', intensity=1.2)
+        self.assertEqual(
+            hp.validate_profile(invalid_preset)['bands'],
+            [tuple(float(v) for v in b) for b in hp.BASE_GRIP_PROFILE['bands']])
+
+    def test_validate_profile_rejects_invalid_matrix(self):
+        def bad_with(**updates):
+            profile = self._base()
+            profile.update(updates)
+            return profile
+
+        def band_with(index, value):
+            profile = self._base()
+            bands = [list(b) for b in profile['bands']]
+            bands[0][index] = value
+            profile['bands'] = [tuple(b) for b in bands]
+            return profile
+
+        invalid = []
+        # Non-mappings / missing / unknown keys.
+        for value in (None, [], 'profile', 42, set()):
+            invalid.append(value)
+        for key in ('floor_pct', 'floor_ms', 'span_hz', 'mask_floor',
+                    'onset', 'accent_db', 'bands'):
+            profile = self._base()
+            profile.pop(key)
+            invalid.append(profile)
+        profile = self._base()
+        profile['extra'] = 1
+        invalid.append(profile)
+        # Wrong types / booleans / non-finite values on every scalar field.
+        for key in ('floor_pct', 'floor_ms', 'span_hz', 'mask_floor',
+                    'onset', 'accent_db'):
+            for value in (True, False, '30', None, [30], 1 + 2j,
+                          float('nan'), float('inf'), float('-inf')):
+                invalid.append(bad_with(**{key: value}))
+        # Wrong types / booleans / non-finite values on every band element.
+        for index in range(6):
+            for value in (True, '5', None, float('nan'), float('inf'),
+                          float('-inf')):
+                invalid.append(band_with(index, value))
+        # Out-of-range / tiny values for scalars and output_gain.
+        scalar_bounds = {
+            'floor_pct': (0.1, 100.0),
+            'floor_ms': (1.0, 60000.0),
+            'span_hz': (1.0, 2000.0),
+            'mask_floor': (0.0, 1.0),
+            'onset': (1e-3, 1000.0),
+            'accent_db': (-120.0, 120.0),
+            'output_gain': (0.0, 4.0),
+        }
+        for key, (lo, hi) in scalar_bounds.items():
+            values = [lo - 0.001, hi + 0.001, -1e9]
+            if lo > 0.0:
+                values.append(1e-9)
+            invalid.append(bad_with(**{key: values[0]}))
+            for value in values[1:]:
+                invalid.append(bad_with(**{key: value}))
+        for value in (True, '1.0', None, float('nan'), float('inf'),
+                      float('-inf')):
+            invalid.append(bad_with(output_gain=value))
+        # Invalid bands shape/count.
+        for bands in ([], (), [[0, 100, -30, 0, 10, 10]] * 9,
+                      {'0': [0, 100, -30, 0, 10, 10]},
+                      '123456', (0, 100, -30, 0, 10, 10),
+                      [[0, 100, -30, 0, 10]], [0, 100, -30, 0, 10, 10, 1],
+                      [[0, 100, -30, 0, 10, 10], 5]):
+            invalid.append(bad_with(bands=bands))
+        # Invalid band ranges and lo/hi ordering.
+        band_bad = (
+            (0, -0.001), (0, hp.RATE / 2.0), (1, hp.RATE / 2.0 + 1.0),
+            (1, 0.0), (1, -1.0), (2, -200.1), (2, 0.1),
+            (3, -240.1), (3, 120.1), (4, 0.9), (4, 60000.1),
+            (5, 0.9), (5, hp.RATE / 2.0), (4, 1e-9),
+        )
+        for index, value in band_bad:
+            invalid.append(band_with(index, value))
+
+        for profile in invalid:
+            with self.subTest(profile=repr(profile)[:120]):
+                before = repr(profile)
+                with self.assertRaises(ValueError):
+                    hp.validate_profile(profile)
+                self.assertEqual(repr(profile), before)
+
+    def test_tiny_positive_and_boundary_boost_gains_validate(self):
+        for boost in (5e-324, 1e-300, 1e-20, 3e-13):
+            for knob in ('low_boost', 'detail_boost'):
+                with self.subTest(boost=boost, knob=knob):
+                    resolved = hp.resolve_profile(**{knob: boost})
+                    validated = hp.validate_profile(resolved)
+                    self.assertEqual(
+                        validated['bands'],
+                        [tuple(float(v) for v in band)
+                         for band in resolved['bands']])
+                    for band in validated['bands']:
+                        self.assertGreaterEqual(band[3], -240.0)
+                        self.assertLessEqual(band[3], 120.0)
+                    if knob == 'low_boost':
+                        self.assertEqual(validated['bands'][0][3], -240.0)
+                    else:
+                        self.assertEqual(validated['bands'][1][3], -240.0)
+                        self.assertEqual(validated['bands'][2][3], -240.0)
+        for boost in (0.0, 5e-324, 1e-20, 3e-13, 0.5, 1.0, 2.0):
+            with self.subTest(boundary_boost=boost):
+                resolved = hp.resolve_profile(
+                    intensity=1.2, low_boost=boost, detail_boost=boost)
+                validated = hp.validate_profile(resolved)
+                self.assertEqual(
+                    validated['bands'],
+                    [tuple(float(v) for v in band)
+                     for band in resolved['bands']])
+                for band in validated['bands']:
+                    self.assertGreaterEqual(band[3], -240.0)
+                    self.assertLessEqual(band[3], 120.0)
+        for knob in ('low_boost', 'detail_boost'):
+            with self.subTest(zero_boost=knob):
+                resolved = hp.resolve_profile(**{knob: 0.0})
+                validated = hp.validate_profile(resolved)
+                if knob == 'low_boost':
+                    self.assertEqual(validated['bands'][0][3], -120.0)
+                else:
+                    self.assertEqual(validated['bands'][1][3], -120.0)
+                    self.assertEqual(validated['bands'][2][3], -120.0)
+        self.assertAlmostEqual(
+            hp.validate_profile(hp.resolve_profile(low_boost=2.0))
+            ['bands'][0][3],
+            9.0 + 20.0 * math.log10(2.0), places=9)
+        self.assertEqual(hp._boost_gain_db(5e-324, 9.0), -240.0)
+        self.assertEqual(hp._boost_gain_db(2.0, 119.0), 120.0)
+        self.assertEqual(hp._boost_gain_db(0.0, 9.0), -120.0)
+
+    def test_snapshot_signature_matches_config_signature(self):
+        class Cfg:
+            def __init__(self, **values):
+                self.values = values
+                self.calls = []
+
+            def get(self, key, default=None):
+                self.calls.append(key)
+                return self.values.get(key, default)
+
+        cases = (
+            {},
+            {'haptic_preset': 'default', 'haptic_intensity': 1.2,
+             'haptic_low_boost': 0.5, 'haptic_detail_boost': 2.0},
+            {'haptic_preset': 'nope', 'haptic_intensity': 99,
+             'haptic_low_boost': -2, 'haptic_detail_boost': float('nan')},
+            {'haptic_preset': 5, 'haptic_intensity': True,
+             'haptic_low_boost': 'bad', 'haptic_detail_boost': '1.25'},
+            {'haptic_preset': 'default', 'haptic_intensity': float('inf'),
+             'haptic_low_boost': None, 'haptic_detail_boost': -1},
+        )
+        for values in cases:
+            with self.subTest(values=values):
+                cfg = Cfg(**values)
+                profile, signature = hp.resolve_from_config_snapshot(cfg)
+                self.assertEqual(
+                    cfg.calls,
+                    ['haptic_preset', 'haptic_intensity',
+                     'haptic_low_boost', 'haptic_detail_boost'])
+                self.assertEqual(len(cfg.calls), 4)
+                cfg.calls.clear()
+                self.assertEqual(signature, hp.config_signature(cfg))
+                self.assertEqual(
+                    cfg.calls,
+                    ['haptic_preset', 'haptic_intensity',
+                     'haptic_low_boost', 'haptic_detail_boost'])
+                self.assertEqual(profile, hp.resolve_from_config(cfg))
+                hp.validate_profile(profile)
+        out_of_range = hp.resolve_from_config_snapshot(Cfg(
+            haptic_intensity=99, haptic_low_boost=-2,
+            haptic_detail_boost=float('nan')))
+        self.assertEqual(out_of_range[1], ('default', 99.0, -2.0, 1.0))
+        self.assertEqual(out_of_range[0]['output_gain'], 1.5)
+        self.assertEqual(out_of_range[0]['bands'][0][3], -120.0)
+
+    def test_snapshot_reads_each_key_once_without_mixing_generations(self):
+        class ChangingCfg:
+            def __init__(self):
+                self.calls = []
+                self.responses = {
+                    'haptic_preset': ['default'],
+                    'haptic_intensity': [0.5],
+                    'haptic_low_boost': [2.0],
+                    'haptic_detail_boost': [0.5],
+                }
+
+            def get(self, key, default=None):
+                self.calls.append(key)
+                values = self.responses.get(key, [default])
+                return values.pop(0) if len(values) > 1 else values[0]
+
+        cfg = ChangingCfg()
+        profile, signature = hp.resolve_from_config_snapshot(cfg)
+        self.assertEqual(cfg.calls, [
+            'haptic_preset', 'haptic_intensity',
+            'haptic_low_boost', 'haptic_detail_boost'])
+        self.assertEqual(signature, ('default', 0.5, 2.0, 0.5))
+        self.assertEqual(profile['output_gain'], 0.5)
+        self.assertAlmostEqual(
+            profile['bands'][0][3], 9.0 + 20.0 * math.log10(2.0), places=9)
+        self.assertAlmostEqual(
+            profile['bands'][1][3], 7.0 + 20.0 * math.log10(0.5), places=9)
+        self.assertAlmostEqual(
+            profile['bands'][2][3], 8.0 + 20.0 * math.log10(0.5), places=9)
+        hp.validate_profile(profile)
+
+    def test_profile_module_stdlib_only_and_rate_alias(self):
+        script = '\n'.join((
+            "import sys",
+            "sys.path.insert(0, sys.argv[1])",
+            "import ds5.haptic_profiles as hp",
+            "assert hp.RATE == 48000",
+            "print('NUMPY=' + str('numpy' in sys.modules))",
+            "print('DSP=' + str('ds5.dsp' in sys.modules))",
+        ))
+        proc = subprocess.run(
+            [sys.executable, '-c', script,
+             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('NUMPY=False', proc.stdout)
+        self.assertIn('DSP=False', proc.stdout)
+        from ds5 import dsp
+        self.assertEqual(dsp.RATE, hp.RATE)
+        self.assertEqual(dsp.RATE, 48000)
 
 
 class StudioMixerTests(unittest.TestCase):

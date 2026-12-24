@@ -1,5 +1,6 @@
 """Runtime: one DualSense, haptics pipeline, speaker, mic."""
 import fcntl
+import logging
 import os
 import stat
 import threading
@@ -24,6 +25,7 @@ from .sample_clock import SampleClock
 
 HOP = 480
 _UNSET = object()
+log = logging.getLogger(__name__)
 
 
 def _finite_float(value, default=0.0):
@@ -1467,19 +1469,51 @@ class Engine:
     def _make_dsp(self):
         from .dsp import HapticEngine
         from . import haptic_profiles
-        profile = haptic_profiles.resolve_from_config(self.config)
-        self._profile_signature = haptic_profiles.config_signature(self.config)
-        self._engine = HapticEngine(profile)
+        try:
+            profile, sig = haptic_profiles.resolve_from_config_snapshot(
+                self.config)
+            new_engine = HapticEngine(profile)
+        except Exception as exc:
+            log.warning('无法创建触觉 DSP，保留现有引擎: %s', exc)
+            return
+        self._engine = new_engine
+        self._profile_signature = sig
 
     def _maybe_refresh_dsp_profile(self):
         from .dsp import HapticEngine
         from . import haptic_profiles
+        if self._engine is None:
+            self._make_dsp()
+            return
         sig = haptic_profiles.config_signature(self.config)
         if sig == self._profile_signature:
             return
-        profile = haptic_profiles.resolve_from_config(self.config)
-        self._profile_signature = sig
-        self._engine = HapticEngine(profile)
+        try:
+            profile, sig2 = haptic_profiles.resolve_from_config_snapshot(
+                self.config)
+        except Exception as exc:
+            log.warning('无法读取触觉配置快照: %s', exc)
+            return
+        if sig2 == self._profile_signature:
+            return
+        reconfigure = getattr(self._engine, 'reconfigure', None)
+        if callable(reconfigure):
+            try:
+                applied = reconfigure(profile)
+            except ValueError as exc:
+                self._profile_signature = sig2
+                log.warning('触觉配置 profile 无效，保留旧 DSP: %s', exc)
+                return
+            if applied:
+                self._profile_signature = sig2
+                return
+        try:
+            new_engine = HapticEngine(profile)
+        except Exception as exc:
+            log.warning('无法重建触觉 DSP，保留现有引擎: %s', exc)
+            return
+        self._engine = new_engine
+        self._profile_signature = sig2
 
     def _setup_pipeline(self, dev):
         if not self.running.is_set():

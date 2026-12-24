@@ -5,7 +5,8 @@ Per side (left/right game audio):
   rising, quickly falling energy (music, ambience, voices); a frequency-median gives the
   broadband part. Only energy that is broadband AND above the floor counts as an impact.
   Onset detector (spectral flux 1.5-11 kHz) adds a short accent to sharp attacks.
-  Three analysis bands -> envelopes -> three carriers sized for the hand and the voice coils:
+  Analysis bands (profile-configurable, 1-8 bands; the default preset uses three) ->
+  envelopes -> one carrier per band, sized for the hand and the voice coils.  Default:
     body 65 Hz   (weight; low enough to feel heavy, high enough not to buzz)
     mid 115 Hz   (punch; the DualSense coils are most efficient around here)
     edge 165 Hz  (crisp but not shrill: clashes, clicks, footsteps)
@@ -21,9 +22,8 @@ import collections
 import math
 import numpy as np
 
-from .haptic_profiles import BASE_GRIP_PROFILE
+from .haptic_profiles import BASE_GRIP_PROFILE, RATE, validate_profile
 
-RATE = 48000
 HOP = 480            # 10 ms hop
 NFFT = 1024
 BIN_HZ = RATE / NFFT
@@ -150,6 +150,42 @@ class STFT:
         return np.abs(np.fft.rfft(self._wbuf)) * self._scale
 
 
+def _profile_copy(profile):
+    """Independent dict/list copy of a normalized profile."""
+    copy = dict(profile)
+    copy['bands'] = list(profile['bands'])
+    return copy
+
+
+def _side_profile_params(profile):
+    """Copy *profile* and derive SideAnalyzer timing and median-window parameters."""
+    profile = _profile_copy(profile)
+    rise = 1 - math.exp(-HOP / RATE / (profile['floor_ms'] / 1000))
+    fall = 1 - math.exp(
+        -HOP / RATE / (profile['floor_ms'] / 1000
+                       * profile['floor_pct'] / 100 / 4))
+    span = max(1, int(round(profile['span_hz'] / BIN_HZ))) | 1
+    return profile, rise, fall, span
+
+
+def _band_mapper_params(bands):
+    """Copy *bands* and derive BandMapper bin ranges and release factors."""
+    bands = list(bands)
+    idx = [(int(lo / BIN_HZ), max(int(lo / BIN_HZ) + 1, int(hi / BIN_HZ)))
+           for lo, hi, *_ in bands]
+    rel = np.array([math.exp(-HOP / RATE / (b[4] / 1000)) for b in bands])
+    return bands, idx, rel
+
+
+def _carrier_params(bands):
+    """Derive carrier frequencies, per-sample phase table and hop phase step."""
+    carriers = np.array([b[5] for b in bands], float)
+    n = np.arange(HOP, dtype=np.float64)
+    phases_base = (2 * np.pi / RATE) * carriers[:, None] * n[None, :]
+    dphase = 2 * np.pi * carriers * HOP / RATE
+    return carriers, phases_base, dphase
+
+
 class SideAnalyzer:
     """Spectrum -> impact spectrum per hop (sustain floor + broadband check + onset accent).
 
@@ -157,19 +193,23 @@ class SideAnalyzer:
     ambience settles into the floor while a hit pokes out of it."""
 
     def __init__(self, prof):
-        self.p = prof
+        self.p = {}
         self.H = None
-        self.rise = 1 - math.exp(-HOP / RATE / (prof['floor_ms'] / 1000))
-        self.fall = 1 - math.exp(-HOP / RATE / (prof['floor_ms'] / 1000 * prof['floor_pct'] / 100 / 4))
+        self.rise = 0.0
+        self.fall = 0.0
         self.prev_log = None
         self.flux_hist = collections.deque(maxlen=200)
         self.enhance = 0.0
         self.lock = 0
-        self.span = max(1, int(round(prof['span_hz'] / BIN_HZ))) | 1
+        self.span = 1
         self.flux_lo = int(100 / BIN_HZ); self.flux_hi = int(11000 / BIN_HZ)
         self._zero_spec = np.zeros(NFFT // 2 + 1, dtype=np.float64)
         self._zero_spec.setflags(write=False)
         self._enhance_decay = math.exp(-HOP / RATE / 0.025)
+        self._apply_profile(prof)
+
+    def _apply_profile(self, prof):
+        self.p, self.rise, self.fall, self.span = _side_profile_params(prof)
 
     def settled(self):
         return (self.H is None or float(np.max(self.H)) < 1e-9) and self.enhance < 1e-7 and self.lock == 0
@@ -240,12 +280,16 @@ class BandMapper:
     """Impact spectrum -> per-band envelopes (attack ~1 ms = immediate per hop, release per band)."""
 
     def __init__(self, bands):
-        self.bands = bands
-        self.idx = [(int(lo / BIN_HZ), max(int(lo / BIN_HZ) + 1, int(hi / BIN_HZ))) for lo, hi, *_ in bands]
+        self.bands = []
+        self.idx = []
+        self.rel = np.array([], dtype=np.float64)
         self.env = np.zeros(len(bands))
-        self.rel = np.array([math.exp(-HOP / RATE / (b[4] / 1000)) for b in bands])
         self._zeros = np.zeros(len(bands), dtype=np.float64)
         self._zeros.setflags(write=False)
+        self._apply_bands(bands)
+
+    def _apply_bands(self, bands):
+        self.bands, self.idx, self.rel = _band_mapper_params(bands)
 
     def settled(self):
         return float(np.max(self.env)) < 1e-7
@@ -295,31 +339,80 @@ def _sanitize_audio_block(block):
 
 
 class HapticEngine:
-    """Stereo game audio -> (left wave, right wave)."""
+    """Stereo game audio -> (left wave, right wave).
+
+    ``profile`` is validated and normalized on construction; invalid input
+    raises :class:`ValueError` without mutating the caller's data (this is
+    stricter than the legacy behavior, which silently defaulted an invalid
+    ``output_gain``).  ``output_gain`` is the public target value and should
+    be treated as read-only; use :meth:`reconfigure` to change it in place.
+    """
 
     def __init__(self, profile=None):
-        gp = GRIP_PROFILE if profile is None else dict(profile)
-        self.profile = gp
-        self.output_gain = float(gp.get('output_gain', 1.0))
-        if not math.isfinite(self.output_gain) or self.output_gain < 0.0:
-            self.output_gain = 1.0
+        normalized = validate_profile(
+            GRIP_PROFILE if profile is None else profile)
+        self.profile = normalized
+        self.output_gain = float(normalized['output_gain'])
+        self._output_gain_target = self.output_gain
+        self._output_gain_current = self.output_gain
         self.sl_fft, self.sr_fft = STFT(), STFT()
-        self.gl, self.gr = SideAnalyzer(gp), SideAnalyzer(gp)
-        self.ml, self.mr = BandMapper(gp['bands']), BandMapper(gp['bands'])
-        self.carriers = np.array([b[5] for b in gp['bands']], float)
+        self.gl = SideAnalyzer(normalized)
+        self.gr = SideAnalyzer(normalized)
+        self.ml = BandMapper(normalized['bands'])
+        self.mr = BandMapper(normalized['bands'])
+        self.carriers, self._phases_base, self._dphase = _carrier_params(
+            normalized['bands'])
         self.phase = np.zeros(len(self.carriers))
         self.prev_amp_l = np.zeros(len(self.carriers)); self.prev_amp_r = np.zeros(len(self.carriers))
         self.agc = AutoGain()
-        n = np.arange(HOP, dtype=np.float64)
         u = np.linspace(0.0, 1.0, HOP, dtype=np.float64)
         self._frac = (u * u * (3.0 - 2.0 * u))[None, :]
-        self._phases_base = (2 * np.pi / RATE) * self.carriers[:, None] * n[None, :]
-        self._dphase = 2 * np.pi * self.carriers * HOP / RATE
         self.right_phase = np.linspace(
             math.pi, 0.5 * math.pi, len(self.carriers))
         self._z_hop = np.zeros(HOP, dtype=np.float32); self._z_hop.setflags(write=False)
         self._zero_zeros = np.zeros(HOP, dtype=np.float64); self._zero_zeros.setflags(write=False)
         self._idle = False
+
+    def reconfigure(self, profile):
+        """Apply ``profile`` in place and return True when compatible.
+
+        Invalid/non-mapping profiles raise :class:`ValueError` with no state
+        changes.  A valid profile with a different band count returns False
+        with no state changes.  Callers must serialize ``reconfigure()`` with
+        ``process()`` (the Engine does so under its audio process lock); no
+        internal lock is taken.
+        """
+        normalized = validate_profile(profile)
+        if len(normalized['bands']) != len(self.carriers):
+            return False
+        if normalized == self.profile:
+            return True
+
+        # Build all replacement parameters first, then commit atomically.
+        side_params = [_side_profile_params(normalized) for _ in range(2)]
+        mapper_params = [_band_mapper_params(normalized['bands'])
+                         for _ in range(2)]
+        carriers, phases_base, dphase = _carrier_params(
+            normalized['bands'])
+
+        for side, (side_profile, rise, fall, span) in zip(
+                (self.gl, self.gr), side_params):
+            side.p = side_profile
+            side.rise = rise
+            side.fall = fall
+            side.span = span
+        for mapper, (bands, idx, rel) in zip(
+                (self.ml, self.mr), mapper_params):
+            mapper.bands = bands
+            mapper.idx = idx
+            mapper.rel = rel
+        self.carriers = carriers
+        self._phases_base = phases_base
+        self._dphase = dphase
+        self.profile = normalized
+        self.output_gain = float(normalized['output_gain'])
+        self._output_gain_target = self.output_gain
+        return True
 
     def _synth(self, amps, prev):
         ramp = prev[:, None] + (amps - prev)[:, None] * self._frac          # per-sample amplitude ramp
@@ -334,6 +427,8 @@ class HapticEngine:
                 and float(np.max(np.abs(self.prev_amp_r))) < 1e-6)
 
     def process(self, left, right):
+        gain_target = self._output_gain_target
+        gain_current = self._output_gain_current
         left = _sanitize_audio_block(left)
         right = _sanitize_audio_block(right)
         n = len(left)
@@ -353,6 +448,7 @@ class HapticEngine:
                             a.H = np.zeros(NFFT // 2 + 1, dtype=np.float64)
                     self._idle = True
                 self.agc.update(-180.0)
+                self._output_gain_current = gain_target
                 return self._z_hop, self._z_hop
         else:
             self._idle = False
@@ -389,7 +485,12 @@ class HapticEngine:
         self.prev_amp_l, self.prev_amp_r = al, ar
         out_l = self._z_hop if wl is self._zero_zeros else np.tanh(wl).astype(np.float32)
         out_r = self._z_hop if wr is self._zero_zeros else np.tanh(wr).astype(np.float32)
-        if self.output_gain != 1.0:
-            out_l = np.clip(out_l * self.output_gain, -1.0, 1.0).astype(np.float32)
-            out_r = np.clip(out_r * self.output_gain, -1.0, 1.0).astype(np.float32)
+        if gain_current != gain_target:
+            gain_ramp = gain_current + (gain_target - gain_current) * self._frac[0]
+            out_l = np.clip(out_l * gain_ramp, -1.0, 1.0).astype(np.float32)
+            out_r = np.clip(out_r * gain_ramp, -1.0, 1.0).astype(np.float32)
+            self._output_gain_current = gain_target
+        elif gain_target != 1.0:
+            out_l = np.clip(out_l * gain_target, -1.0, 1.0).astype(np.float32)
+            out_r = np.clip(out_r * gain_target, -1.0, 1.0).astype(np.float32)
         return out_l, out_r

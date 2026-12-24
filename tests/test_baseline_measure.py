@@ -33,6 +33,33 @@ class BaselineMeasureTests(unittest.TestCase):
         total = sum(data['output_band_energy'].values())
         self.assertAlmostEqual(total, 1.0, places=3)
 
+    def test_dsp_deterministic_fields_match_pre_change_baseline(self):
+        # Frozen from tools/baseline_measure.py --section dsp before the
+        # in-place profile reconfigure change (HEAD b736642, numpy 2.5.5).
+        data = baseline.measure_dsp(blocks=120)
+        self.assertEqual(data['blocks'], 120)
+        self.assertEqual(data['profile_bands'], [
+            [120, 2000, -35, 9, 60, 65],
+            [2000, 4200, -36, 7, 20, 115],
+            [4200, 11000, -39, 8, 11, 165],
+        ])
+        self.assertEqual(data['profile_carriers_hz'], [65, 115, 165])
+        self.assertAlmostEqual(data['output_rms'], 0.009143, places=6)
+        self.assertAlmostEqual(data['output_peak_max'], 0.023211, places=6)
+        expected_energy = {
+            'lt_120hz': 0.8197,
+            '120_340hz': 0.139322,
+            '340_800hz': 0.023177,
+            '800_1500hz': 0.00841,
+            'gt_1500hz': 0.009391,
+        }
+        self.assertEqual(set(data['output_band_energy']),
+                         set(expected_energy))
+        for key, value in expected_energy.items():
+            self.assertAlmostEqual(
+                data['output_band_energy'][key], value, places=6,
+                msg=key)
+
     def test_mixer_section_reports_response(self):
         data = baseline.measure_mixer(trials=3)
         self.assertEqual(data['trials'], 3)
