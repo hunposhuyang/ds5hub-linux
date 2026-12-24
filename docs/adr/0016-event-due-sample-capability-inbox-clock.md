@@ -297,7 +297,31 @@
   hello/welcome/事件形状与默认 status 键保持不变；关闭开关即回退。真机并发
   （事件+系统音频+扬声器+内核 FF/灯效同时运行）、真实 BT 分块/延迟下 due
   误差与真实设备重连/音频重开行为仍为 hardware pending。
-- **范围**：本版仅完成 P0-04a（协议/时间线/inbox/能力协商/时钟原点）；
-  **P0-04b 输出仲裁/ControlSink/`observe`/`enforce` 尚未实现，归 Wave3**，
-  因此 P0-04 仅部分完成；本 ADR 状态保持 Proposed，原验收 checkbox 保持
-  `[ ]`。
+- **范围（0.3.11 当时状态，历史）**：本版仅完成 P0-04a（协议/时间线/inbox/
+  能力协商/时钟原点）；当时 P0-04b 输出仲裁/`ControlSink`/`observe`/
+  `enforce` 尚未实现、归 Wave3，P0-04 仅部分完成；**P0-04b 已在 0.3.12
+  实现、P2-09 控制任务已在 0.3.13 实现**（见 ADR-0013），P0-04 离线部分
+  0.4.0 完成，真机 pending 保持。本 ADR 状态保持 Proposed，原验收 checkbox
+  保持 `[ ]`。
+
+## 实现状态（0.3.12 / 0.3.13 / 0.4.0）
+
+- **P0-04b 输出所有权（0.3.12）**：按 ADR-0013 落地 `ControlSink`/
+  `ControlCoordinator`/`off|observe|enforce`、BT `common47` base/overlay 全
+  路径、USB advisory 与默认 off 行为；**P0-04 离线部分（P0-04a + P0-04b）
+  至此完成**，默认 `event_scheduler_enabled=False`、`control_arbiter_mode=
+  'off'`，旧形状/旧键/默认路径无回归。
+- **P2-09 控制任务调度（0.3.13）**：按 ADR-0013 落地
+  `ControlTaskScheduler` 与 Engine 控制任务 API（仅 enforce 惰性创建、
+  约 20 ms host tick、只释放自有 claim、stale 检测），不新增控制任务外部
+  wire；详见 ADR-0013。
+- **0.4.0 最终状态（Wave5）**：0.4.0 范围唯一可选协议字段是本 ADR 的
+  0.3.11 向后兼容 `due_sample`/`capabilities`——默认
+  `event_scheduler_enabled=False` 不广告、旧 hello/welcome/事件形状逐字
+  兼容；Wave4/Wave5 无新增 wire/外部协议，Wave5 只读审计确认无默认路径/
+  旧配置/旧 RuntimeStatus/Bridge schema 回归。
+- **真机 pending（0.4.0 不勾选）**：并发事件+系统音频+扬声器+内核 FF/灯效
+  同时运行、真实 BT 分块/延迟下 due 调度误差、真实设备重连/音频重开/弱链路/
+  空闲恢复下的时钟原点与 pending 丢弃行为；原验收 checkbox 保持 `[ ]`。
+- **状态**：本 ADR 保持 Proposed；0.4.0 = offline foundation + opt-in，
+  不是 issue-complete。

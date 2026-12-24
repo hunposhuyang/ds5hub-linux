@@ -94,3 +94,96 @@ _Avoid_：backend hook、回调字典、鸭子类型回调
 描述音频转触觉 DSP 的频段分析、载波与输出增益的参数集合，支持 schema 校验与
 原地热重配置。
 _Avoid_：DSP 预设、haptic preset、触觉均衡器
+
+**波形总线（haptic waveform bus）**：
+位于 DSP/事件混音之后、输出阶段之前的触觉波形混合层；固定两层优先级
+**波形源优先于 legacy mixed bed**，包含 240 帧交叉淡化、raw residual/单次
+limiter/安全尾音与异常回退；默认关闭，无源时原样返回混音底床。
+_Avoid_：第二混音器、waveform mixer、第三 Source
+
+**混音底床（legacy mixed bed）**：
+现有 DSP 与事件/层经 `HapticMixer` 合成出的触觉输出，作为**波形总线**的
+下层输入；无活动波形源时逐样本透传，不作为独立混音器扩展。
+_Avoid_：bed 缓存、旧混音器、底层音频
+
+**扬声器 cue（speaker cue）**：
+本应用在扬声器/耳机 ch0/1 加性混入的有界短音频片段，不替换系统音频；
+受 cue/同步开关、单条 2 s、总容量、队列上限与淡入淡出约束。
+_Avoid_：提示音队列、speaker clip、系统提示音
+
+**延迟环（delay ring）**：
+仅正向延迟、上限 200 ms 的环形缓冲，用于延迟触觉输出（`HapticDelayRing`）
+或扬声器 cue 以对齐两侧时基；不可提前播放，超界钳制并计数。
+_Avoid_：延迟缓冲、环形队列、delay buffer
+
+**执行器响应校准（actuator response calibration）**：
+对 DualSense/Edge 左右音圈频响、极性/相位、相对灵敏度与延迟建模并在
+48 kHz 主机输出域补偿的机制；profile 为 opt-in，默认旁路。
+_Avoid_：音圈均衡、actuator EQ、触觉均衡
+
+**执行器校准 profile（actuator profile）**：
+描述单设备/传输下执行器补偿参数（极性、增益、biquad/FIR、延迟等）与
+provenance 的 schema 1 记录；按加盐设备身份/型号/传输/固件指纹匹配。
+_Avoid_：校准预设、calibration preset、补偿预设
+
+**校准来源（provenance）**：
+执行器 profile 中必填的来源声明（`kind: synthetic|external_wav`、
+`absolute_calibrated`、`research_pending`）；0.4.0 无外部证据时
+`absolute_calibrated=true` 被 fail-closed 拒绝，不生成 hardware profile。
+_Avoid_：数据来源标记、profile 元数据、外部证据
+
+**设备身份（device identity）**：
+由加盐 HMAC-SHA256 从原始 serial/uniq/MAC 派生的 32 hex `device_key` 及
+不可变快照；原始标识不进入文件名、JSON、日志或 RuntimeStatus。
+_Avoid_：设备 ID、序列号、机器码
+
+**能力模型（device capabilities）**：
+描述 DualSense/Edge 在 USB、BT 与虚拟 USB 链路下的能力表及降级语义的
+只读模型，包含已采集元数据与缓存固件快照；默认关闭不发布。
+_Avoid_：设备特性表、feature list、能力探测结果
+
+**固件快照（firmware snapshot）**：
+从 0x20 固件信息报告解析得到的只读快照，带 `source` 与
+`usable_for_profile`；仅 live/本地 live 缓存来源可用于 profile 精确匹配，
+静态缓存与合成数据不可用。
+_Avoid_：固件指纹缓存、firmware info、固件版本缓存
+
+**输出所有权（output ownership）**：
+对触觉、扬声器、扳机、灯效、麦克风等控制字段明确默认 owner 与本应用
+claim/释放规则的机制；默认不抢写内核/游戏字段，释放只针对本应用 claim。
+_Avoid_：输出锁、控制权、字段锁
+
+**控制接收端（ControlSink）**：
+统一写出已 claim 字段的抽象（BT 桥接/内存/USB hidraw advisory），只接受
+claim 字段子集与自动推导 valid flags；配套 `ControlCoordinator` 管理
+claim/冲突快照/有界释放。
+_Avoid_：控制驱动、control backend、sink 适配器
+
+**控制任务调度器（ControlTaskScheduler）**：
+在 `control_arbiter_mode='enforce'` 下由 Engine 约 20 ms host tick 驱动的
+任务/过渡调度器；只经**控制接收端**写、只释放自有 claim，明确为 host
+控制粒度而非样本级。
+_Avoid_：控制线程、任务队列、效果时间轴
+
+**采集策略（audio capture policy）**：
+`audio_capture_backend` 的 `legacy|auto|pulse|pipewire` 取值及其目标解析、
+回退与 MicBridge 采集规则；只控制采集/监听，不改变输出 backend 选择，
+默认 `legacy`。
+_Avoid_：录音后端、capture backend、采集后端选择
+
+**纯 PipeWire 监听（pure PipeWire monitor）**：
+不追加 `.monitor` 后缀、直接以 PipeWire 节点名为 target 并使用
+`-P stream.capture.sink=true` 的 opt-in 监听路径；旧 Pulse/pwcat 路径与
+默认 argv 逐字不变。
+_Avoid_：原生监听、pw-cat 监听、PipeWire 录音
+
+**延迟遥测（latency telemetry）**：
+独立的 host 侧延迟采样（固定 ring、`TELEMETRY_SCHEMA_VERSION=1`），记录
+块处理/写入/queue age/due 迟到等指标；默认关闭零开销，不扩旧 17/9/六视图
+schema。
+_Avoid_：性能日志、延迟统计器、telemetry 字段
+
+**静态延迟预算（static latency budget）**：
+列出 host/USB/BT 各组件延迟假设的静态模型；组件标记 `measured=False`/
+`pending_hardware`，只用于规划，不代表真机达标或 p50/p95 目标断言。
+_Avoid_：延迟目标值、延迟保证、实测预算

@@ -448,9 +448,9 @@ SpeakerCueLane/HapticDelayRing/真值表/时基，以及 `HapticOutputStage` 输
   `tests/test_wave3_engine_integration.py`（38 项）；默认关闭逐样本不变。
   全量 unittest **2009 tests OK（skipped=5；本机 venv 复跑 skipped=13，
   差异为 PyGObject/可选硬件 smoke 跳过）**，`git diff --check` 通过；原验收
-  checkbox 保持 `[ ]`。**P1-05 素材播放/`WaveformPlayer` 与 P1-08
-  扬声器 cue 仍 Wave4 未实现**；真机 USB/BT 实录、延迟与听感仍 pending。
-  本 ADR 状态保持 Proposed。
+  checkbox 保持 `[ ]`。P1-05 素材播放/`WaveformPlayer` 与 P1-08 扬声器 cue
+  在 0.3.12 当时仍待 Wave4 实现（历史状态；已在 0.3.13 实现，见下节）；
+  真机 USB/BT 实录、延迟与听感仍 pending。本 ADR 状态保持 Proposed。
 
 ## 实现状态（0.3.13，P1-05/P1-06/P1-08 离线部分）
 
@@ -672,3 +672,23 @@ SpeakerCueLane/HapticDelayRing/真值表/时基，以及 `HapticOutputStage` 输
     ADR-0013）。延期：CLI 跨进程控制/守护进程、外部校准证据、未核实扳机
     命名模式、3k→48k profile 反卷积、系统音频同步真机阈值。本 ADR 状态
     保持 Proposed。
+
+## 实现状态（0.4.0，Wave5 最终状态）
+
+- **离线完成（0.3.12 / 0.3.13）**：P0-01 `HapticBus`/`PcmStreamSource`
+  （0.3.12）、P1-05 素材解析/安全/manifest/播放器/Engine API/CLI list+play/
+  UI 试听/探针（0.3.13）、P1-08 cue lane/`HapticDelayRing`/离线 timebase 与
+  Engine 接线（0.3.13）以及 P1-06 输出链 stage 锚点（0.3.13）已实现，默认
+  `waveform_bus_enabled=False`/`haptic_waveform_enabled=False`/
+  `speaker_cue_enabled=False`/`speaker_sync_enabled=False`，默认逐样本/逐字节
+  保持 v0.3.8 兼容；Wave5 只读审计确认无默认路径/旧配置/旧 RuntimeStatus/
+  Bridge schema 回归。
+- **未完成/延期**：P1-05 CLI 跨进程 stop/status/本地 IPC/守护进程延期
+  （`waveform_cli_no_daemon`）；P1-08 系统音频（PipeWire 系统输出）与触觉
+  端到端同步、45k/Opus 校准/长漂移与真机延迟阈值 pending。
+- **真机 pending（0.4.0 不勾选）**：真实素材/扫频 USB/BT 听感、无爆音/丢帧/
+  欠载、长跑/省电门控；USB/BT 真实端到端延迟；至少一台 DualSense 实测
+  频响/削波/热；真实扬声器+触觉同步与 BT 模式切换/空闲恢复；原验收
+  checkbox 保持 `[ ]`。
+- **状态**：本 ADR 保持 Proposed；0.4.0 = offline foundation + opt-in，
+  不是 issue-complete。

@@ -126,11 +126,12 @@ golden vectors）验证新降采样器；实现时保留旧实现作特性开关
   `22f301df...`）；`tools/baseline_measure.py --section downsample-quality` 新增
   独立质量基线；`tests/test_bt_haptics_quality.py`、`tests/test_wave1_integration.py`
   （36 项）等覆盖；全量 unittest **1669 tests OK（skipped=4）**。
-- 离线实测指标：通带纹波 0.014122 dB（相对 100 Hz 0.009488 dB），≥1400 Hz
-  阻带衰减 60.377379 dB；100 Hz 测试音 THD quality -43.023 dB vs legacy
-  -42.358 dB（改善约 0.676 dB）；dither RNG 左右相关系数约 0.0294（独立状态）；
-  480 帧 `feed` CPU p95≈0.06 ms。
-- **未达成项（如实记录）**：残余噪声指标 `residual_rms` quality 0.2251 LSB vs
+- 离线实测指标（0.35 s baseline 口径，`tools/baseline_measure.py --section
+  downsample-quality`；0.5 s 测试口径另有数值，不混用）：通带纹波 0.014122 dB
+  （相对 100 Hz 0.009488 dB），≥1400 Hz 阻带衰减 60.377379 dB；100 Hz 测试音
+  THD quality -43.035 dB vs legacy -42.359 dB（改善约 0.676 dB）；dither RNG
+  左右相关系数约 0.0294（独立状态）；480 帧 `feed` CPU p95≈0.06 ms。
+- **未达成项（如实记录）**：残余噪声指标 `residual_rms` quality 0.2255 LSB vs
   legacy 0.1285 LSB，低电平 512/1024 同样更差——当前固定规格下原验收“底噪优于
   旧实现”**未达成，待评估**，不宣称 noise/底噪达标，原验收 checkbox 保持
   `[ ]`。

@@ -61,7 +61,7 @@ tools/install-source.sh   # 检测依赖、安装启动器/桌面入口（指向
 ./ds5ctl status           # 查看连接、电量与音频/触觉/麦克风状态
 ```
 
-首次使用前需执行一次系统权限初始化：`./install.sh` 与 `tools/install-source.sh` 会自动尝试执行，AppImage 首次运行会弹窗引导；也可手动执行 `sudo tools/setup_root.sh`（卸载：`sudo tools/setup_root.sh --uninstall`），或在界面「配置 → 一键配置系统权限」中完成。它会加载内核模块，并安装 udev 规则、权限 helper 与受限 HID 驱动 helper/sudoers。
+首次使用前需执行一次系统权限初始化：`tools/install.sh` 与 `tools/install-source.sh` 会自动尝试执行，AppImage 首次运行会弹窗引导；也可手动执行 `sudo tools/setup_root.sh`（卸载：`sudo tools/setup_root.sh --uninstall`），或在界面「配置 → 一键配置系统权限」中完成。它会加载内核模块，并安装 udev 规则、权限 helper 与受限 HID 驱动 helper/sudoers。
 
 ## 使用要点
 

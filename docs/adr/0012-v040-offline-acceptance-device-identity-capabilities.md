@@ -25,8 +25,9 @@
   信息不能破坏现有投影形状，也不能在只读投影里引入 I/O 或锁。
 
 本 ADR 只裁决 v0.4.0 的验收口径、P2-10 在 0.4.0 的 Stage A 范围，以及设备身份/
-能力/固件快照的设计契约；不声称相关代码已在 Wave0 实现。实现按第 5 节分阶段推进，
-Wave5（0.4.0）才做最终状态评审。
+能力/固件快照的设计契约；不声称相关代码已在 Wave0 实现。实现按第 2 节（2.1/2.2
+Stage A、2.3 Stage B/C 延期）与“验收标准（分层）”分阶段推进，Wave5（0.4.0）
+做最终状态评审。
 
 ## 现状基线
 
@@ -191,7 +192,7 @@ Wave5（0.4.0）才做最终状态评审。
 
 ## 验收标准（分层）
 
-### 离线验收（0.4.0 目标，Wave1 实现后评审）
+### 离线验收（0.4.0 目标，Wave2（0.3.11）实现后评审）
 
 - [ ] `ds5/device_identity.py`/`ds5/capabilities.py` 仅依赖标准库；导入不引入
   engine/bridge/audio/UI。
@@ -292,3 +293,20 @@ Wave5（0.4.0）才做最终状态评审。
   离线完成；**Stage B/C 仍延期 v0.5.x**，0.4.0 不提供多手柄同时运行；双真实
   控制器（USB/BT 混合）、真实 0x20 固件读取/断连重连/指纹变化仍为 hardware
   pending；本 ADR 状态保持 Proposed，原验收 checkbox 保持 `[ ]`。
+
+## 实现状态（0.4.0，Wave5 最终状态）
+
+- **Stage A 离线完成（0.3.11）**：设备身份/能力表/固件快照/条件 RuntimeStatus
+  发布已按本 ADR 落地，默认 `device_capabilities_enabled=False`，旧六视图/
+  `SCHEMA_VERSION=1`/旧键保持不变；详细实现与测试见上节“实现状态（0.3.11，
+  Stage A 离线完成）”。Wave5 只读审计确认默认路径/旧配置/旧 RuntimeStatus/
+  Bridge schema 无回归。
+- **Stage B/C 明确延期 v0.5.x**：按设备 profile/校准隔离、设备选择器、多
+  Engine/每设备锁、Bridge busid/port、EventServer 端口、音频卡身份匹配、
+  AudioRouting primary 与双假设备测试矩阵均不在 0.4.0 执行；0.4.0 不提供
+  多手柄同时运行，单手柄 API/配置/CLI 兼容。
+- **真机 pending（0.4.0 不勾选）**：双真实控制器（DualSense/Edge，USB/BT
+  混合）同时连接并独立输出触觉/音频；真实设备 0x20 固件读取/断连重连/指纹
+  变化；真机能力表覆盖与降级行为确认。
+- **状态**：本 ADR 保持 Proposed；原离线/真机验收 checkbox 全部保持 `[ ]`；
+  0.4.0 = offline foundation + opt-in，不是 issue-complete。

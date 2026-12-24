@@ -497,3 +497,23 @@
   策略即回退旧路径。
 - 本 ADR 状态保持 Proposed（离线部分实现，不代表真机验收完成）；原验收
   checkbox 保持 `[ ]`。
+
+## 实现状态（0.4.0，Wave5 最终状态）
+
+- **离线完成（0.3.12）**：P1-07 采集策略 `legacy|auto|pulse|pipewire`、
+  纯 PipeWire 监听/目标解析/`--target` 与 `-P stream.capture.sink=true`、
+  Engine open/refresh 同源、MicBridge 纯 PW 可达性与 `monitor_pipewire`
+  probe 已实现；默认 `audio_capture_backend='legacy'`，旧路径/旧 argv/
+  `PipeWireBackend` 旧方法/AudioRouting 不变；Wave5 只读审计确认无默认
+  路径/旧配置/旧 RuntimeStatus/Bridge schema 回归。
+- **按应用/流采集（延期，仅研究记录）**：PipeWire 流元数据、Wine/Proton/
+  插件层仅作为 spike 记录于 `docs/spikes/p1-07-pipewire-capture.md`，
+  未实现、可行性/权限/兼容性 PoC 仍 pending，不纳入 0.4.0 功能完成；
+  未来 libpipewire 另立 ADR。
+- **真机 pending（0.4.0 不勾选）**：真实 PipeWire DualSense 4 声道 sink
+  监听/非 DualSense 2ch/layout 未知拒绝、真实端到端采集延迟基线与评审
+  目标、USB/BT 两条输出延迟、纯 ALSA/纯 Pulse 回归、真实 `pw-dump`
+  fixture 跨版本、4ch 真实 `pw-cat` 接受性与版本记录；原验收 checkbox
+  保持 `[ ]`。
+- **状态**：本 ADR 保持 Proposed；0.4.0 = offline foundation + opt-in，
+  不是 issue-complete。

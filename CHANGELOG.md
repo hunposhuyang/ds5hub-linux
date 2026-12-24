@@ -2,6 +2,61 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.4.0] - 2026-12-25
+
+> v0.4.0 Wave5 收尾：**offline foundation + opt-in 能力完成，不是
+> issue-complete**。本版只做集成审计、默认关闭/旧路径回归、baseline 与文档/
+> ADR 状态收尾，**无新功能、无新配置键**；Wave4/Wave5 均无新增 wire/外部
+> 协议，0.4.0 范围唯一可选协议字段是 0.3.11 ADR-0016 的向后兼容
+> `due_sample`/`capabilities`（默认 `event_scheduler_enabled=False` 不广告，
+> 旧 hello/welcome/事件形状逐字兼容）。默认行为保持 v0.3.8 逐样本/逐字节
+> 兼容，所有新能力默认关闭或 opt-in；原验收 checkbox 保持 `[ ]`；真机
+> pending 与 P2-10 Stage B/C（v0.5.x）不变。
+
+### 变更（Changed）
+
+- 集成审计与发布收尾：更新 `docs/roadmap-issues.md`、ADR-0004/0012–0018 与
+  ADR 索引说明、`GLOSSARY.md`（v0.4.0 关键术语）与 `README.md` 安装脚本路径；
+  `VERSION` 更新为 `0.4.0`；`ds5/__init__.py` 版本 fallback 同步为 `0.4.0`，
+  `tests/test_audio_probe.py` 增加 `monitor_pipewire`/旧 `monitor` 文案直接断言
+  （+3 项测试，总测试数 2382）。无新功能/配置变化，旧 `DEFAULTS` 16 键、
+  默认 argv、旧 golden、`RuntimeStatus` 六视图/`SCHEMA_VERSION=1`、
+  `Bridge.observe()` 9 键与 `debug_metrics()` 17 键保持不变。
+- 文档统一 P0-02 数值为 `tools/baseline_measure.py --section
+  downsample-quality` 的 0.35 s baseline 口径（100 Hz THD quality
+  `-43.035 dB` vs legacy `-42.359 dB`，改善约 `0.676 dB`；`residual_rms`
+  `0.2255 LSB` vs legacy `0.1285 LSB`，仍更差）；历史 0.3.10 条目按同口径
+  校正并注明时长，不混用 0.5 s 测试口径。
+
+### 已知未达成 / pending（不宣称硬件达标）
+
+- P0-02：`residual_rms`/noise floor 仍劣于 legacy（`0.2255` vs `0.1285 LSB`，
+  THD 改善约 `0.676 dB`，0.35 s baseline 口径）；固定规格下原验收“底噪优于
+  旧实现”未达成，默认保持 legacy，BT A/B 与切默认 pending。
+- P1-06：未生成 hardware profile；DualSense 实测频响/补偿前后/热/削波/左右
+  一致性 pending，3k→48k 反卷积研究 pending。
+- P1-08：系统音频（PipeWire 系统输出）与触觉同步、45k/Opus 校准/长漂移与
+  真机延迟阈值 pending。
+- P2-09：未核实扳机模式（feedback/resistance/weapon/bow/vibration 等）无命名
+  API，仅 `effect_off()`/调用方原始 11 字节；真机模式字节 capture/共存 pending。
+- P2-10：仅 Stage A 离线完成，Stage B/C 延期 v0.5.x；双真实控制器 pending。
+- 其余真机 pending 不变：P0-01 USB/BT 实录/听感、P0-03 USB/BT p50/p95 与
+  0x10 弱链路、P0-04 并发/内核 FF 实测、P1-05 真实素材听感/长跑/省电、
+  P1-07 真实 PipeWire 4ch/端到端延迟/ALSA-Pulse 回归/真实 pw-dump fixture；
+  P1-07 按应用/流采集仅研究记录并延期。
+
+### 验证（Verification）
+
+- 全量 unittest **2382 tests OK（skipped=5）**。
+- `tools/baseline_measure.py --section all` 通过。
+- `tools/ds5_benchmark.py --mode boundary --strict` 与
+  `--mode performance --strict` 通过。
+- `tools/gen_haptic_fir.py --check` 通过。
+- Wave5 只读审计确认：无默认路径、旧配置（旧 16 键 `DEFAULTS`/默认 argv/
+  golden）、旧 `RuntimeStatus` 六视图/`SCHEMA_VERSION=1` 与 `Bridge` schema
+  （`observe()` 9 键、`debug_metrics()` 17 键）回归；原验收 checkbox 均保持
+  `[ ]`；无新增密钥/凭据/隐私数据。
+
 ## [0.3.13] - 2026-12-24
 
 > v0.4.0 Wave4：交付 P1-05 触觉素材播放、P1-06 执行器响应校准离线部分、
@@ -422,13 +477,13 @@
 
 ### 新增
 
-- P0-02 高品质蓝牙降采样（opt-in）：新增 `ds5/bt_haptic_fir.py`（512 taps、16 phases×32、Kaiser β=5.65、cutoff 1200 Hz、线性相位、Q1.23 int32 系数常量表、int64 累加、round-half-away-from-zero、群延迟 255.5 样本=5.323 ms）与 `ds5/btcodec.py` `QualityHapticDownsampler`（直接 48k→3k 16:1、512 输入帧→32 帧/64 B、clamp `[-128,127]`；TPDF dither 左右声道独立 PRNG、一阶误差反馈噪声整形默认关闭、零输入仅 `none/none` 严格全零；`flush`/`reset`/`close` 语义；默认仍为旧 `HapticDownsampler`/`legacy`）。新增 `tools/gen_haptic_fir.py`（生成/校验常量表，`--check` 通过，校验和 `22f301df...`）、`tools/baseline_measure.py --section downsample-quality` 与 `tests/test_bt_haptics_quality.py`；离线实测通带纹波 0.014122 dB（相对 100 Hz 0.009488 dB）、≥1400 Hz 阻带衰减 60.377379 dB、100 Hz THD quality -43.023 dB vs legacy -42.358 dB（改善约 0.676 dB）、dither 左右相关系数约 0.0294、480 帧 CPU p95≈0.06 ms。
+- P0-02 高品质蓝牙降采样（opt-in）：新增 `ds5/bt_haptic_fir.py`（512 taps、16 phases×32、Kaiser β=5.65、cutoff 1200 Hz、线性相位、Q1.23 int32 系数常量表、int64 累加、round-half-away-from-zero、群延迟 255.5 样本=5.323 ms）与 `ds5/btcodec.py` `QualityHapticDownsampler`（直接 48k→3k 16:1、512 输入帧→32 帧/64 B、clamp `[-128,127]`；TPDF dither 左右声道独立 PRNG、一阶误差反馈噪声整形默认关闭、零输入仅 `none/none` 严格全零；`flush`/`reset`/`close` 语义；默认仍为旧 `HapticDownsampler`/`legacy`）。新增 `tools/gen_haptic_fir.py`（生成/校验常量表，`--check` 通过，校验和 `22f301df...`）、`tools/baseline_measure.py --section downsample-quality` 与 `tests/test_bt_haptics_quality.py`；离线实测（0.35 s baseline 口径，`tools/baseline_measure.py --section downsample-quality`；0.5 s 测试口径另有数值，不混用）通带纹波 0.014122 dB（相对 100 Hz 0.009488 dB）、≥1400 Hz 阻带衰减 60.377379 dB、100 Hz THD quality -43.035 dB vs legacy -42.359 dB（改善约 0.676 dB）、dither 左右相关系数约 0.0294、480 帧 CPU p95≈0.06 ms。
 - P0-03 延迟能力（host 侧离线）：新增 `ds5/latency_telemetry.py`（仅标准库、默认关闭零计时/零分配、固定 600 ring、`TELEMETRY_SCHEMA_VERSION=1`、60 s host ppm、`time.monotonic_ns` 默认基准）、`ds5/latency_budget.py`（静态组件表，`measured=False`/`pending_hardware`，output process 规则 `10 if latency==20 else max(1, latency//2)`）、`tools/latency_probe.py`（`--generate`/`--analyze` 合成标记 WAV 与错误码；硬件录制 pending）、`RuntimeStatus.telemetry()` 独立视图（六视图/`SCHEMA_VERSION=1` 不变）与 `tests/test_latency_telemetry.py`/`test_latency_budget.py`/`test_latency_probe.py`。
 
 ### 变更
 
 - 接线与兼容：`AudioTuning` 配置透传（默认 20/10 argv 逐字不变）；`bt_haptic_silence_level`/`bt_max_pending_packets`/`bt_iso_out_queue_max`/`bt_stream_latency_byte {16,32,64}` 与 quality/dither/NS 经 Config→Engine/Bridge/BtStreamPipeline 接线；Engine/MonitorTap/Bridge 增加默认关闭的遥测钩子；新增 `tests/test_wave1_integration.py`（36 项）。旧 `downsample` baseline、旧默认 argv、旧 golden 与 `debug_metrics()` 17 键/`Bridge.observe()` 9 键/六视图均不变。
-- 已知差距（如实记录）：quality `residual_rms` 0.2251 LSB vs legacy 0.1285 LSB，低电平 512/1024 同样更差；当前固定规格下原验收“底噪优于旧实现”未达成，待评估，不宣称 noise/底噪达标。默认仍未切换，真机 A/B 后是否切默认 pending。
+- 已知差距（如实记录，0.35 s baseline 口径，`tools/baseline_measure.py --section downsample-quality`；0.5 s 测试口径另有数值，不混用）：quality `residual_rms` 0.2255 LSB vs legacy 0.1285 LSB，低电平 512/1024 同样更差；当前固定规格下原验收“底噪优于旧实现”未达成，待评估，不宣称 noise/底噪达标。默认仍未切换，真机 A/B 后是否切默认 pending。
 - 文档：ADR-0004、ADR-0015 追加“实现状态（0.3.10）”小节，ADR-0002 追加实现状态注记；`docs/roadmap-issues.md` 更新 P0-02/P0-03 的 v0.4.0 状态（checkbox 保持 `[ ]`）；更新本变更记录与 `VERSION`。
 
 ### 构建与测试

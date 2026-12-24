@@ -35,6 +35,10 @@
 | [0017](0017-audio-capture-policy-pure-pipewire.md) | 低延迟采集策略与纯 PipeWire 监听 | Proposed |
 | [0018](0018-actuator-response-calibration.md) | 执行器响应校准模型与补偿位置 | Proposed |
 
+> 说明：0012–0018 保持 `Proposed`（沿用 0001–0011 惯例）；各 ADR 文末实现状态
+> 记录 0.4.0 离线范围与 hardware pending，原验收 checkbox 保持 `[ ]`。状态列
+> 表示设计决策状态，不表示真机验收完成。
+
 ## 基线测量
 
 `tools/baseline_measure.py` 提供离线、可复现的当前基线数据（DSP 性能、事件延迟、

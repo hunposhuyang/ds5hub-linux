@@ -18,13 +18,23 @@
   或通过 opt-in 配置启用。路线图 10 项 Issue 的完成定义（含真机项）需真机验收
   后才能关闭；本文件“v0.4.0 状态”只描述离线范围、pending 与延期，不修改原始
   验收文本的未勾选状态。
-- 当前进度：**Wave0–Wave4 已完成，当前版本 `0.3.13`**（P1-05/P1-06/P1-08/P2-09
-  离线部分已实现，默认关闭/opt-in，配置键与默认路径不变）；**Wave5 `0.4.0`
-  收尾待做**（只做集成审计/默认关闭回归/baseline/文档与 ADR 状态，无新功能）。
-  当前全量 unittest **2379 tests OK（skipped=5）**；原验收 checkbox 均保持 `[ ]`。
+- 当前进度：**Wave0–Wave5 已完成，当前版本 `0.4.0`**（Wave0–Wave4 交付
+  offline foundation 与 opt-in 能力，默认关闭/配置键与默认路径不变；Wave5
+  仅做集成审计/默认关闭回归/baseline/文档与 ADR 状态收尾，无新功能/配置
+  变化）。**0.4.0 = offline foundation + opt-in 能力完成，不是
+  issue-complete**；当前全量 unittest **2382 tests OK（skipped=5）**；原验收
+  checkbox 均保持 `[ ]`。Wave4/Wave5 无新增 wire/外部协议；0.4.0 范围唯一
+  可选协议字段是 0.3.11 ADR-0016 的向后兼容 `due_sample`/`capabilities`
+  （默认 `event_scheduler_enabled=False` 不广告、旧形状逐字兼容）。
+- Wave5 验证摘要（0.4.0）：全量 unittest **2382 tests OK（skipped=5）**；
+  `tools/baseline_measure.py --section all` 通过；`tools/ds5_benchmark.py
+  --mode boundary --strict` 与 `--mode performance --strict` 通过；
+  `tools/gen_haptic_fir.py --check` 通过；Wave5 只读审计确认无默认路径/旧
+  配置（旧 16 键 `DEFAULTS`/默认 argv/golden）/旧 `RuntimeStatus` 六视图/
+  `SCHEMA_VERSION=1`/旧 `Bridge` schema 回归。
 - 版本节奏：Wave0 `0.3.9`（ADR/roadmap/配置 schema）→ Wave1 `0.3.10` →
   Wave2 `0.3.11` → Wave3 `0.3.12` → Wave4 `0.3.13` → Wave5 `0.4.0`（只做集成
-  审计/默认关闭回归/baseline/文档与 ADR 状态，无新功能）。
+  审计/默认关闭回归/baseline/文档与 ADR 状态，无新功能；0.4.0 已完成）。
 - 全局真机 pending 清单：P0-01 USB/BT 实录/素材/延迟；P0-02 BT A/B/切默认；
   P0-03 USB/BT p50/p95/0x10 弱链路；P0-04 并发/内核 FF 实测；P1-05 真实素材
   USB/BT 听感/长跑/省电；P1-06 至少一台 DualSense 实测频响/补偿前后/热/削波；
@@ -82,6 +92,9 @@
 - **真机 pending（不勾选原 checkbox）**：48 kHz 扫频与真实素材经 USB/BT 实录
   与听感、无爆音/丢帧、真实延迟；长跑/省电门控。
 - **延期项**：无（素材播放细节归 P1-05）。
+- **0.4.0 验收结论**：离线部分完成（0.3.12/0.3.13，默认关），真机 USB/BT
+  实录与听感/延迟仍 pending；原验收 checkbox 保持 `[ ]`，0.4.0 不宣称真机
+  无爆音/丢帧。
 
 ### P0-02 · 高品质蓝牙降采样链
 
@@ -115,12 +128,15 @@
   属性）；旧 `downsample`/旧默认 argv/golden 不变；启动构造注入、不支持流中
   热切换。**默认仍为 `legacy`**（`bt_haptics_downsampler='legacy'`，非法→
   legacy）。
-- **实测与未达成子项（如实记录）**：通带纹波 0.014122 dB（相对 100 Hz
-  0.009488 dB）、≥1400 Hz 阻带衰减 60.377379 dB；100 Hz THD quality -43.023 dB
-  vs legacy -42.358 dB（改善约 0.676 dB）；dither 左右相关系数约 0.0294；480
-  帧 p95≈0.06 ms。但 `residual_rms` quality 0.2251 LSB vs legacy 0.1285 LSB，
-  低电平 512/1024 同样更差——**固定规格下原验收“底噪/噪声优于旧实现”子项
-  未达成，已记录，不宣称 noise 达标**；原验收 checkbox 保持 `[ ]`。
+- **实测与未达成子项（如实记录，0.35 s baseline 口径）**：以
+  `tools/baseline_measure.py --section downsample-quality` 当前口径：通带纹波
+  0.014122 dB（相对 100 Hz 0.009488 dB）、≥1400 Hz 阻带衰减 60.377379 dB；
+  100 Hz THD quality -43.035 dB vs legacy -42.359 dB（改善约 0.676 dB）；
+  dither 左右相关系数约 0.0294；480 帧 p95≈0.06 ms。但 `residual_rms`
+  quality 0.2255 LSB vs legacy 0.1285 LSB，低电平 512/1024 同样更差——
+  **固定规格下原验收“底噪/噪声优于旧实现”子项未达成，已记录，不宣称 noise
+  达标**；原验收 checkbox 保持 `[ ]`。以上为 0.35 s baseline 口径；测试另有
+  0.5 s 口径数值，两者不混用。
 - **验收口径修订（v0.4.0）**：原验收第 3 条“实机 A/B 后可切默认”修订为：
   0.4.0 **不切默认**，保持 legacy 默认并保留回退/选择开关；切默认需真机 A/B
   后再评估。
@@ -128,6 +144,10 @@
   无异常噪声）、弱蓝牙链路与省电门控回归、切默认决策；dither/噪声整形主观
   收益与高频噪声验证。
 - **延期项**：无（切默认不属 0.4.0 交付）。
+- **0.4.0 验收结论**：离线部分完成（quality opt-in、legacy 默认、频响/THD/
+  baseline/工具与回归通过）；固定规格下 residual/noise floor 仍劣于 legacy
+  的未达成子项已如实记录，不宣称底噪达标；真机 A/B、弱链路/省电与切默认
+  决策仍 pending，原验收 checkbox 保持 `[ ]`。
 
 ### P0-03 · 低延迟与缓冲工程
 
@@ -176,6 +196,10 @@
   （`latency_probe` 回环录制）、评审目标裁决、`0x10` 弱蓝牙链路/长空闲恢复
   稳定性、BT 45k/真机 ≥10 min 漂移测量。
 - **延期项**：无（延迟目标数值裁决与弱链路实测不属 0.4.0）。
+- **0.4.0 验收结论**：离线部分完成（遥测/静态预算/探针工具/配置透传与
+  `cue_drain_ms` 接线通过）；不宣称 p50/p95 达标，USB/BT 端到端延迟实测、
+  评审目标裁决、`0x10` 弱链路与 BT 长时漂移仍 pending，原验收 checkbox
+  保持 `[ ]`。
 
 ### P0-04 · 统一输出调度器
 
@@ -241,6 +265,9 @@
   真实设备 `observe` 冲突记录与 `enforce` 共存；停止/关闭在真实设备上的资源
   释放行为。
 - **延期项**：无（多手柄多实例归 P2-10）。
+- **0.4.0 验收结论**：离线部分完成（P0-04a 0.3.11 + P0-04b 0.3.12，默认
+  off/opt-in），真实并发/内核 FF/灯效/扳机共存 pending；原验收 checkbox
+  保持 `[ ]`。
 
 ## P1 · 体验还原骨架
 
@@ -332,6 +359,9 @@
   长跑/欠载、空闲省电门控仍生效、真实设备上的 CPU/内存/延迟表现。
 - **延期项**：CLI 跨进程控制/本地 IPC/守护进程（`waveform stop|status` 当前
   明确返回 `waveform_cli_no_daemon`），后续版本另立方案。
+- **0.4.0 验收结论**：离线部分完成（0.3.13，默认关）；CLI 跨进程控制/
+  守护进程延期，真实素材 USB/BT 听感/长跑/省电 pending；原验收 checkbox
+  保持 `[ ]`。
 
 ### P1-06 · 执行器响应校准
 
@@ -420,6 +450,9 @@
   链路效果与 3k→48k 转换研究、真实手柄执行测量协议与生成 profile 可用性。
 - **延期项**：3k 录制到 48k profile 的反卷积/群延迟补偿（研究/pending）；
   外部校准证据链路（0.4.0 无证据来源，fail-closed 拒绝）。
+- **0.4.0 验收结论**：离线部分完成（0.3.13，默认关，**未生成 hardware
+  profile**）；至少一台 DualSense 实测频响/补偿前后/热/削波 pending，3k→48k
+  研究 pending；原验收 checkbox 保持 `[ ]`。
 
 ### P1-07 · 低延迟采集与接入
 
@@ -485,6 +518,9 @@
 - **延期项**：按应用/流采集（PipeWire 流元数据、Wine/Proton/插件层）仅
   研究记录（`docs/spikes/p1-07-pipewire-capture.md`），未实现，可行性/权限/
   兼容性 PoC 仍 pending，不纳入 0.4.0 功能完成；未来 libpipewire 另立 ADR。
+- **0.4.0 验收结论**：离线部分完成（0.3.12，opt-in，默认 `legacy`）；按
+  应用/流采集仅研究记录并延期（未实现），真实 PipeWire 4ch/端到端延迟/
+  ALSA-Pulse 回归/真实 `pw-dump` fixture pending；原验收 checkbox 保持 `[ ]`。
 
 ### P1-08 · 扬声器 × 触觉同步
 
@@ -569,6 +605,9 @@
   恢复无爆破音/截断、听感。
 - **延期项**：无（Opus 替换不在范围；45k/Opus 真机校准与系统音频同步阈值
   仍 pending）。
+- **0.4.0 验收结论**：离线部分完成（0.3.13，默认关；限定为 cue lane +
+  haptic delay ring + 离线 timebase 模型）；系统音频与触觉同步、45k/Opus
+  校准/长漂移与真机延迟阈值 pending；原验收 checkbox 保持 `[ ]`。
 
 ## P2 · 官方功能完整度
 
@@ -624,7 +663,7 @@
     `tests/test_control_observe_bt_app_intent.py`、`tests/test_bridge_control_paths.py`、
     `tests/test_wave3_engine_integration.py`（38 项）、
     `tests/test_control_tasks.py`、`tests/test_wave4_control_engine_integration.py`
-    与 `tests/test_runtime_status.py` 控制快照用例；全量 unittest **2379
+    与 `tests/test_runtime_status.py` 控制快照用例；全量 unittest **2382
     tests OK（skipped=5）**。性能 worst-case 默认关闭/全 opt-in 见 P1-05；
     control task scheduler 不在该 opt-in 场景内（arbiter off）。
 - **验收口径修订（v0.4.0）**：原验收“常见效果模式覆盖”**不在 0.4.0 完成**：
@@ -640,6 +679,9 @@
   不被误清；异常退出/断连恢复行为。
 - **延期项**：未核实扳机效果模式/命名 API（需可验证协议资料后另立 ADR）；
   外部 wire/TCP 控制接口；CLI 守护进程/本地 IPC 跨进程控制。
+- **0.4.0 验收结论**：离线控制任务/所有权部分完成（0.3.12/0.3.13，默认
+  off）；未核实扳机模式无命名 API（仅 `effect_off()`/原始 11B），真机模式
+  字节 capture/共存 pending；原验收 checkbox 保持 `[ ]`。
 
 ### P2-10 · 多手柄与能力模型
 
@@ -689,6 +731,9 @@
   多手柄同时运行；原验收第 1 条“两台控制器同时连接并独立输出”保持真机
   pending，Stage B/C 落地后由真机回归关闭。单手柄 API/配置/CLI 兼容与默认
   路径无回归由离线回归测试覆盖。
+- **0.4.0 验收结论**：仅 Stage A 离线完成（0.3.11，默认关）；Stage B/C
+  延期 v0.5.x，双真实控制器（USB/BT 混合）pending；原验收 checkbox 保持
+  `[ ]`，0.4.0 不宣称支持多手柄同时运行。
 
 ## 通用完成定义（DoD）
 

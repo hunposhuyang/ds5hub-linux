@@ -378,10 +378,12 @@
   通过 `--check`（校验和 `22f301df...`）；`tools/baseline_measure.py --section
   downsample-quality`、`tests/test_bt_haptics_quality.py` 与
   `tests/test_wave1_integration.py`（36 项）等覆盖；旧 `downsample`/旧默认 argv/
-  golden 不变。离线实测：通带纹波 0.014122 dB（相对 100 Hz 0.009488 dB）、
-  ≥1400 Hz 阻带衰减 60.377379 dB、100 Hz THD quality -43.023 dB vs legacy
-  -42.358 dB（改善约 0.676 dB）、dither 左右相关系数约 0.0294、480 帧 p95≈0.06 ms。
-  **残余噪声 caveat（与 ADR-0004 一致）**：`residual_rms` quality 0.2251 LSB vs
+  golden 不变。离线实测（0.35 s baseline 口径，`tools/baseline_measure.py
+  --section downsample-quality`；0.5 s 测试口径另有数值，不混用）：通带纹波
+  0.014122 dB（相对 100 Hz 0.009488 dB）、≥1400 Hz 阻带衰减 60.377379 dB、
+  100 Hz THD quality -43.035 dB vs legacy -42.359 dB（改善约 0.676 dB）、
+  dither 左右相关系数约 0.0294、480 帧 p95≈0.06 ms。
+  **残余噪声 caveat（与 ADR-0004 一致）**：`residual_rms` quality 0.2255 LSB vs
   legacy 0.1285 LSB，低电平 512/1024 同样更差；当前固定规格下“底噪优于旧实现”
   未达成，已如实记录，不宣称 noise 达标。默认仍为 `legacy`，真机 A/B 与切默认
   pending。
@@ -402,3 +404,43 @@
   --strict` 通过。真机 USB/BT 端到端 p50/p95 与目标值仍 pending，不宣称达标。
 - 本 ADR 状态保持 Proposed（部分实现，不代表验收完成）；原验收 checkbox 保持
   `[ ]`。
+
+## 实现状态（0.4.0，Wave5 最终状态）
+
+- **P0-02（quality opt-in，默认 legacy）**：`QualityHapticDownsampler` 保持
+  opt-in，默认 `bt_haptics_downsampler='legacy'`，dither/噪声整形默认关闭；
+  离线指标见上节（0.35 s baseline 口径），但 `residual_rms`/noise floor
+  仍劣于 legacy（`0.2255 LSB` vs `0.1285 LSB`，THD 改善约 `0.676 dB`），
+  原验收“底噪/噪声优于旧实现”未达成，不宣称 noise 达标；真机 A/B 与切默认
+  pending；原验收 checkbox 保持 `[ ]`。
+- **P0-03（host 侧测量/静态预算，0.4.0 完成离线范围）**：仅交付
+  `LatencyTelemetry`、静态 `latency_budget.py`、`latency_probe.py`
+  与队列/延迟字节配置透传；**无 p50/p95 延迟目标断言**，预算组件标注
+  `measured=False`/`pending_hardware`；真实 USB/BT 端到端延迟、`0x10`
+  弱链路/长空闲恢复、45k/BT ≥10 min 漂移 pending；原验收 checkbox
+  保持 `[ ]`。
+- **配置不变**：旧 `DEFAULTS` 16 键 + `OPT_IN_DEFAULTS`/`CONFIG_SCHEMA`
+  34 个 opt-in 键（16+34）保持不变；新键默认不进 `Config.data`，旧默认
+  argv/旧 golden/六视图/`SCHEMA_VERSION=1` 无回归（Wave5 只读审计确认）。
+- **真机 pending**：BT 扫频/真实音效 A/B、quality 255 阈值与 dither/NS
+  主观收益/高频噪声、切默认决策、USB/BT p50/p95 与评审目标、弱蓝牙链路/
+  长空闲恢复、真实控制器缓冲/Opus lookahead 确认、45k/真机漂移。
+- **状态**：本 ADR 保持 Proposed；原验收 checkbox 全部保持 `[ ]`；0.4.0 =
+  offline foundation + opt-in，不是 issue-complete。
+
+### USB/BT 回环测量步骤（hardware pending，真机后执行）
+
+1. 生成标记：运行 `tools/latency_probe.py --generate marker.wav --markers
+   markers.json` 输出 48 kHz stereo PCM16 合成标记 WAV 与 markers JSON
+   （脉冲/短 burst，无版权素材）。
+2. 回环录制：USB 与 BT 分开进行——USB 直连与蓝牙/桥接分别播放标记并录制
+   实际输出；两次录制分别保存，不混用路径/采样率/声道信息，记录设备与
+   负载环境。
+3. 离线分析：对每份录制运行 `tools/latency_probe.py --analyze recorded.wav
+   markers.json`，校验 48 kHz/stereo/finite/未削波并计算标记到达延迟
+   p50/p95/max 与错误码。
+4. 记录结果：分别记录 USB/BT 的 p50/p95/max、样本长度与失败错误码；
+   覆盖静音门控/空闲恢复场景（含 0x32/0x36 省电切换后恢复）以及弱链路/
+   长空闲恢复，不跨环境比较绝对数。
+5. 上述步骤在真机后执行并向 `latency_budget.py`/路线图回填实测与评审目标；
+   0.4.0 不宣称 p50/p95 目标达标，不伪造实测。

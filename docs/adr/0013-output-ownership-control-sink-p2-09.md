@@ -185,9 +185,12 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
 - `ControlTaskScheduler`：由 Engine `_tick` 以约 20 ms 显式注入 clock 驱动，
   明确为 **host control 粒度**，任务切换在下一 tick 生效，不宣称样本级；覆盖
   任务开始/结束/取消重算/释放栈，取消幂等，只经 `ControlSink` 写。
-- **无外部 wire**：0.4.0 不扩事件服务/TCP/CLI 外部协议，只提供本地 API
-  （Engine/ControlCoordinator/CLI 可选状态读取）；未来若暴露 wire，需另立
-  capability/版本/限流/所有权 ADR。
+- **无外部 wire（仅限 P2-09 控制任务）**：P2-09 控制任务在 0.4.0 不扩事件
+  服务/TCP/CLI 外部协议，只提供本地 API（Engine/ControlCoordinator/CLI 可选
+  状态读取）；**ADR-0016 的 0.3.11 向后兼容可选 `due_sample`/`capabilities`
+  是 0.4.0 范围唯一协议字段扩展**（默认 `event_scheduler_enabled=False`
+  不广告、旧形状逐字兼容），不属于控制任务 wire。未来若为控制任务暴露 wire，
+  需另立 capability/版本/限流/所有权 ADR。
 - 进程异常退出**无看门狗**：依赖 OS 关闭句柄与设备自身/后续 stop 清理；不承诺
   断电级恢复；文档明写。
 
@@ -261,7 +264,8 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
   不中断其余；`_unmute_mic_report` 与 overlay 交错不覆盖 owned 字段。
 - [ ] 快照固定键集合；`error_message` 截断/脱敏；`RuntimeStatus.telemetry()
   ['control']` 与 `Engine.control_status()` 同 schema；17/9/六视图不变。
-- [ ] 0.4.0 无外部 wire/TCP 扩展；本地 API 测试；默认 off 路径完整回归。
+- [ ] P2-09 控制任务 0.4.0 无外部 wire/TCP 扩展（ADR-0016 的 0.3.11 可选
+  `due_sample`/`capabilities` 除外）；本地 API 测试；默认 off 路径完整回归。
 
 ### 真机验收（hardware pending，0.4.0 不勾选）
 
@@ -352,7 +356,8 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
   复跑 skipped=13，差异为 PyGObject/可选硬件 smoke 跳过）**，
   `git diff --check` 通过。**P0-04 离线部分至此完成（P0-04a + P0-04b）**；真机
   并发/内核 FF/灯效/扳机共存仍 pending；P2-09 控制任务/灯效/扳机 raw payload
-  调度仍 Wave4 未实现。本 ADR 状态保持 Proposed，原验收 checkbox 保持
+  调度在 0.3.12 当时仍待 Wave4 实现（历史状态；控制任务调度已在 0.3.13 实现
+  离线部分，见下节）。本 ADR 状态保持 Proposed，原验收 checkbox 保持
   `[ ]`。
 
 ## 实现状态（0.3.13，P2-09 控制任务调度离线部分）
@@ -387,8 +392,10 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
     `Engine._tick` 抛出；Engine 调用处再包裹防御。
   - task_id 规则：1..64 字符，仅 ASCII `[A-Za-z0-9_.:-]`；非法或被篡改的
     spec 在 claim 前拒绝（`control_task_invalid_id`），不生成任务/claim。
-  - 不新增外部 wire/TCP/CLI/事件服务协议；无看门狗（进程异常退出依赖 OS
-    关闭句柄与既有清理路径，不承诺断电级恢复）；调度器本身不创建线程。
+  - 不新增控制任务外部 wire/TCP/CLI/事件服务协议（ADR-0016 的 0.3.11 可选
+    `due_sample`/`capabilities` 为 0.4.0 范围唯一向后兼容协议字段，默认不
+    广告、旧形状兼容）；无看门狗（进程异常退出依赖 OS 关闭句柄与既有清理
+    路径，不承诺断电级恢复）；调度器本身不创建线程。
 - **Engine API 固定结构（冻结）**：
   - `control_task_start(spec)` 返回固定 4 键
     `{'ok', 'task_id', 'error', 'message'}`；非 enforce 返回
@@ -415,3 +422,20 @@ P2-09 规范门禁与释放/快照结构；不声称代码已实现。
   unittest **2379 tests OK（skipped=5）**；`git diff --check` 通过。原验收
   checkbox 保持 `[ ]`；真机灯效/扳机共存、内核 FF 冲突与异常退出恢复仍
   pending；本 ADR 状态保持 Proposed。
+
+## 实现状态（0.4.0，Wave5 最终状态）
+
+- **P0-04b 离线完成（0.3.12）与 P2-09 控制任务离线部分（0.3.13）**：按本
+  ADR 落地 `ControlSink`/`ControlCoordinator`/`off|observe|enforce`/
+  `ControlTaskScheduler`/Engine API 与固定快照 schema；默认
+  `control_arbiter_mode='off'`，旧停止 trigger-off、默认路径/旧配置/旧
+  RuntimeStatus/Bridge schema 无回归（Wave5 只读审计确认）。
+- **P2-09 验收结论**：离线控制任务/所有权部分完成，但原“常见效果模式覆盖”
+  未达成——未核实扳机模式无命名 API，仅内置 `effect_off()` 与调用方原始
+  11 字节 payload；真机灯效/扳机共存、内核/FF 冲突、真实模式字节 capture
+  与异常退出/断连恢复仍 hardware pending；原验收 checkbox 保持 `[ ]`。
+- **外部协议边界**：0.4.0 不扩控制任务外部 wire/TCP/CLI/事件服务协议；
+  ADR-0016 的 0.3.11 可选 `due_sample`/`capabilities` 是 0.4.0 范围唯一可选
+  wire 扩展（默认 `event_scheduler_enabled=False` 不广告、旧形状逐字兼容）。
+- **状态**：本 ADR 保持 Proposed；原验收 checkbox 全部保持 `[ ]`；0.4.0 =
+  offline foundation + opt-in，不是 issue-complete。

@@ -347,3 +347,24 @@
     原验收 checkbox 保持 `[ ]`；真机频响/补偿前后对比/热/削波/左右一致性、
     真实 BT 3 kHz 链路与 3k→48k 反卷积/群延迟补偿研究、真实手柄测量协议
     验证仍 pending；**未生成 hardware profile**；本 ADR 状态保持 Proposed。
+
+## 实现状态（0.4.0，Wave5 最终状态）
+
+- **离线完成（0.3.13）**：P1-06 执行器 profile schema/存储/选择/补偿器/
+  输出 stage/`fit_actuator_model.py` 已实现；默认
+  `haptic_compensation_enabled=False`，不加载/不执行，无匹配/禁用/失败
+  逐样本旁路；**未生成 hardware profile**，现有摇杆校准协议/UI 不变；
+  Wave5 只读审计确认无默认路径/旧配置/旧 RuntimeStatus/Bridge schema 回归。
+- **external evidence fail-closed**：0.4.0 无外部校准证据来源，
+  `ProfileStore.load/save` 与 `select_profile` 默认拒绝
+  `absolute_calibrated=true`（`absolute_calibration_requires_external_evidence`），
+  `fit_actuator_model.py --external-evidence` 返回
+  `external_evidence_not_supported` 且不写输出。
+- **延期/研究 pending**：BT 3 kHz 录制到 48 kHz profile 的反卷积/群延迟
+  补偿；完整外部校准证据链路。
+- **真机 pending（0.4.0 不勾选）**：至少一台 DualSense 实测频响与补偿前后
+  对比、左右/不同设备一致性与评审阈值、热/削波/过热风险、真实素材听感与
+  长期稳定性、真实 BT 3 kHz S8 链路下 profile 效果、真实手柄测量协议与
+  生成的 profile 可用性；原验收 checkbox 保持 `[ ]`。
+- **状态**：本 ADR 保持 Proposed；0.4.0 = offline foundation + opt-in，
+  不是 issue-complete。
