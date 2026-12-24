@@ -2,6 +2,29 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.3] - 2026-12-24
+
+### 新增
+
+- 新增只读运行状态投影 `ds5/runtime_status.py`（仅标准库，`SCHEMA_VERSION=1`），提供 `overview`/`haptics`/`debug`/`live`/`input`/`calibration` 六个视图与叶子 provider 接缝 `RuntimeSources`；`RuntimeStatus.from_engine_like()` 仅用于 UI fake 回退。
+- `Bridge` 新增公开只读观察接口：`BridgeBackend.mic_summary()`、`Bridge.mic_summary()`、`Bridge.mic_status()`（pass-through 保留异常/非 dict/缺键分支）与 `Bridge.observe(include_metrics=True)`（不取 `Bridge.lock`、不调用带副作用的 `Bridge.running`、逐字段容错、metrics/mic 隔离、非原子 best-effort）。
+
+### 变更
+
+- `Engine.runtime_status()` 每次返回动态绑定的轻量投影；`haptic_status()`/`debug_snapshot()`/`debug_input()`/`calibration_availability()` 改为薄委托，保持 legacy 键、类型（如 tuple）、默认值、中文提示与诊断包格式；投影不做二次 mic 清零，清零归生产者。
+- `Engine.status` 继续作为桥接状态/警告/健康度权威，现有 126 处写入保持兼容未重构；`Engine` 内部桥接读取改走公开观察接口，`_bridge_cond` 内只复制引用而不持锁调用 Bridge，`_sync_virtual_mic`/`_sync_mic`/`_bridge_step_owned` 不再直接穿透 `bridge.backend`；`debug_metrics()` 17 键不变；`DebugState.live_snapshot()` 新增不含输出的轻量视图。
+- 总览/触觉/调试/校准界面与 `ds5ctl status` 迁移到投影视图：50 ms 调试刷新用 `live()`、0.5 s 遥测用 `debug()`，校准 tick 与自动外圈只用轻量 input（不再调用 `debug_snapshot()`）；CLI `status` 输出文本逐字不变；`ui/tray.py` 未改。
+- 范围不含 P0-03/P0-04 延迟预算与输出仲裁；已知问题 #11/#12/#13 未在本版修复。
+
+### 构建与测试
+
+- 新增 `tests/test_runtime_status.py` 等投影、Bridge 观察接口、Engine 动态绑定与 UI/CLI 迁移测试；完整测试 1262 项通过、4 项跳过。
+- 基线确定性字段保持一致，`tools/ds5_benchmark.py --mode boundary --strict` 通过。
+
+### 文档
+
+- 新增 `docs/adr/0006-runtime-status-projection.md`，`docs/adr/README.md` 索引加入 0006；`GLOSSARY.md` 新增运行状态与运行状态投影；更新本变更记录与 `VERSION`。
+
 ## [0.3.2] - 2026-12-24
 
 ### 新增
