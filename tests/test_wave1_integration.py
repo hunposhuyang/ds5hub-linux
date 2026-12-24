@@ -1101,11 +1101,13 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         self.assertIsNotNone(out.buf)
 
         rt = eng.runtime_status()
-        self.assertEqual(rt.telemetry(), eng.telemetry_snapshot())
+        self.assertEqual(
+            rt.telemetry(),
+            {**eng.telemetry_snapshot(), 'control': eng.control_status()})
         self.assertEqual(rt.telemetry()['schema'], 1)
         self.assertEqual(
             set(rt.telemetry()),
-            set(SNAPSHOT_FIELDS) | {'schema', 'enabled'})
+            set(SNAPSHOT_FIELDS) | {'schema', 'enabled', 'control'})
 
         self.assertEqual(SCHEMA_VERSION, 1)
         self.assertEqual(set(rt.overview()), {

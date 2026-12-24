@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 
+from . import audio_capture, control_sink
 from . import config as cfgmod
 from . import haptic_catalog, hidproto, triggers
 from .audio import AudioTuning
@@ -50,6 +51,24 @@ from .sample_clock import SampleClock
 HOP = 480
 _UNSET = object()
 log = logging.getLogger(__name__)
+
+_SPEAKER_CLAIM_FIELDS = (
+    control_sink.HEADPHONE_VOLUME,
+    control_sink.SPEAKER_VOLUME,
+    control_sink.AUDIO_CONTROL,
+    control_sink.AUDIO_CONTROL2,
+)
+
+
+def _default_control_snapshot():
+    """Return a fresh fixed-schema control ownership snapshot (mode off)."""
+    return {
+        'mode': 'off',
+        'claims': [],
+        'foreign_write_conflicts': {},
+        'pending_unreleased': [],
+        'release_failures': [],
+    }
 
 
 def _finite_float(value, default=0.0):
@@ -311,6 +330,80 @@ class PadLink:
                     self.error = str(exc) or type(exc).__name__
 
 
+class ObservedLink:
+    """Delegating :class:`PadLink` wrapper recording app control intent.
+
+    Installed only for ``control_arbiter_mode='observe'``.  Every attribute
+    and method is delegated to the wrapped link; ``send_output`` records the
+    app's control fields/values/valid flags before forwarding the exact same
+    call unchanged.  ``write`` is forwarded untouched and never interpreted
+    as app control intent.  Recording failures are isolated so output bytes
+    and timing are never affected.
+    """
+
+    def __init__(self, link, engine):
+        object.__setattr__(self, '_link', link)
+        object.__setattr__(self, '_engine', engine)
+
+    def __getattr__(self, name):
+        return getattr(self._link, name)
+
+    def __setattr__(self, name, value):
+        if name in ('_link', '_engine'):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._link, name, value)
+
+    def write(self, data):
+        return self._link.write(data)
+
+    def _record_intent(self, fields):
+        try:
+            engine = self._engine
+            if engine is None:
+                return
+            raw = bytes(hidproto.usb_output(**fields))
+            common = raw[1:1 + hidproto.COMMON_SIZE]
+            present = control_sink.valid_fields_in_common(common)
+            if not present:
+                return
+            values = {
+                field: control_sink.read_field_from_common(common, field)
+                for field in present
+            }
+            valid_flags = {
+                'valid_flag0': common[0],
+                'valid_flag1': common[1],
+                'valid_flag2': common[38],
+            }
+            dev = getattr(self._link, 'dev', None)
+            virtual = bool(getattr(dev, 'virtual', False))
+            if virtual:
+                bridge = None
+                getter = getattr(engine, '_current_bridge', None)
+                if callable(getter):
+                    try:
+                        bridge = getter()
+                    except Exception:
+                        bridge = None
+                note = getattr(bridge, 'note_app_control_write', None)
+                if callable(note):
+                    try:
+                        note(sorted(present), values, valid_flags)
+                    except Exception:
+                        pass
+            else:
+                recorder = getattr(engine, '_record_usb_observed_app', None)
+                if callable(recorder):
+                    recorder(present, values, valid_flags)
+        except Exception:
+            pass
+
+    def send_output(self, **fields):
+        self._record_intent(fields)
+        return self._link.send_output(**fields)
+
+
 class Engine:
     def __init__(self, config: cfgmod.Config, manage_bridge=True, clock=None,
                  identity_store=None):
@@ -350,7 +443,8 @@ class Engine:
                        'default_sink': '', 'default_sink_is_dualsense': False,
                        'default_sink_warning': None,
                        'default_sink_restored': False,
-                       'can_switch_default_sink': False}
+                       'can_switch_default_sink': False,
+                       'control_error': None}
         self._bridge = None
         self._bridge_lock = threading.RLock()
         self._bridge_cond = threading.Condition(self._bridge_lock)
@@ -371,6 +465,8 @@ class Engine:
         self._using_pw = False
         self._default_sink = ''
         self._tap_channels = 2
+        self._capture_mode = ''
+        self._monitor_target = ''
         self._tap_lock = threading.Lock()
         self._audio_io_lock = threading.RLock()
         self._audio_process_lock = threading.Lock()
@@ -385,6 +481,13 @@ class Engine:
         # Kept at 1.0: the user's sink volume is respected as-is (no
         # inverse-cubic boost / saturation).
         self._haptic_comp = 1.0
+        self._usb_control_coordinator = None
+        self._usb_control_claim = None
+        self._speaker_claim = None
+        self._speaker_claim_coordinator = None
+        self._usb_observed_app = {}
+        self._haptic_bus = None
+        self._haptic_bus_paused = False
         self._routing = AudioRouting(clock=clock or time.monotonic)
         self._bridge_cleanup_retry = None
         self._bridge_cleanup_retry_at = 0.0
@@ -741,6 +844,109 @@ class Engine:
             capture_sink=capture_sink,
             capture_policy=capture_policy)
 
+    def _control_arbiter_mode(self):
+        config = self.config
+        try:
+            mode = config.sanitize(
+                'control_arbiter_mode',
+                config.get('control_arbiter_mode', 'off'))
+        except Exception:
+            mode = 'off'
+        if mode not in ('off', 'observe', 'enforce'):
+            mode = 'off'
+        return mode
+
+    def _current_control_coordinator(self):
+        coordinator = getattr(self, '_usb_control_coordinator', None)
+        if coordinator is not None:
+            return coordinator
+        bridge = self._current_bridge()
+        if bridge is None:
+            return None
+        try:
+            coordinator = getattr(bridge, 'control_coordinator', None)
+        except Exception:
+            coordinator = None
+        return coordinator
+
+    def _speaker_control_coordinator(self):
+        return self._current_control_coordinator()
+
+    def _record_usb_observed_app(self, fields, values, valid_flags):
+        try:
+            self._usb_observed_app = {
+                'fields': sorted(fields),
+                'values': dict(values),
+                'valid_flags': dict(valid_flags),
+            }
+        except Exception:
+            pass
+
+    def _set_speaker_claim(self, coordinator, claim):
+        if (coordinator is not None
+                and coordinator is getattr(
+                    self, '_usb_control_coordinator', None)):
+            self._usb_control_claim = claim
+        else:
+            self._speaker_claim = claim
+
+    def _clear_speaker_claim_refs(self):
+        self._usb_control_claim = None
+        self._speaker_claim = None
+        self._speaker_claim_coordinator = None
+
+    def control_status(self):
+        """Return the fixed-schema current control ownership snapshot.
+
+        Prefers the Engine-owned USB coordinator, then the Bridge backend
+        coordinator, then the Bridge's own snapshot fallback.  With no
+        active coordinator the fixed ``mode='off'`` defaults are returned.
+        """
+        coordinator = self._current_control_coordinator()
+        if coordinator is not None:
+            getter = getattr(coordinator, 'snapshot', None)
+            if callable(getter):
+                try:
+                    snapshot = getter()
+                    if isinstance(snapshot, dict):
+                        return snapshot
+                except Exception:
+                    pass
+            return _default_control_snapshot()
+        bridge = self._current_bridge()
+        if bridge is not None:
+            for name in ('control_snapshot', 'control_status'):
+                getter = getattr(bridge, name, None)
+                if not callable(getter):
+                    continue
+                try:
+                    snapshot = getter()
+                except Exception:
+                    snapshot = None
+                if isinstance(snapshot, dict):
+                    return snapshot
+        return _default_control_snapshot()
+
+    def control_snapshot(self):
+        return self.control_status()
+
+    def _sync_haptic_bus(self, *, force=False):
+        config = self.config
+        try:
+            enabled = bool(config.sanitize(
+                'waveform_bus_enabled',
+                config.get('waveform_bus_enabled', False)))
+        except Exception:
+            enabled = False
+        if not enabled:
+            self._haptic_bus = None
+            self._haptic_bus_paused = False
+            return
+        if force or getattr(self, '_haptic_bus', None) is None:
+            from .haptic_bus import HapticBus
+            self._haptic_bus = HapticBus()
+            self._haptic_bus_paused = False
+
     def _bridge_backend_options(self):
         config = self.config
         downsampler = config.sanitize(
@@ -966,7 +1172,8 @@ class Engine:
             sample_pos=lambda: self._sample_clock.position,
             stale_blocks=lambda: self._stale_blocks,
             calibration_session=lambda: self._calibration_session,
-            telemetry=lambda: self._telemetry.snapshot(),
+            telemetry=lambda: {**self._telemetry.snapshot(),
+                               'control': self.control_status()},
             capabilities=capabilities_provider,
         )
         return RuntimeStatus(sources)
@@ -1345,6 +1552,7 @@ class Engine:
             self.running.set()
             try:
                 self._sample_clock = SampleClock(48000)
+                self._sync_haptic_bus(force=True)
                 self._capture_default_sink_baseline()
                 self._start_event_server()
                 self._run_thread = threading.Thread(
@@ -1714,25 +1922,29 @@ class Engine:
             if bt is not None:
                 bridge_kwargs = {
                     'backend_options': self._bridge_backend_options,
+                    'control_arbiter_mode': self._control_arbiter_mode(),
                 }
                 if self._identity_store is not None:
                     bridge_kwargs['identity_store'] = self._identity_store
-                try:
-                    b = Bridge(**bridge_kwargs)
-                except TypeError as exc:
-                    if ('identity_store' in str(exc)
-                            and 'identity_store' in bridge_kwargs):
-                        bridge_kwargs.pop('identity_store', None)
-                        try:
-                            b = Bridge(**bridge_kwargs)
-                        except TypeError as exc2:
-                            if 'backend_options' not in str(exc2):
-                                raise
+                while True:
+                    try:
+                        b = Bridge(**bridge_kwargs)
+                        break
+                    except TypeError as exc:
+                        message = str(exc)
+                        if ('identity_store' in message
+                                and 'identity_store' in bridge_kwargs):
+                            bridge_kwargs.pop('identity_store', None)
+                            continue
+                        if ('control_arbiter_mode' in message
+                                and 'control_arbiter_mode' in bridge_kwargs):
+                            bridge_kwargs.pop('control_arbiter_mode', None)
+                            continue
+                        if ('backend_options' in message
+                                and 'backend_options' in bridge_kwargs):
+                            # Legacy/zero-argument Bridge test doubles.
                             b = Bridge()
-                    elif 'backend_options' in str(exc):
-                        # Legacy/zero-argument Bridge test doubles.
-                        b = Bridge()
-                    else:
+                            break
                         raise
                 b.debug_state = self._debug
                 if hasattr(b, 'set_mic_controls'):
@@ -1873,11 +2085,31 @@ class Engine:
             # Events that arrived while no device was available are stale.
             self._discard_pending_events()
             try:
-                self.link = PadLink(dev, debug=self._debug)
+                link = PadLink(dev, debug=self._debug)
             except Exception as exc:
                 self.status['error'] = str(exc)
                 time.sleep(1.0)
                 continue
+            mode = self._control_arbiter_mode()
+            self._usb_control_coordinator = None
+            self._usb_control_claim = None
+            self._speaker_claim = None
+            self._speaker_claim_coordinator = None
+            self._usb_observed_app = {}
+            self.status['control_error'] = None
+            if (mode == 'enforce'
+                    and not bool(getattr(dev, 'virtual', False))):
+                try:
+                    self._usb_control_coordinator = (
+                        control_sink.ControlCoordinator(
+                            control_sink.HidrawControlSink(link),
+                            mode='enforce'))
+                except Exception:
+                    self._usb_control_coordinator = None
+            if mode == 'observe':
+                self.link = ObservedLink(link, self)
+            else:
+                self.link = link
             if (not self.running.is_set()
                     or generation != self._generation):
                 link = self.link
@@ -2096,6 +2328,7 @@ class Engine:
                 self.config.get('latency_telemetry_enabled', False))
         if not self.running.is_set():
             return False
+        self._sync_haptic_bus(force=False)
         self._retire_audio_thread()
         try:
             from .audio import list_dualsense_cards
@@ -2207,17 +2440,83 @@ class Engine:
         now = time.monotonic()
         if not force and now < getattr(self, '_monitor_retry_at', 0.0):
             return False
-        cap = backend.capability('monitor')
+        tuning = self._audio_tuning()
+        policy = tuning.capture_policy
+        has_policy = (
+            callable(getattr(backend, 'monitor_policy_capability', None))
+            and callable(getattr(backend, 'open_monitor_policy', None)))
+        if policy == 'legacy' or not has_policy:
+            cap = backend.capability('monitor')
+            if not cap.ok:
+                self._swap_tap(None)
+                self._default_sink = ''
+                self._tap_channels = 2
+                self.status['monitor'] = False
+                self.status['monitor_error'] = cap.reason or '系统音频监听不可用'
+                self._monitor_retry_at = now + 5.0
+                return False
+            try:
+                tap = backend.open_monitor(self._sink)
+            except Exception as exc:
+                stale_tap = None
+                with self._audio_io_lock:
+                    with self._tap_lock:
+                        current = self._tap
+                        alive = (current is not None
+                                 and bool(getattr(current, 'active', True)))
+                        if not alive:
+                            self._tap = None
+                            stale_tap = current
+                if stale_tap is not None:
+                    try:
+                        stale_tap.close()
+                    except Exception:
+                        pass
+                if not alive:
+                    self._default_sink = ''
+                    self._tap_channels = 2
+                    self.status['monitor'] = False
+                self.status['monitor_error'] = str(exc)
+                self._monitor_retry_at = now + 3.0
+                return False
+            default = self._routing.current_default(
+                BackendSinkCommands(backend))
+            setter = getattr(tap, 'set_telemetry', None)
+            if callable(setter):
+                try:
+                    setter(self._telemetry)
+                except Exception:
+                    pass
+            self._swap_tap(tap)
+            self._default_sink = default
+            self._tap_channels = int(getattr(tap, 'channels', 2))
+            self.status['monitor'] = True
+            self.status['monitor_error'] = None
+            self._monitor_retry_at = 0.0
+            if str(self.status.get('error', '')).startswith('tap:'):
+                self.status['error'] = None
+            return True
+        cap = backend.monitor_policy_capability(policy)
         if not cap.ok:
             self._swap_tap(None)
             self._default_sink = ''
+            self._monitor_target = ''
             self._tap_channels = 2
             self.status['monitor'] = False
             self.status['monitor_error'] = cap.reason or '系统音频监听不可用'
             self._monitor_retry_at = now + 5.0
             return False
+        routing_default = ''
+        if policy in ('pulse', 'auto'):
+            try:
+                routing_default = self._observe_default_snapshot(
+                    backend, wait=True).default_sink
+            except Exception:
+                routing_default = ''
         try:
-            tap = backend.open_monitor(self._sink)
+            tap = backend.open_monitor_policy(
+                self._sink, policy=policy, tuning=tuning,
+                default_sink=routing_default)
         except Exception as exc:
             stale_tap = None
             with self._audio_io_lock:
@@ -2235,13 +2534,12 @@ class Engine:
                     pass
             if not alive:
                 self._default_sink = ''
+                self._monitor_target = ''
                 self._tap_channels = 2
                 self.status['monitor'] = False
             self.status['monitor_error'] = str(exc)
             self._monitor_retry_at = now + 3.0
             return False
-        default = self._routing.current_default(
-            BackendSinkCommands(backend))
         setter = getattr(tap, 'set_telemetry', None)
         if callable(setter):
             try:
@@ -2249,8 +2547,10 @@ class Engine:
             except Exception:
                 pass
         self._swap_tap(tap)
-        self._default_sink = default
-        self._tap_channels = int(getattr(tap, 'channels', 2))
+        self._capture_mode = getattr(tap, 'capture_mode', 'legacy')
+        self._monitor_target = getattr(tap, 'target', '') or ''
+        self._default_sink = self._monitor_target
+        self._tap_channels = int(tap.channels)
         self.status['monitor'] = True
         self.status['monitor_error'] = None
         self._monitor_retry_at = 0.0
@@ -2276,28 +2576,96 @@ class Engine:
         audio_thread = getattr(self, '_audio_thread', None)
         if audio_thread is not None and not _thread_alive(audio_thread):
             return
-        snapshot = self._observe_default_snapshot(
-            backend=backend, wait=False)
-        if not snapshot.fresh:
+        tuning = self._audio_tuning()
+        policy = tuning.capture_policy
+        has_policy = (
+            callable(getattr(backend, 'monitor_policy_capability', None))
+            and callable(getattr(backend, 'open_monitor_policy', None)))
+        if policy == 'legacy' or not has_policy:
+            snapshot = self._observe_default_snapshot(
+                backend=backend, wait=False)
+            if not snapshot.fresh:
+                return
+            default = snapshot.default_sink
+            cap = backend.capability('monitor')
+            if not cap.ok:
+                if self.status.get('monitor') or self._tap is not None:
+                    self._try_open_monitor(force=True)
+                return
+            with self._tap_lock:
+                tap = self._tap
+            tap_alive = (tap is not None
+                         and bool(getattr(tap, 'active', True)))
+            try:
+                from . import audio as audio_mod
+                plan = audio_mod.resolve_monitor_plan(
+                    self._sink, default, backend.sink_channels)
+                want_channels = plan.channels
+            except Exception:
+                want_channels = 0
+            if (tap_alive and default == self._default_sink
+                    and want_channels == self._tap_channels):
+                return
+            if tap is not None and not tap_alive:
+                stale_tap = None
+                with self._audio_io_lock:
+                    with self._tap_lock:
+                        if self._tap is tap:
+                            self._tap = None
+                            stale_tap = tap
+                if stale_tap is not None:
+                    try:
+                        stale_tap.close()
+                    except Exception:
+                        pass
+                self.status['monitor'] = False
+            self._try_open_monitor()
             return
-        default = snapshot.default_sink
-        cap = backend.capability('monitor')
-        if not cap.ok:
-            if self.status.get('monitor') or self._tap is not None:
-                self._try_open_monitor(force=True)
-            return
+        from . import audio as audio_mod
+        mode = getattr(self, '_capture_mode', '') or ''
+        if mode not in ('pulse', 'pipewire'):
+            if policy in ('pulse', 'pipewire'):
+                mode = policy
+            else:
+                self._try_open_monitor()
+                return
+        if mode == 'pulse':
+            routing_default = ''
+            try:
+                routing_default = self._observe_default_snapshot(
+                    backend=backend, wait=False).default_sink
+            except Exception:
+                routing_default = ''
+            target = audio_capture.resolve_monitor_target(
+                'pulse', tuning, engine_sink=self._sink,
+                routing_default=routing_default)
+            try:
+                plan = audio_capture.resolve_capture_monitor_plan(
+                    target,
+                    sink_channels_fn=audio_mod.pulse_sink_channels)
+                want_channels = plan.channels
+            except Exception:
+                want_channels = 0
+        else:
+            try:
+                pw_default = audio_mod.pw_default_sink()
+            except Exception:
+                pw_default = None
+            target = audio_capture.resolve_monitor_target(
+                'pipewire', tuning, engine_sink=self._sink,
+                pw_default=pw_default)
+            try:
+                plan = audio_capture.monitor_plan_for_mode(
+                    'pipewire', target)
+                want_channels = plan.channels
+            except Exception:
+                want_channels = None
         with self._tap_lock:
             tap = self._tap
         tap_alive = (tap is not None
                      and bool(getattr(tap, 'active', True)))
-        try:
-            from . import audio as audio_mod
-            plan = audio_mod.resolve_monitor_plan(
-                self._sink, default, backend.sink_channels)
-            want_channels = plan.channels
-        except Exception:
-            want_channels = 0
-        if (tap_alive and default == self._default_sink
+        if (tap_alive
+                and target == getattr(self, '_monitor_target', '')
                 and want_channels == self._tap_channels):
             return
         if tap is not None and not tap_alive:
@@ -2421,7 +2789,16 @@ class Engine:
         self.status.update(snapshot.status_fields())
         self._backend = None
         self._default_sink = ''
+        self._capture_mode = ''
+        self._monitor_target = ''
         self._tap_channels = 2
+        bus = getattr(self, '_haptic_bus', None)
+        if bus is not None:
+            try:
+                bus.reset(clear_sources=True)
+            except Exception:
+                pass
+        self._haptic_bus_paused = False
         self.status['audio'] = False
         self.status['haptics'] = False
         self.status['monitor'] = False
@@ -2739,12 +3116,51 @@ class Engine:
             self._set_mic_inactive('手柄麦克风源未就绪（缺少音频卡 ID）')
             self._mic_retry_at = now + 1.5
             return
-        try:
-            source = backend.find_source(card)
-            lookup_err = None
-        except Exception as exc:
-            source = None
-            lookup_err = f'{type(exc).__name__}: {exc}'
+        tuning = self._audio_tuning()
+        policy = tuning.capture_policy
+        if policy not in ('pulse', 'pipewire', 'auto'):
+            policy = 'legacy'
+        pulse_source = None
+        pw_source = None
+        lookup_err = None
+        if policy == 'legacy':
+            try:
+                source = backend.find_source(card)
+                lookup_err = None
+            except Exception as exc:
+                source = None
+                lookup_err = f'{type(exc).__name__}: {exc}'
+        elif policy == 'pulse':
+            from . import audio as audio_mod
+            try:
+                source = audio_mod.find_pulse_source_for_card(card)
+                lookup_err = None
+            except Exception as exc:
+                source = None
+                lookup_err = f'{type(exc).__name__}: {exc}'
+        elif policy == 'pipewire':
+            from . import audio as audio_mod
+            try:
+                source = audio_mod.find_source_for_card(card)
+                lookup_err = None
+            except Exception as exc:
+                source = None
+                lookup_err = f'{type(exc).__name__}: {exc}'
+        else:
+            from . import audio as audio_mod
+            errors = []
+            try:
+                pulse_source = audio_mod.find_pulse_source_for_card(card)
+            except Exception as exc:
+                pulse_source = None
+                errors.append(f'{type(exc).__name__}: {exc}')
+            try:
+                pw_source = audio_mod.find_source_for_card(card)
+            except Exception as exc:
+                pw_source = None
+                errors.append(f'{type(exc).__name__}: {exc}')
+            source = pulse_source or pw_source
+            lookup_err = '; '.join(errors) if errors else None
         if not source:
             msg = lookup_err or f'手柄麦克风源未就绪（card={card_id or "?"}）'
             self._set_mic_inactive(msg)
@@ -2755,11 +3171,20 @@ class Engine:
             return
         try:
             from .mic import MicBridge
-            tuning = self._audio_tuning()
             mic_kwargs = dict(
                 source=source, strength=strength,
                 threshold_db=threshold, rnnoise=rnnoise_on,
                 backend=backend, routing=self._routing)
+            if policy == 'pulse':
+                mic_kwargs['capture_policy'] = 'pulse'
+                mic_kwargs['capture_backend'] = 'parec'
+            elif policy == 'pipewire':
+                mic_kwargs['capture_policy'] = 'pipewire'
+                mic_kwargs['capture_backend'] = 'pwcat'
+            elif policy == 'auto':
+                mic_kwargs['capture_policy'] = 'auto'
+                mic_kwargs['capture_backend'] = 'auto'
+                mic_kwargs['source_pipewire'] = pw_source
             if (tuning.capture_latency_ms != 20
                     or tuning.capture_process_time_ms != 10):
                 mic_kwargs['capture_latency_ms'] = tuning.capture_latency_ms
@@ -2959,6 +3384,7 @@ class Engine:
                          if clock is _UNSET else clock)
             mixer_obj = (getattr(self, '_haptic_mixer', None)
                          if mixer is _UNSET else mixer)
+            bus = getattr(self, '_haptic_bus', None)
             advance_len = HOP
             wl = wr = None
             mixer_ms = None
@@ -2975,6 +3401,9 @@ class Engine:
                     # The mixer is still invoked with enabled=False for its
                     # cleanup side effects, but its returned audio must never
                     # pollute the silent output or the planned sample advance.
+                    if bus is not None:
+                        bus.pause()
+                        self._haptic_bus_paused = True
                     silent = np.zeros(HOP, np.float32)
                     if tel_enabled:
                         m0 = time.perf_counter()
@@ -3004,6 +3433,17 @@ class Engine:
                             mixer_ms = (time.perf_counter() - m0) * 1000.0
                     else:
                         wl, wr = self._apply_mixer(mixer_obj, wl, wr, True)
+                    if bus is not None:
+                        if (getattr(self, '_haptic_bus_paused', False)
+                                or getattr(bus, 'paused', False) is True):
+                            bus.resume()
+                            self._haptic_bus_paused = False
+                        start_sample = (clock_obj.position
+                                        if clock_obj is not None else 0)
+                        render_waveform = not self._sink_mute
+                        wl, wr = bus.render(
+                            wl, wr, start_sample,
+                            render_waveform=render_waveform)
                     advance_len = len(wl)
                 if advance_len < 0:
                     advance_len = 0
@@ -3105,6 +3545,65 @@ class Engine:
         off = triggers.effect_off()
         link.send_output(right_effect=off, left_effect=off)
 
+    @staticmethod
+    def _release_report_failed(report):
+        if report is None:
+            return False
+        if isinstance(report, bool):
+            return not report
+        try:
+            return int(getattr(report, 'failed', 0)) > 0
+        except Exception:
+            return bool(getattr(report, 'failed', False))
+
+    def _release_coordinator_in_close(self, coordinator, label, errors):
+        if coordinator is None:
+            return
+        try:
+            report = coordinator.release_all(
+                max_attempts=2, retry_delay_ms=5)
+        except Exception as exc:
+            errors.append(f'{label}: {type(exc).__name__}: {exc}')
+            return
+        if self._release_report_failed(report):
+            try:
+                attempts = getattr(report, 'attempts', None)
+                failed = getattr(report, 'failed', None)
+            except Exception:
+                attempts = failed = None
+            detail = ''
+            if failed is not None or attempts is not None:
+                detail = f' (failed={failed}, attempts={attempts})'
+            errors.append(f'{label}: release failed{detail}')
+
+    def _release_control_on_close(self):
+        errors = []
+        usb_coordinator = getattr(self, '_usb_control_coordinator', None)
+        self._release_coordinator_in_close(
+            usb_coordinator, 'usb control', errors)
+        bridge = self._current_bridge()
+        bridge_coordinator = None
+        if bridge is not None:
+            try:
+                bridge_coordinator = getattr(
+                    bridge, 'control_coordinator', None)
+            except Exception:
+                bridge_coordinator = None
+        if (bridge_coordinator is not None
+                and bridge_coordinator is not usb_coordinator):
+            self._release_coordinator_in_close(
+                bridge_coordinator, 'bridge control', errors)
+        self._usb_control_coordinator = None
+        self._usb_control_claim = None
+        self._speaker_claim = None
+        self._speaker_claim_coordinator = None
+        self._usb_observed_app = {}
+        self._speaker_sig = None
+        if errors:
+            message = '; '.join(errors)
+            self.status['control_error'] = message
+            self._record_status_error(f'control: {message}')
+
     def _close_link(self, link=None):
         if link is None:
             link = self.link
@@ -3118,10 +3617,13 @@ class Engine:
                 self.release_calibration_session()
             except Exception:
                 self._calibration_hold = False
-        try:
-            self._apply_triggers_off(link)
-        except Exception:
-            pass
+        if self._control_arbiter_mode() == 'enforce':
+            self._release_control_on_close()
+        else:
+            try:
+                self._apply_triggers_off(link)
+            except Exception:
+                pass
         close_error = None
         try:
             link.close()
@@ -3158,18 +3660,84 @@ class Engine:
                     audio_control=path, audio_control2=preamp)
 
     def _apply_speaker(self):
-        if self.link is None:
+        mode = self._control_arbiter_mode()
+        if mode != 'enforce':
+            if self.link is None:
+                return
+            fields = self._speaker_fields()
+            sig = tuple(sorted(fields.items()))
+            if sig == self._speaker_sig:
+                return
+            try:
+                sent = self.link.send_output(**fields)
+            except Exception:
+                return
+            if sent is True:
+                self._speaker_sig = sig
             return
+        coordinator = self._speaker_control_coordinator()
+        if coordinator is None:
+            return
+        usb_coordinator = getattr(self, '_usb_control_coordinator', None)
+        previous_coordinator = getattr(
+            self, '_speaker_claim_coordinator', None)
+        if previous_coordinator is not coordinator:
+            old_claim = (self._usb_control_claim
+                         or self._speaker_claim)
+            self._usb_control_claim = None
+            self._speaker_claim = None
+            self._speaker_claim_coordinator = coordinator
+            self._speaker_sig = None
+            if (old_claim is not None
+                    and previous_coordinator is not None
+                    and previous_coordinator is not coordinator):
+                try:
+                    previous_coordinator.release(old_claim)
+                except Exception:
+                    pass
         fields = self._speaker_fields()
         sig = tuple(sorted(fields.items()))
         if sig == self._speaker_sig:
             return
+        values = {name: fields[name] for name in _SPEAKER_CLAIM_FIELDS}
+        if (usb_coordinator is not None
+                and coordinator is usb_coordinator):
+            claim = self._usb_control_claim
+        else:
+            claim = self._speaker_claim
+        if claim is None:
+            try:
+                claim = coordinator.claim(list(_SPEAKER_CLAIM_FIELDS))
+            except Exception:
+                self._set_speaker_claim(coordinator, None)
+                return
+            if not claim:
+                self._set_speaker_claim(coordinator, None)
+                return
+            self._set_speaker_claim(coordinator, claim)
         try:
-            sent = self.link.send_output(**fields)
+            ok = bool(coordinator.write(claim, values))
         except Exception:
+            ok = False
+        if not ok:
+            self._clear_speaker_claim(coordinator, claim)
             return
-        if sent is True:
-            self._speaker_sig = sig
+        self._speaker_sig = sig
+
+    def _clear_speaker_claim(self, coordinator, claim):
+        if (coordinator is not None
+                and coordinator is getattr(
+                    self, '_usb_control_coordinator', None)):
+            if self._usb_control_claim is claim:
+                self._usb_control_claim = None
+        else:
+            if self._speaker_claim is claim:
+                self._speaker_claim = None
+        if claim is not None and coordinator is not None:
+            try:
+                coordinator.release(claim)
+            except Exception:
+                pass
 
     def _drop_audio_output(self, expected=None, error=None):
         if expected is None:
@@ -3200,6 +3768,8 @@ class Engine:
             reset_needed = True
             self._tap_channels = 2
             self._default_sink = ''
+            self._capture_mode = ''
+            self._monitor_target = ''
             self._audio_retry_at = time.monotonic() + 1.0
             self.status['audio'] = False
             self.status['haptics'] = False

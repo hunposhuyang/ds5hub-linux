@@ -113,6 +113,13 @@ _CALIBRATION_DEFAULTS = {
     'message': '未连接手柄',
     'session_active': False,
 }
+_CONTROL_DEFAULTS = {
+    'mode': 'off',
+    'claims': [],
+    'foreign_write_conflicts': {},
+    'pending_unreleased': [],
+    'release_failures': [],
+}
 _TELEMETRY_DEFAULTS = {
     'schema': TELEMETRY_SCHEMA_VERSION,
     'enabled': False,
@@ -136,6 +143,7 @@ _TELEMETRY_DEFAULTS = {
     'stale_blocks': 0,
     'dropped_events': 0,
     'inbox_due_rejected': 0,
+    'control': _CONTROL_DEFAULTS,
 }
 _TELEMETRY_NESTED_KEYS = (
     'block_deadline_late', 'block_process_ms', 'mixer_process_ms',
@@ -493,6 +501,15 @@ class RuntimeStatus:
             if key not in raw:
                 continue
             value = raw[key]
+            if key == 'control':
+                if isinstance(value, Mapping):
+                    try:
+                        merged = _copy_value(_CONTROL_DEFAULTS)
+                        merged.update(_copy_value(dict(value)))
+                        out[key] = merged
+                    except Exception:
+                        out[key] = _copy_value(_CONTROL_DEFAULTS)
+                continue
             if key in _TELEMETRY_NESTED_KEYS:
                 if isinstance(value, Mapping):
                     nested_defaults = _TELEMETRY_DEFAULTS[key]

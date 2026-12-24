@@ -999,7 +999,7 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         'monitor_short_samples', 'iso_queue_len', 'iso_queue_age_ms',
         'iso_queue_age_available', 'bt_pending_max', 'bt_stream_mode',
         'host_sample_clock_ppm_60s', 'stale_blocks', 'dropped_events',
-        'inbox_due_rejected',
+        'inbox_due_rejected', 'control',
     }
 
     def test_telemetry_schema_version_and_default_without_provider(self):
@@ -1021,6 +1021,13 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
                          {'p50': None, 'p95': None, 'max': None})
         self.assertEqual(snap['bt_stream_mode'], '')
         self.assertIsNone(snap['host_sample_clock_ppm_60s'])
+        self.assertEqual(snap['control'], {
+            'mode': 'off',
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        })
         self.assertTrue(json.dumps(snap))
 
         # Six legacy views keep their exact key sets and never expose
@@ -1199,10 +1206,101 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         first['block_deadline_late']['max_ms'] = 42.0
         first['iso_queue_age_ms']['max'] = 42.0
         first['blocks'] = 42
+        first['control']['mode'] = 'enforce'
+        first['control']['claims'].append({'fields': ['speaker_volume']})
+        first['control']['foreign_write_conflicts']['speaker_volume'] = 3
+        first['control']['pending_unreleased'].append({'fields': []})
+        first['control']['release_failures'].append({'fields': []})
         second = rt.telemetry()
         self.assertEqual(second['block_deadline_late']['max_ms'], 0.0)
         self.assertIsNone(second['iso_queue_age_ms']['max'])
         self.assertEqual(second['blocks'], 0)
+        self.assertEqual(second['control'], {
+            'mode': 'off',
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        })
+
+    def test_telemetry_control_mapping_copied_and_preserved(self):
+        source_control = {
+            'mode': 'enforce',
+            'claims': [{'fields': ['speaker_volume'], 'owner': 'app'}],
+            'foreign_write_conflicts': {'speaker_volume': 2},
+            'pending_unreleased': [],
+            'release_failures': [{
+                'fields': ['speaker_volume'],
+                'attempts': 2,
+                'error_code': 'write_failed',
+                'error_message': 'boom',
+                'last_attempt_monotonic': 1.5,
+            }],
+            'extra_key': {'nested': [1, 2]},
+        }
+        source = {'schema': 1, 'controls': None, 'control': source_control}
+        rt = RuntimeStatus(RuntimeSources(telemetry=lambda: source))
+        first = rt.telemetry()
+        self.assertEqual(set(first), self.TELEMETRY_KEYS)
+        self.assertEqual(set(first['control']), set(source_control))
+        self.assertEqual(first['control']['mode'], 'enforce')
+        self.assertEqual(first['control']['extra_key'],
+                         {'nested': [1, 2]})
+        # Mutating the projection never reaches the provider source.
+        first['control']['claims'].append({'fields': ['mic_volume']})
+        first['control']['foreign_write_conflicts']['mic_volume'] = 9
+        first['control']['release_failures'][0]['fields'].append('mic_volume')
+        first['control']['extra_key']['nested'].append(3)
+        second = rt.telemetry()
+        self.assertEqual(second['control'], source_control)
+        self.assertIsNot(first['control'], second['control'])
+
+        # Partial control mappings keep every fixed default key.
+        partial = RuntimeStatus(RuntimeSources(telemetry=lambda: {
+            'control': {'mode': 'observe'}})).telemetry()
+        self.assertEqual(partial['control'], {
+            'mode': 'observe',
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        })
+
+        from collections.abc import Mapping
+
+        class RaisingMapping(Mapping):
+            def __getitem__(self, key):
+                raise RuntimeError('mapping boom')
+
+            def __iter__(self):
+                raise RuntimeError('mapping boom')
+
+            def __len__(self):
+                return 0
+
+        broken = RuntimeStatus(RuntimeSources(telemetry=lambda: {
+            'control': RaisingMapping()})).telemetry()
+        self.assertEqual(broken['control'], {
+            'mode': 'off',
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        })
+
+    def test_telemetry_control_provider_exception_returns_default(self):
+        def provider():
+            raise RuntimeError('control provider boom')
+
+        snap = RuntimeStatus(RuntimeSources(telemetry=provider)).telemetry()
+        self.assertEqual(set(snap), self.TELEMETRY_KEYS)
+        self.assertEqual(snap['control'], {
+            'mode': 'off',
+            'claims': [],
+            'foreign_write_conflicts': {},
+            'pending_unreleased': [],
+            'release_failures': [],
+        })
 
     def test_from_engine_like_without_telemetry_is_compatible(self):
         rt = RuntimeStatus.from_engine_like(types.SimpleNamespace())

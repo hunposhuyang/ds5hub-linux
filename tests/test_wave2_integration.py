@@ -559,7 +559,14 @@ class MixerTelemetryHookTests(unittest.TestCase):
 
                 status = mixer.status()
                 snapshot = eng.runtime_status().telemetry()
-                self.assertEqual(set(snapshot), SNAPSHOT_KEYS)
+                self.assertEqual(set(snapshot), SNAPSHOT_KEYS | {'control'})
+                self.assertEqual(snapshot.pop('control'), {
+                    'mode': 'off',
+                    'claims': [],
+                    'foreign_write_conflicts': {},
+                    'pending_unreleased': [],
+                    'release_failures': [],
+                })
                 self.assertEqual(snapshot['schema'], 1)
                 self.assertTrue(snapshot['enabled'])
                 self.assertEqual(status['events'], 3)
