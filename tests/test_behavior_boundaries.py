@@ -1783,6 +1783,38 @@ class BridgeBackendBoundaryTests(unittest.TestCase):
                             for w in all_writes))
 
 
+class _RoutingFakeClock:
+    def __init__(self, now=100.0):
+        self.now = float(now)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, delta):
+        self.now += float(delta)
+
+
+class _RoutingSinkCommands:
+    def __init__(self, default_sink='', sinks=(), set_result=True):
+        self.default = default_sink
+        self.sinks = list(sinks)
+        self.set_result = set_result
+        self.set_calls = []
+
+    def default_sink(self):
+        return self.default
+
+    def list_sinks(self):
+        return list(self.sinks)
+
+    def set_default_sink(self, name):
+        self.set_calls.append(name)
+        if not self.set_result or (self.sinks and name not in self.sinks):
+            return False
+        self.default = name
+        return True
+
+
 class EngineDefaultSinkBoundaryTests(unittest.TestCase):
     class FakeBackend:
         name = 'fake'
@@ -1818,7 +1850,7 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         def sink_channels(self, sink):
             return 4
 
-    def _engine(self, values=None):
+    def _engine(self, values=None, clock=None):
         tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
         try:
             json.dump(values or {}, tmp)
@@ -1826,7 +1858,7 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
             cfg = Config(tmp.name)
         finally:
             os.unlink(tmp.name)
-        eng = Engine(cfg, manage_bridge=False)
+        eng = Engine(cfg, manage_bridge=False, clock=clock)
 
         def cleanup():
             try:
@@ -1836,6 +1868,13 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
 
         self.addCleanup(cleanup)
         return eng
+
+    def _seed(self, eng, sink):
+        eng._routing.capture_baseline(
+            _RoutingSinkCommands(default_sink=sink), wait=True)
+
+    def _arm(self, eng, key=('dev', 'usb', True)):
+        eng._routing.activate_output(key, output_sink=eng._sink)
 
     def test_sink_detection_and_virtual_mic_boundaries(self):
         eng = self._engine()
@@ -1866,14 +1905,14 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         backend = self.FakeBackend(default_sink='builtin-sink')
         eng._backend = backend
         eng._capture_default_sink_baseline()
-        self.assertEqual(eng._prior_default_sink, 'builtin-sink')
+        self.assertEqual(eng._routing.snapshot().baseline, 'builtin-sink')
         self.assertEqual(eng.status['default_sink'], 'builtin-sink')
 
         eng2 = self._engine()
         backend2 = self.FakeBackend(default_sink='usb-DualSense-controller')
         eng2._backend = backend2
         eng2._capture_default_sink_baseline()
-        self.assertEqual(eng2._prior_default_sink, '')
+        self.assertEqual(eng2._routing.snapshot().baseline, '')
         self.assertEqual(eng2.status['default_sink'],
                          'usb-DualSense-controller')
 
@@ -1881,57 +1920,69 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         backend3 = self.FakeBackend(default_sink='ds5-mic-dn')
         eng3._backend = backend3
         eng3._capture_default_sink_baseline()
-        self.assertEqual(eng3._prior_default_sink, '')
+        self.assertEqual(eng3._routing.snapshot().baseline, '')
         self.assertEqual(eng3.status['default_sink'], 'ds5-mic-dn')
 
         eng4 = self._engine()
         eng4._backend = self.FakeBackend(
             default_sink='builtin', default_error=RuntimeError('boom'))
         eng4._capture_default_sink_baseline()
-        self.assertEqual(eng4._prior_default_sink, '')
+        self.assertEqual(eng4._routing.snapshot().baseline, '')
         self.assertEqual(eng4.status['default_sink'], '')
 
         eng5 = self._engine()
         with mock.patch.object(audio, 'pactl_default_sink',
                                return_value='builtin-sink') as pactl:
             eng5._capture_default_sink_baseline()
-        self.assertEqual(eng5._prior_default_sink, 'builtin-sink')
+        self.assertEqual(eng5._routing.snapshot().baseline, 'builtin-sink')
         pactl.assert_called_once_with()
 
     def test_arm_restore_boundaries(self):
-        eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        fake = _RoutingFakeClock(500.0)
+        eng = self._engine(clock=fake)
+        self._seed(eng, 'builtin-sink')
         dev = type('Dev', (), {'path': '/dev/hidraw0', 'bus': 'usb',
                                'virtual': True})()
-        before = time.monotonic()
         eng._arm_default_sink_restore(dev)
-        self.assertTrue(eng._restore_pending)
-        self.assertEqual(eng._restore_prior, 'builtin-sink')
-        self.assertGreaterEqual(eng._restore_deadline, before)
-        first_deadline = eng._restore_deadline
+        snap = eng._routing.snapshot()
+        self.assertTrue(snap.restore_pending)
+        self.assertEqual(snap.restore_prior, 'builtin-sink')
+        self.assertEqual(snap.restore_deadline, 503.0)
+        first_deadline = snap.restore_deadline
         eng._arm_default_sink_restore(dev)
-        self.assertEqual(eng._restore_deadline, first_deadline)
+        self.assertEqual(eng._routing.snapshot().restore_deadline,
+                         first_deadline)
 
-        eng._restore_deadline = 123.0
+        fake.advance(1.0)
         eng._arm_default_sink_restore(
             type('Dev', (), {'path': '/dev/hidraw1', 'bus': 'usb',
                              'virtual': True})())
-        self.assertNotEqual(eng._restore_deadline, 123.0)
+        self.assertEqual(eng._routing.snapshot().restore_deadline, 504.0)
 
-        eng._manual_dualsense_default = True
-        eng._arm_default_sink_restore(
+        manual = self._engine(clock=fake)
+        b = self.FakeBackend(default_sink='usb-DualSense',
+                             sinks=['usb-DualSense'])
+        manual._backend = b
+        manual._observe_default_sink(backend=b)
+        self.assertTrue(manual._routing.snapshot().manual_dualsense)
+        manual._arm_default_sink_restore(
             type('Dev', (), {'path': '/dev/hidraw2', 'bus': 'usb',
                              'virtual': True})())
-        self.assertFalse(eng._restore_pending)
-        self.assertEqual(eng._restore_prior, '')
+        snap = manual._routing.snapshot()
+        self.assertFalse(snap.restore_pending)
+        self.assertEqual(snap.restore_prior, '')
 
         for prior in ('', 'ds5-mic-dn', 'usb-DualSense-controller'):
             with self.subTest(prior=prior):
-                e = self._engine()
-                e._prior_default_sink = prior
+                e = self._engine(clock=fake)
+                # capture_baseline filters virtual/DualSense sinks, so inject
+                # the baseline directly to cover routing's activate filter;
+                # routing tests cover the capture/observe paths directly.
+                e._routing._baseline = prior
                 e._arm_default_sink_restore(dev)
-                self.assertTrue(e._restore_pending)
-                self.assertEqual(e._restore_prior, '')
+                snap = e._routing.snapshot()
+                self.assertTrue(snap.restore_pending)
+                self.assertEqual(snap.restore_prior, '')
 
     def test_observe_default_sink_restore_and_manual_boundaries(self):
         eng = self._engine()
@@ -1943,8 +1994,8 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         eng._backend = backend
         self.assertEqual(eng._observe_default_sink(backend=backend),
                          'builtin-sink')
-        self.assertEqual(eng._prior_default_sink, 'builtin-sink')
-        self.assertFalse(eng._manual_dualsense_default)
+        self.assertEqual(eng._routing.snapshot().baseline, 'builtin-sink')
+        self.assertFalse(eng._routing.snapshot().manual_dualsense)
         self.assertFalse(eng.status['default_sink_is_dualsense'])
         self.assertIsNone(eng.status['default_sink_warning'])
 
@@ -1960,20 +2011,20 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         self.assertFalse(eng.status['can_switch_default_sink'])
 
         # Pending restore succeeds once.
-        e = self._engine()
-        e._prior_default_sink = 'builtin-sink'
+        fake = _RoutingFakeClock(100.0)
+        e = self._engine(clock=fake)
+        self._seed(e, 'builtin-sink')
         b = self.FakeBackend(default_sink='usb-DualSense',
                              sinks=['builtin-sink', 'usb-DualSense'])
         e._backend = b
-        e._restore_prior = 'builtin-sink'
-        e._restore_pending = True
-        e._restore_deadline = time.monotonic() + 10.0
+        self._arm(e)
         self.assertEqual(e._observe_default_sink(backend=b), 'builtin-sink')
         self.assertEqual(b.default_sink_value, 'builtin-sink')
         self.assertIn(('set_default_sink', 'builtin-sink'), b.calls)
-        self.assertFalse(e._restore_pending)
-        self.assertEqual(e._prior_default_sink, 'builtin-sink')
-        self.assertFalse(e._manual_dualsense_default)
+        snap = e._routing.snapshot()
+        self.assertFalse(snap.restore_pending)
+        self.assertEqual(snap.baseline, 'builtin-sink')
+        self.assertFalse(snap.manual_dualsense)
         self.assertEqual(e.status['default_sink'], 'builtin-sink')
         self.assertFalse(e.status['default_sink_is_dualsense'])
         self.assertIsNone(e.status['default_sink_warning'])
@@ -1981,55 +2032,54 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         self.assertFalse(e.status['can_switch_default_sink'])
 
         # Pending restore where baseline is no longer available skips SET.
-        e2 = self._engine()
-        e2._prior_default_sink = 'builtin-sink'
+        e2 = self._engine(clock=fake)
+        self._seed(e2, 'builtin-sink')
         b2 = self.FakeBackend(default_sink='usb-DualSense',
                               sinks=['other-sink'])
         e2._backend = b2
-        e2._restore_prior = 'builtin-sink'
-        e2._restore_pending = True
-        e2._restore_deadline = time.monotonic() + 10.0
+        self._arm(e2)
         self.assertEqual(e2._observe_default_sink(backend=b2), 'usb-DualSense')
         self.assertFalse(any(c[0] == 'set_default_sink' for c in b2.calls))
-        self.assertFalse(e2._restore_pending)
-        self.assertTrue(e2._manual_dualsense_default)
+        snap = e2._routing.snapshot()
+        self.assertFalse(snap.restore_pending)
+        self.assertTrue(snap.manual_dualsense)
         self.assertTrue(e2.status['default_sink_is_dualsense'])
         self.assertIsNotNone(e2.status['default_sink_warning'])
         self.assertTrue(e2.status['can_switch_default_sink'])
         self.assertFalse(e2.status['default_sink_restored'])
 
         # Pending restore SET failure warns and allows manual switching.
-        e3 = self._engine()
-        e3._prior_default_sink = 'builtin-sink'
+        e3 = self._engine(clock=fake)
+        self._seed(e3, 'builtin-sink')
         b3 = self.FakeBackend(default_sink='usb-DualSense',
                               sinks=['builtin-sink', 'usb-DualSense'],
                               set_result=False)
         e3._backend = b3
-        e3._restore_prior = 'builtin-sink'
-        e3._restore_pending = True
-        e3._restore_deadline = time.monotonic() + 10.0
+        self._arm(e3)
         self.assertEqual(e3._observe_default_sink(backend=b3), 'usb-DualSense')
         self.assertIn(('set_default_sink', 'builtin-sink'), b3.calls)
-        self.assertFalse(e3._restore_pending)
-        self.assertTrue(e3._manual_dualsense_default)
+        snap = e3._routing.snapshot()
+        self.assertFalse(snap.restore_pending)
+        self.assertTrue(snap.manual_dualsense)
         self.assertTrue(e3.status['default_sink_is_dualsense'])
         self.assertIsNotNone(e3.status['default_sink_warning'])
         self.assertTrue(e3.status['can_switch_default_sink'])
         self.assertFalse(e3.status['default_sink_restored'])
 
         # Expired restore window falls back to manual DualSense behaviour.
-        e4 = self._engine()
-        e4._prior_default_sink = 'builtin-sink'
+        exp_fake = _RoutingFakeClock(100.0)
+        e4 = self._engine(clock=exp_fake)
+        self._seed(e4, 'builtin-sink')
         b4 = self.FakeBackend(default_sink='usb-DualSense',
                               sinks=['builtin-sink', 'usb-DualSense'])
         e4._backend = b4
-        e4._restore_prior = 'builtin-sink'
-        e4._restore_pending = True
-        e4._restore_deadline = time.monotonic() - 1.0
+        self._arm(e4)
+        exp_fake.advance(4.0)
         self.assertEqual(e4._observe_default_sink(backend=b4), 'usb-DualSense')
-        self.assertFalse(e4._restore_pending)
+        snap = e4._routing.snapshot()
+        self.assertFalse(snap.restore_pending)
         self.assertFalse(any(c[0] == 'set_default_sink' for c in b4.calls))
-        self.assertTrue(e4._manual_dualsense_default)
+        self.assertTrue(snap.manual_dualsense)
         self.assertTrue(e4.status['default_sink_is_dualsense'])
         self.assertIsNotNone(e4.status['default_sink_warning'])
         self.assertTrue(e4.status['can_switch_default_sink'])
@@ -2046,7 +2096,7 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
 
     def test_virtual_mic_default_handling_boundaries(self):
         e = self._engine()
-        e._prior_default_sink = 'builtin-sink'
+        self._seed(e, 'builtin-sink')
         b = self.FakeBackend(default_sink='ds5-mic-dn',
                              sinks=['builtin-sink', 'ds5-mic-dn', 'hdmi'])
         e._backend = b
@@ -2059,7 +2109,6 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         self.assertFalse(e.status['can_switch_default_sink'])
 
         e2 = self._engine()
-        e2._prior_default_sink = ''
         b2 = self.FakeBackend(default_sink='ds5-mic-dn',
                               sinks=['ds5-mic-dn', 'hdmi'])
         e2._backend = b2
@@ -2089,12 +2138,15 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
         b.sinks = ['hdmi-sink', 'pci-sink', 'builtin-sink',
                    'ds-sink', 'ds5-mic-dn']
         self.assertEqual(e._pick_switch_default_sink(b), 'pci-sink')
-        e._prior_default_sink = 'builtin-sink'
+        self._seed(e, 'builtin-sink')
         self.assertEqual(e._pick_switch_default_sink(b), 'builtin-sink')
-        e._prior_default_sink = 'ds-sink'
-        self.assertEqual(e._pick_switch_default_sink(b), 'pci-sink')
-        self.assertEqual(
-            e._pick_switch_default_sink(b, allow_dualsense=True), 'ds-sink')
+        # DS baseline stays low priority unless DualSense switching is allowed.
+        from ds5.audio_routing import select_switch_default_sink
+        self.assertEqual(select_switch_default_sink(
+            b.sinks, prior='ds-sink', output_sink=e._sink), 'pci-sink')
+        self.assertEqual(select_switch_default_sink(
+            b.sinks, prior='ds-sink', allow_dualsense=True,
+            output_sink=e._sink), 'ds-sink')
         b.sinks = ['ds5-mic-dn', 'ds-sink']
         self.assertIsNone(e._pick_switch_default_sink(b))
         self.assertEqual(
@@ -2109,18 +2161,20 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
 
         # switch_default_sink requires a backend and switches away.
         self.assertIsNone(self._engine().switch_default_sink())
-        e2 = self._engine()
+        fake = _RoutingFakeClock(100.0)
+        e2 = self._engine(clock=fake)
         b2 = self.FakeBackend(default_sink='usb-DualSense',
                               sinks=['builtin-sink', 'usb-DualSense'])
         e2._backend = b2
-        e2._restore_pending = True
-        e2._restore_deadline = time.monotonic() + 10.0
+        self._seed(e2, 'builtin-sink')
+        self._arm(e2)
         target = e2.switch_default_sink()
         self.assertEqual(target, 'builtin-sink')
         self.assertEqual(b2.default_sink_value, 'builtin-sink')
-        self.assertFalse(e2._restore_pending)
-        self.assertFalse(e2._manual_dualsense_default)
-        self.assertEqual(e2._prior_default_sink, 'builtin-sink')
+        snap = e2._routing.snapshot()
+        self.assertFalse(snap.restore_pending)
+        self.assertFalse(snap.manual_dualsense)
+        self.assertEqual(snap.baseline, 'builtin-sink')
         self.assertEqual(e2.status['default_sink'], 'builtin-sink')
         self.assertFalse(e2.status['default_sink_is_dualsense'])
         self.assertIsNone(e2.status['default_sink_warning'])
@@ -2133,8 +2187,9 @@ class EngineDefaultSinkBoundaryTests(unittest.TestCase):
                               sinks=['ds5-mic-dn', 'usb-DualSense'])
         e3._backend = b3
         self.assertEqual(e3.switch_default_sink(), 'usb-DualSense')
-        self.assertTrue(e3._manual_dualsense_default)
-        self.assertEqual(e3._prior_default_sink, '')
+        snap = e3._routing.snapshot()
+        self.assertTrue(snap.manual_dualsense)
+        self.assertEqual(snap.baseline, '')
         self.assertTrue(e3.status['default_sink_is_dualsense'])
         self.assertIsNotNone(e3.status['default_sink_warning'])
 

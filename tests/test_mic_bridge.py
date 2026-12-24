@@ -20,6 +20,7 @@ if _ROOT not in sys.path:
 from ds5 import mic as mic_mod  # noqa: E402
 from ds5 import rnnoise as rnnoise_mod  # noqa: E402
 from ds5.audio import AudioError  # noqa: E402
+from ds5.audio_routing import AudioRouting  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
 from ds5.mic import MicBridge, MicDenoise  # noqa: E402
@@ -34,6 +35,35 @@ def _make_config(values=None):
         return Config(tmp.name)
     finally:
         os.unlink(tmp.name)
+
+
+class _FakeSinkCommands:
+    def __init__(self, default='', sinks=(), set_result=True):
+        self.default = default
+        self.sinks = list(sinks)
+        self.set_result = set_result
+        self.default_calls = 0
+        self.list_calls = 0
+        self.set_calls = []
+        self.default_gate = None
+
+    def default_sink(self):
+        self.default_calls += 1
+        if self.default_gate is not None:
+            self.default_gate[0].set()
+            self.default_gate[1].wait(2.0)
+        return self.default
+
+    def list_sinks(self):
+        self.list_calls += 1
+        return list(self.sinks)
+
+    def set_default_sink(self, name):
+        self.set_calls.append(name)
+        if not self.set_result or (self.sinks and name not in self.sinks):
+            return False
+        self.default = name
+        return True
 
 
 class _FakeProc:
@@ -191,10 +221,13 @@ class _FakeMicBridge:
 
     def __init__(self, source=None, sink_name='ds5-mic-dn', strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
-                 enabled=True, rnnoise=False, backend=None):
+                 enabled=True, rnnoise=False, backend=None, sink_commands=None,
+                 routing=None):
         self.source = source
         self.sink_name = sink_name
         self.backend = backend
+        self.sink_commands = sink_commands
+        self.routing = routing
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
                                   highpass=highpass,
                                   threshold_db=threshold_db, rnnoise=rnnoise)
@@ -304,6 +337,7 @@ class EngineMicWiringTests(unittest.TestCase):
         self.assertEqual(len(_FakeMicBridge.instances), 1)
         bridge = eng._mic
         self.assertIs(bridge, _FakeMicBridge.instances[0])
+        self.assertIs(bridge.routing, eng._routing)
         self.assertEqual(bridge.source, 'alsa_input.usb-DualSense.source')
         self.assertFalse(bridge.denoise.enabled)
         self.assertTrue(bridge.denoise.gate_enabled)
@@ -881,21 +915,17 @@ class MicBridgeDefaultSinkTests(unittest.TestCase):
                          'builtin-sink')
 
     def test_restore_does_not_list_sinks_when_default_is_not_virtual(self):
-        class CountingBackend(MicBridgeDefaultSinkTests._Backend):
-            def __init__(self):
-                super().__init__()
-                self.list_calls = 0
-
-            def list_sinks(self):
-                self.list_calls += 1
-                return super().list_sinks()
-
-        backend = CountingBackend()
-        backend.current_default = 'builtin-sink'
+        routing = AudioRouting()
+        commands = _FakeSinkCommands(
+            default='builtin-sink', sinks=['builtin-sink', 'ds5-mic-dn'])
+        routing.claim_virtual_sink('ds5-mic-dn', 'builtin-sink')
         b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
-                      backend=backend)
-        self.assertFalse(b._restore_default_sink())
-        self.assertEqual(backend.list_calls, 0)
+                      sink_commands=commands, routing=routing)
+        self.assertFalse(b.ensure_default_sink(force=True))
+        self.assertEqual(commands.default_calls, 1)
+        self.assertEqual(commands.list_calls, 0)
+        self.assertEqual(commands.set_calls, [])
+        self.assertIsNone(routing.mic_error('ds5-mic-dn'))
 
     def test_start_without_other_sink_records_error(self):
         backend = self._Backend()
@@ -1278,7 +1308,8 @@ class MicBridgeWriteTests(unittest.TestCase):
 
 class MicBridgeLifecycleConcurrencyTests(unittest.TestCase):
     def test_stop_during_blocked_start_cancels_and_destroys_sink(self):
-        b = MicBridge(source='fake-src', sink_name='test-sink')
+        b = MicBridge(source='fake-src', sink_name='test-sink',
+                      sink_commands=_FakeSinkCommands())
         entered = threading.Event()
         release = threading.Event()
 
@@ -1299,9 +1330,6 @@ class MicBridgeLifecycleConcurrencyTests(unittest.TestCase):
             with mock.patch.object(mic_mod, 'create_null_sink',
                                    side_effect=slow_sink), \
                     mock.patch.object(mic_mod, 'destroy_pw_node') as destroy, \
-                    mock.patch.object(b, '_default_sink', return_value=''), \
-                    mock.patch.object(b, '_choose_default_sink_target',
-                                      return_value=''), \
                     mock.patch.object(b, '_spawn_playback') as spawn_play:
                 thread = threading.Thread(target=run_start, daemon=True)
                 thread.start()
@@ -1323,8 +1351,61 @@ class MicBridgeLifecycleConcurrencyTests(unittest.TestCase):
         finally:
             release.set()
 
+    def test_stop_during_blocked_ensure_releases_claim_without_blocking(self):
+        routing = AudioRouting()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingSecondDefault(_FakeSinkCommands):
+            def default_sink(self):
+                self.default_calls += 1
+                if self.default_calls == 1:
+                    return self.default
+                entered.set()
+                release.wait(2.0)
+                return self.default
+
+        commands = BlockingSecondDefault(
+            default='builtin-sink', sinks=['builtin-sink', 'ds5-mic-dn'])
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      sink_commands=commands, routing=routing)
+        results = {}
+
+        def run_start():
+            try:
+                results['value'] = b.start()
+            except BaseException as exc:  # pragma: no cover
+                results['error'] = exc
+
+        try:
+            with mock.patch.object(mic_mod, 'create_null_sink',
+                                   return_value=303), \
+                    mock.patch.object(mic_mod, 'destroy_pw_node') as destroy, \
+                    mock.patch.object(b, '_spawn_playback') as spawn_play:
+                thread = threading.Thread(target=run_start, daemon=True)
+                thread.start()
+                self.assertTrue(entered.wait(1.0))
+                self.assertEqual(routing.active_claim_names(),
+                                 ('ds5-mic-dn',))
+                t0 = time.monotonic()
+                b.stop()
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertEqual(routing.active_claim_names(), ())
+                self.assertEqual(commands.set_calls, [])
+                release.set()
+                thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive())
+                self.assertNotIn('error', results)
+                self.assertIs(results['value'], b)
+                self.assertIn(mock.call(303), destroy.call_args_list)
+                spawn_play.assert_not_called()
+            self.assertFalse(b.status()['active'])
+        finally:
+            release.set()
+
     def test_stop_timeout_defers_stream_close_to_pump_thread(self):
-        b = MicBridge(source='fake-src', sink_name='test-sink')
+        b = MicBridge(source='fake-src', sink_name='test-sink',
+                      sink_commands=_FakeSinkCommands())
         cap_r, cap_w = os.pipe()
         play_r, play_w = os.pipe()
         cap_file = os.fdopen(cap_r, 'rb', buffering=0)
@@ -1347,9 +1428,6 @@ class MicBridgeLifecycleConcurrencyTests(unittest.TestCase):
             with mock.patch.object(mic_mod, 'create_null_sink',
                                    return_value=101), \
                     mock.patch.object(mic_mod, 'destroy_pw_node') as destroy, \
-                    mock.patch.object(b, '_default_sink', return_value=''), \
-                    mock.patch.object(b, '_choose_default_sink_target',
-                                      return_value=''), \
                     mock.patch.object(b, '_spawn_playback',
                                       return_value=play), \
                     mock.patch.object(b, '_spawn_capture',
@@ -1423,6 +1501,94 @@ class MicConcurrencyTests(unittest.TestCase):
             stop.set()
             t.join(timeout=1.0)
         self.assertEqual(errors, [])
+
+
+class MicBridgeRoutingIntegrationTests(unittest.TestCase):
+    class _FakeThread:
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            pass
+
+    def test_injected_sink_commands_and_routing_own_claim_lifecycle(self):
+        routing = AudioRouting()
+        commands = _FakeSinkCommands(
+            default='builtin-sink', sinks=['builtin-sink', 'ds5-mic-dn'])
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      sink_commands=commands, routing=routing)
+
+        def create_sink(*args, **kwargs):
+            commands.default = 'ds5-mic-dn'
+            return 303
+
+        with mock.patch.object(mic_mod, 'create_null_sink',
+                               side_effect=create_sink), \
+                mock.patch.object(mic_mod, 'destroy_pw_node'), \
+                mock.patch.object(b, '_spawn_playback',
+                                  return_value=_FakeProc()), \
+                mock.patch.object(b, '_spawn_capture',
+                                  return_value=(_FakeProc(), 'pwcat')), \
+                mock.patch.object(mic_mod.threading, 'Thread',
+                                  self._FakeThread):
+            b.start()
+            self.assertEqual(commands.set_calls, ['builtin-sink'])
+            self.assertEqual(routing.active_claim_names(), ('ds5-mic-dn',))
+            self.assertEqual(routing.virtual_target('ds5-mic-dn'),
+                             'builtin-sink')
+            self.assertIsNone(routing.mic_error('ds5-mic-dn'))
+            st = b.status()
+            self.assertTrue(st['active'])
+            self.assertIsNone(st['default_sink_error'])
+            b.stop()
+            self.assertEqual(routing.active_claim_names(), ())
+            self.assertEqual(routing.virtual_target('ds5-mic-dn'),
+                             'builtin-sink')
+            self.assertEqual(routing.mic_error('ds5-mic-dn'), None)
+
+    def test_ensure_default_sink_delegates_nonblocking_wait_false(self):
+        routing = AudioRouting()
+        commands = _FakeSinkCommands()
+        b = MicBridge(source='fake-src', sink_commands=commands,
+                      routing=routing)
+        with mock.patch.object(routing, 'ensure_virtual_sink',
+                               return_value=True) as ensure:
+            self.assertTrue(b.ensure_default_sink(force=True))
+        ensure.assert_called_once_with(
+            commands, 'ds5-mic-dn', force=True, wait=False)
+
+    def test_status_reports_injected_routing_error_after_stop(self):
+        routing = AudioRouting()
+        commands = _FakeSinkCommands(
+            default='ds5-mic-dn', sinks=['ds5-mic-dn'])
+        b = MicBridge(source='fake-src', sink_name='ds5-mic-dn',
+                      sink_commands=commands, routing=routing)
+        with mock.patch.object(mic_mod, 'create_null_sink',
+                               return_value=303), \
+                mock.patch.object(mic_mod, 'destroy_pw_node'), \
+                mock.patch.object(b, '_spawn_playback',
+                                  return_value=_FakeProc()), \
+                mock.patch.object(b, '_spawn_capture',
+                                  return_value=(_FakeProc(), 'pwcat')), \
+                mock.patch.object(mic_mod.threading, 'Thread',
+                                  self._FakeThread):
+            b.start()
+            st = b.status()
+            self.assertIn('没有可用的输出设备',
+                          st['default_sink_error'] or '')
+            self.assertIn('没有可用的输出设备', st['error'] or '')
+            b.stop()
+        st = b.status()
+        self.assertIn('没有可用的输出设备', st['default_sink_error'] or '')
+        self.assertEqual(routing.active_claim_names(), ())
+        self.assertEqual(routing.mic_error('ds5-mic-dn'),
+                         st['default_sink_error'])
 
 
 if __name__ == '__main__':

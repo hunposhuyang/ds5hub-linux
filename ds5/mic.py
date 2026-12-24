@@ -23,12 +23,18 @@ from .audio import (
     destroy_pw_node,
     find_dualsense_source,
     host_env,
-    is_virtual_mic_sink,
+    # pactl_default_sink/list_pulse_sinks/set_pulse_default_sink are resolved
+    # dynamically by MicModuleSinkCommands and act as test patch seams.
     list_pulse_sinks,
     pactl_default_sink,
     pw_cat_supports_raw,
-    select_restore_default_sink,
     set_pulse_default_sink,
+)
+from .audio_routing import (
+    AudioRouting,
+    BackendSinkCommands,
+    MicModuleSinkCommands,
+    choose_virtual_target,
 )
 from .rnnoise import (
     RNNoiseDenoise,
@@ -473,7 +479,8 @@ class MicBridge:
 
     def __init__(self, source=None, sink_name=DEFAULT_SINK_NAME, strength=0.5,
                  highpass=True, capture_backend='auto', threshold_db=-38.0,
-                 enabled=True, rnnoise=False, backend=None):
+                 enabled=True, rnnoise=False, backend=None, sink_commands=None,
+                 routing=None):
         self.source = source
         self.sink_name = sink_name
         self.denoise = MicDenoise(strength=strength, enabled=enabled,
@@ -482,6 +489,14 @@ class MicBridge:
         self._denoise = self.denoise
         self.capture_backend = capture_backend
         self._backend = backend
+        if sink_commands is not None:
+            self._sink_commands = sink_commands
+        elif backend is not None:
+            self._sink_commands = BackendSinkCommands(backend)
+        else:
+            self._sink_commands = MicModuleSinkCommands()
+        self._routing = (routing if routing is not None
+                         else AudioRouting(clock=time.monotonic))
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
         self._starting = False
@@ -493,6 +508,7 @@ class MicBridge:
         self._play = None
         self._sink_node_id = None
         self._sink_handle = None
+        self._sink_claim_token = None
         self._active = False
         self._level = 0.0
         self._in_sumsq = 0.0
@@ -500,9 +516,6 @@ class MicBridge:
         self._in_count = 0
         self._out_count = 0
         self._error = None
-        self._default_sink_target = ''
-        self._default_sink_error = None
-        self._default_sink_retry_at = 0.0
 
     def set_threshold_db(self, threshold_db):
         with self._lock:
@@ -556,116 +569,42 @@ class MicBridge:
 
     # -- process setup -----------------------------------------------------
     def _default_sink(self):
-        backend = self._backend
-        if backend is not None:
-            fn = getattr(backend, 'default_sink', None)
-            if not callable(fn):
-                return ''
-            try:
-                return fn() or ''
-            except Exception:
-                return ''
         try:
-            return pactl_default_sink() or ''
+            return self._sink_commands.default_sink() or ''
         except Exception:
             return ''
 
     def _set_default_sink(self, name):
-        backend = self._backend
-        if backend is not None:
-            fn = getattr(backend, 'set_default_sink', None)
-            if not callable(fn):
-                return False
-            try:
-                return bool(fn(name))
-            except Exception:
-                return False
         try:
-            return bool(set_pulse_default_sink(name))
+            return bool(self._sink_commands.set_default_sink(name))
         except Exception:
             return False
 
     def _list_sinks(self):
-        backend = self._backend
-        if backend is not None:
-            fn = getattr(backend, 'list_sinks', None)
-            if not callable(fn):
-                return []
-            try:
-                return list(fn() or [])
-            except Exception:
-                return []
         try:
-            return list(list_pulse_sinks() or [])
+            return list(self._sink_commands.list_sinks() or [])
         except Exception:
             return []
 
     def _choose_default_sink_target(self, previous):
-        prev = str(previous or '').strip()
-        sinks = self._list_sinks()
-        if (prev and prev != self.sink_name
-                and not is_virtual_mic_sink(prev)
-                and (not sinks or prev in sinks)):
-            return prev
-        return select_restore_default_sink('', self.sink_name, sinks)
+        return choose_virtual_target(
+            previous, self.sink_name, self._list_sinks())
 
     def _set_default_sink_error(self, message):
-        with self._lock:
-            self._default_sink_error = str(message) if message else None
+        try:
+            self._routing._set_claim_error(self.sink_name, message)
+        except Exception:
+            pass
 
     def _restore_default_sink(self, previous=None):
-        try:
-            current = self._default_sink()
-        except Exception:
-            current = ''
-        if current != self.sink_name:
-            if current and not is_virtual_mic_sink(current):
-                self._set_default_sink_error(None)
-            return False
-        target = self._choose_default_sink_target(previous)
-        if target:
-            self._default_sink_target = target
-        target = target or self._default_sink_target
-        if not target:
-            self._set_default_sink_error(
-                '无法恢复默认输出：没有可用的输出设备')
-            return False
-        backend = self._backend
-        restore_backend = getattr(
-            backend, 'restore_default_sink_after_virtual', None)
-        if callable(restore_backend):
-            try:
-                ok = bool(restore_backend(self.sink_name, target))
-            except Exception as exc:
-                self._set_default_sink_error(
-                    f'恢复默认输出失败: {exc}')
-                return False
-            if ok:
-                self._default_sink_target = target
-                self._set_default_sink_error(None)
-                return True
-            err = getattr(backend, 'default_sink_restore_error', None)
-            self._set_default_sink_error(
-                err or f'恢复默认输出失败: {target}')
-            return False
-        if self._set_default_sink(target):
-            self._default_sink_target = target
-            self._set_default_sink_error(None)
-            return True
-        self._set_default_sink_error(f'恢复默认输出失败: {target}')
-        return False
+        """Compatibility delegate; *previous* is ignored (claim owns state)."""
+        return self._routing.ensure_virtual_sink(
+            self._sink_commands, self.sink_name, force=True, wait=True)
 
     def ensure_default_sink(self, force=False):
-        """Retry restoring the default sink if the virtual mic took over."""
-        now = time.monotonic()
-        if not force and now < self._default_sink_retry_at:
-            return False
-        self._default_sink_retry_at = now + 1.0
-        try:
-            return self._restore_default_sink(self._default_sink_target)
-        except Exception as exc:
-            self._set_default_sink_error(f'恢复默认输出失败: {exc}')
-            return False
+        """Retry restoring the default sink without blocking Engine ticks."""
+        return self._routing.ensure_virtual_sink(
+            self._sink_commands, self.sink_name, force=force, wait=False)
 
     def _spawn_capture(self, source, env=None):
         mode = self.capture_backend
@@ -804,6 +743,7 @@ class MicBridge:
         cap = None
         cap_backend = None
         committed = False
+        claim_token = None
         try:
             if not source:
                 source = find_dualsense_source()
@@ -820,6 +760,10 @@ class MicBridge:
             previous_default = self._default_sink()
             if self._is_start_cancelled(generation, stop_event):
                 return self
+            claim_token = self._routing.claim_virtual_sink(
+                self.sink_name, previous_default)
+            with self._lock:
+                self._sink_claim_token = claim_token
             if self._backend is not None:
                 sink_handle = self._backend.create_virtual_sink(
                     self.sink_name,
@@ -842,12 +786,12 @@ class MicBridge:
                     sink_published = True
             if cancelled:
                 return self
-            self._default_sink_target = self._choose_default_sink_target(
-                previous_default)
             try:
                 # module-switch-on-connect may make the new null sink
                 # the default; restore the user's previous default.
-                self._restore_default_sink(previous_default)
+                self._routing.ensure_virtual_sink(
+                    self._sink_commands, self.sink_name,
+                    force=True, wait=True)
             except Exception as exc:
                 self._set_default_sink_error(
                     f'恢复默认输出失败: {exc}')
@@ -868,6 +812,8 @@ class MicBridge:
                     'play': play,
                     'sink_node_id': node_id,
                     'sink_handle': sink_handle,
+                    'claim_token': claim_token,
+                    'sink_name': self.sink_name,
                 },
                 name='ds5-mic-bridge', daemon=True)
             with self._lock:
@@ -880,6 +826,7 @@ class MicBridge:
                 self._cap = cap
                 self._play = play
                 self._thread = thread
+                self._sink_claim_token = claim_token
                 self._active = True
                 self._starting = False
                 committed = True
@@ -908,6 +855,15 @@ class MicBridge:
                             self._thread = None
                         self._active = False
                         self._starting = False
+                if claim_token is not None:
+                    try:
+                        self._routing.release_virtual_sink(
+                            self.sink_name, claim_token)
+                    except Exception:
+                        pass
+                with self._lock:
+                    if self._sink_claim_token == claim_token:
+                        self._sink_claim_token = None
 
     def _record_error(self, message, generation=None):
         with self._lock:
@@ -934,7 +890,8 @@ class MicBridge:
         return True
 
     def _pump(self, generation=None, stop_event=None, cap=None, play=None,
-              sink_node_id=_UNSET, sink_handle=_UNSET):
+              sink_node_id=_UNSET, sink_handle=_UNSET, claim_token=None,
+              sink_name=_UNSET):
         if generation is None:
             generation = self._generation
         if stop_event is None:
@@ -947,6 +904,8 @@ class MicBridge:
             sink_node_id = self._sink_node_id
         if sink_handle is _UNSET:
             sink_handle = self._sink_handle
+        if sink_name is _UNSET:
+            sink_name = self.sink_name
         denoise = self._denoise
         try:
             cap_fd = cap.stdout.fileno()
@@ -1027,6 +986,12 @@ class MicBridge:
                     self._active = False
                     if unexpected and self._error is None:
                         self._error = 'mic bridge stopped unexpectedly'
+            if current and claim_token is not None:
+                try:
+                    self._routing.release_virtual_sink(
+                        sink_name, claim_token)
+                except Exception:
+                    pass
             try:
                 if unexpected and current:
                     try:
@@ -1174,6 +1139,7 @@ class MicBridge:
                 play = self._play
                 sink_node_id = self._sink_node_id
                 sink_handle = self._sink_handle
+                claim_token = self._sink_claim_token
                 try:
                     stop_event.set()
                 except Exception:
@@ -1239,7 +1205,15 @@ class MicBridge:
                                generation=generation)
         except Exception:
             pass
+        if claim_token is not None:
+            try:
+                self._routing.release_virtual_sink(
+                    self.sink_name, claim_token)
+            except Exception:
+                pass
         with self._lock:
+            if self._sink_claim_token == claim_token:
+                self._sink_claim_token = None
             close_denoise = generation == self._generation
             if close_denoise:
                 if self._thread is thread:
@@ -1252,6 +1226,10 @@ class MicBridge:
                 pass
 
     def status(self):
+        try:
+            default_sink_error = self._routing.mic_error(self.sink_name)
+        except Exception:
+            default_sink_error = None
         with self._lock:
             in_rms = (float(np.sqrt(self._in_sumsq / self._in_count))
                       if self._in_count else 0.0)
@@ -1264,8 +1242,8 @@ class MicBridge:
                 'level': float(self._level),
                 'input_rms': in_rms,
                 'output_rms': out_rms,
-                'error': self._error or self._default_sink_error,
-                'default_sink_error': self._default_sink_error,
+                'error': self._error or default_sink_error,
+                'default_sink_error': default_sink_error,
                 'denoise_enabled': bool(self.denoise.enabled),
                 'strength': float(self.denoise.strength),
                 'gate_enabled': bool(self.denoise.gate_enabled),

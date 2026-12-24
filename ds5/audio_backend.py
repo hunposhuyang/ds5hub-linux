@@ -51,7 +51,6 @@ class AudioBackend:
 
     def __init__(self, probe):
         self.probe = probe
-        self.default_sink_restore_error = None
 
     @property
     def capabilities(self):
@@ -93,51 +92,6 @@ class AudioBackend:
     def set_sink_volume(self, sink_name, percent=100):
         return False
 
-    def restore_default_sink_after_virtual(self, name, previous=''):
-        """If *name* is the default sink, restore a non-virtual sink.
-
-        Records failure in ``default_sink_restore_error`` so callers can keep
-        retrying on later ticks.  Returns True only when this call restored
-        the default sink.
-        """
-        if not name:
-            return False
-        try:
-            current = self.default_sink() or ''
-        except Exception:
-            current = ''
-        if current != name:
-            if current and not audio_mod.is_virtual_mic_sink(current):
-                self.default_sink_restore_error = None
-            return False
-        prev = str(previous or '').strip()
-        try:
-            sinks = self.list_sinks() or []
-        except Exception:
-            sinks = []
-        target = ''
-        if (prev and prev != name
-                and not audio_mod.is_virtual_mic_sink(prev)
-                and (not sinks or prev in sinks)):
-            target = prev
-        else:
-            target = audio_mod.select_restore_default_sink('', name, sinks)
-        if not target:
-            self.default_sink_restore_error = (
-                '无法恢复默认输出：没有可用的输出设备')
-            return False
-        try:
-            ok = bool(self.set_default_sink(target))
-        except Exception as exc:
-            self.default_sink_restore_error = (
-                f'恢复默认输出失败: {target}: {exc}')
-            return False
-        if ok:
-            self.default_sink_restore_error = None
-            return True
-        self.default_sink_restore_error = f'恢复默认输出失败: {target}'
-        return False
-
 
 class PulseBackend(AudioBackend):
     """PulseAudio or pipewire-pulse via pactl/parec/pacat."""
@@ -163,10 +117,7 @@ class PulseBackend(AudioBackend):
         return audio_mod.pulse_sink_channels(sink_name)
 
     def set_sink_volume(self, sink_name, percent=100):
-        rc, _, _ = audio_mod._run_cmd(
-            ['pactl', 'set-sink-volume', sink_name, f'{int(percent)}%'],
-            timeout=2.0)
-        return rc == 0
+        return audio_mod.set_pulse_sink_volume(sink_name, percent)
 
     def open_output(self, card, sink=None):
         errors = []
@@ -219,19 +170,12 @@ class PulseBackend(AudioBackend):
         tap.start()
         return tap
 
-    def _restore_default_sink_after_null_sink(self, previous, name):
-        return self.restore_default_sink_after_virtual(name, previous)
-
     def create_virtual_sink(self, name, description=None, channels=2):
         cap = self.probe.capability('virtual_mic')
         if not cap.ok:
             raise AudioError(cap.reason or '虚拟麦克风不可用')
         name = audio_mod.validate_virtual_sink_name(name)
         channels = audio_mod.validate_virtual_sink_spec(name, channels)
-        try:
-            previous = self.default_sink() or ''
-        except Exception:
-            previous = ''
         try:
             handle = audio_mod.create_pulse_null_sink(
                 name, description=description, channels=channels)
@@ -246,7 +190,7 @@ class PulseBackend(AudioBackend):
             try:
                 existing = audio_mod.pw_node_id_by_name(name)
                 if (existing is not None
-                        and not audio_mod._pw_node_is_managed_null_sink(
+                        and not audio_mod.pw_node_is_managed_null_sink(
                             name, existing, description=description)):
                     raise AudioError(
                         f'virtual sink name {name} is already in use')
@@ -256,10 +200,6 @@ class PulseBackend(AudioBackend):
             except Exception as fallback_exc:
                 raise AudioError(
                     f'{exc}; PipeWire 原生回退失败: {fallback_exc}') from fallback_exc
-        try:
-            self._restore_default_sink_after_null_sink(previous, name)
-        except Exception as exc:
-            self.default_sink_restore_error = str(exc)
         return handle
 
     def sink_volume(self, sink_name):
@@ -305,10 +245,7 @@ class PipeWireBackend(AudioBackend):
     def set_sink_volume(self, sink_name, percent=100):
         if not (self.probe.pulse_local and self.probe.has_tool('pactl')):
             return False
-        rc, _, _ = audio_mod._run_cmd(
-            ['pactl', 'set-sink-volume', sink_name, f'{int(percent)}%'],
-            timeout=2.0)
-        return rc == 0
+        return audio_mod.set_pulse_sink_volume(sink_name, percent)
 
     def open_output(self, card, sink=None):
         if sink is None and card is not None:
@@ -359,17 +296,9 @@ class PipeWireBackend(AudioBackend):
             raise AudioError(cap.reason or '虚拟麦克风不可用')
         name = audio_mod.validate_virtual_sink_name(name)
         channels = audio_mod.validate_virtual_sink_spec(name, channels)
-        try:
-            previous = self.default_sink() or ''
-        except Exception:
-            previous = ''
         node_id = audio_mod.create_null_sink(
             name, description=description, channels=channels,
             confirm_sink=False)
-        try:
-            self.restore_default_sink_after_virtual(name, previous)
-        except Exception as exc:
-            self.default_sink_restore_error = str(exc)
         return audio_mod.PipeWireVirtualSink(name, node_id)
 
     def sink_volume(self, sink_name):

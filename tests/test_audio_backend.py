@@ -751,116 +751,22 @@ class PulseBackendTests(unittest.TestCase):
         native.assert_called_once_with(
             'ds5-mic-dn', description='desc', channels=2)
 
-    def test_create_virtual_sink_restores_default_sink_after_null_switch(self):
+    def test_create_virtual_sink_is_command_only(self):
         handle = mock.Mock()
         with mock.patch.object(audio, 'create_pulse_null_sink',
                                return_value=handle), \
-                mock.patch.object(self.backend, 'default_sink',
-                                  side_effect=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink',
-                                  return_value=True) as setdef:
+                mock.patch.object(self.backend, 'default_sink') as defsink, \
+                mock.patch.object(self.backend, 'list_sinks') as listsinks, \
+                mock.patch.object(self.backend, 'set_default_sink') as setdef:
             got = self.backend.create_virtual_sink(
                 'ds5-mic-dn', description='desc', channels=2)
         self.assertIs(got, handle)
-        setdef.assert_called_once_with('desk-sink')
-
-    def test_create_virtual_sink_leaves_default_sink_when_not_switched(self):
-        handle = mock.Mock()
-        with mock.patch.object(audio, 'create_pulse_null_sink',
-                               return_value=handle), \
-                mock.patch.object(self.backend, 'default_sink',
-                                  side_effect=['desk-sink', 'desk-sink']), \
-                mock.patch.object(self.backend, 'set_default_sink') as setdef:
-            self.backend.create_virtual_sink('ds5-mic-dn')
+        defsink.assert_not_called()
+        listsinks.assert_not_called()
         setdef.assert_not_called()
-        self.assertIsNone(self.backend.default_sink_restore_error)
-
-    def test_create_virtual_sink_records_restore_failure_and_can_retry(self):
-        handle = mock.Mock()
-        with mock.patch.object(audio, 'create_pulse_null_sink',
-                               return_value=handle), \
-                mock.patch.object(self.backend, 'default_sink',
-                                  side_effect=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink',
-                                  return_value=False) as setdef:
-            self.backend.create_virtual_sink('ds5-mic-dn')
-        setdef.assert_called_once_with('desk-sink')
-        self.assertIsNotNone(self.backend.default_sink_restore_error)
-
-        with mock.patch.object(self.backend, 'default_sink',
-                               return_value='ds5-mic-dn'), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink',
-                                  return_value=True) as setdef:
-            self.assertTrue(self.backend.restore_default_sink_after_virtual(
-                'ds5-mic-dn', 'desk-sink'))
-        setdef.assert_called_once_with('desk-sink')
-        self.assertIsNone(self.backend.default_sink_restore_error)
-
-    def test_create_virtual_sink_replaces_stale_virtual_default_with_other_sink(
-            self):
-        handle = mock.Mock()
-        with mock.patch.object(audio, 'create_pulse_null_sink',
-                               return_value=handle), \
-                mock.patch.object(self.backend, 'default_sink',
-                                  side_effect=['ds5-mic-dn', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['builtin-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink',
-                                  return_value=True) as setdef:
-            self.backend.create_virtual_sink('ds5-mic-dn')
-        setdef.assert_called_once_with('builtin-sink')
-        self.assertIsNone(self.backend.default_sink_restore_error)
-
-    def test_create_virtual_sink_reports_when_no_restore_target_exists(self):
-        handle = mock.Mock()
-        with mock.patch.object(audio, 'create_pulse_null_sink',
-                               return_value=handle), \
-                mock.patch.object(self.backend, 'default_sink',
-                                  side_effect=['ds5-mic-dn', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink') as setdef:
-            self.backend.create_virtual_sink('ds5-mic-dn')
-        setdef.assert_not_called()
-        self.assertIsNotNone(self.backend.default_sink_restore_error)
-
-    def test_late_switch_on_connect_is_restored_by_backend_retry(self):
-        handle = mock.Mock()
-        with mock.patch.object(audio, 'create_pulse_null_sink',
-                               return_value=handle), \
-                mock.patch.object(self.backend, 'default_sink',
-                                  side_effect=['desk-sink', 'desk-sink']), \
-                mock.patch.object(self.backend, 'set_default_sink') as setdef:
-            self.backend.create_virtual_sink('ds5-mic-dn')
-        setdef.assert_not_called()
-        # switch-on-connect lands after create_virtual_sink returned.
-        with mock.patch.object(self.backend, 'default_sink',
-                               return_value='ds5-mic-dn'), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink',
-                                  return_value=True) as setdef:
-            self.assertTrue(self.backend.restore_default_sink_after_virtual(
-                'ds5-mic-dn', 'desk-sink'))
-        setdef.assert_called_once_with('desk-sink')
-
-    def test_restore_default_sink_after_virtual_skips_missing_previous(self):
-        with mock.patch.object(self.backend, 'default_sink',
-                               return_value='ds5-mic-dn'), \
-                mock.patch.object(self.backend, 'list_sinks',
-                                  return_value=['builtin-sink', 'ds5-mic-dn']), \
-                mock.patch.object(self.backend, 'set_default_sink',
-                                  return_value=True) as setdef:
-            self.assertTrue(self.backend.restore_default_sink_after_virtual(
-                'ds5-mic-dn', 'gone-sink'))
-        setdef.assert_called_once_with('builtin-sink')
-        self.assertIsNone(self.backend.default_sink_restore_error)
+        self.assertFalse(hasattr(self.backend, 'default_sink_restore_error'))
+        self.assertFalse(hasattr(
+            self.backend, 'restore_default_sink_after_virtual'))
 
 
 class PipeWireBackendTests(unittest.TestCase):
@@ -891,27 +797,17 @@ class PipeWireBackendTests(unittest.TestCase):
         managed.assert_called_once_with('ds5-mic-dn', 88)
         destroy.assert_called_once_with(88)
 
-    def test_create_virtual_sink_restores_default_sink_after_native_switch(self):
+    def test_create_virtual_sink_does_not_touch_default_sink(self):
         backend = self._backend()
         handle = audio.PipeWireVirtualSink('ds5-mic-dn', 88)
         with mock.patch.object(audio, 'create_null_sink', return_value=88), \
-                mock.patch.object(backend, 'default_sink',
-                                  side_effect=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(backend, 'set_default_sink',
-                                  return_value=True) as setdef:
+                mock.patch.object(backend, 'default_sink') as defsink, \
+                mock.patch.object(backend, 'set_default_sink') as setdef:
             got = backend.create_virtual_sink('ds5-mic-dn')
         self.assertIs(got.name, 'ds5-mic-dn')
-        setdef.assert_called_once_with('desk-sink')
-
-    def test_create_virtual_sink_records_native_restore_failure(self):
-        backend = self._backend()
-        with mock.patch.object(audio, 'create_null_sink', return_value=88), \
-                mock.patch.object(backend, 'default_sink',
-                                  side_effect=['desk-sink', 'ds5-mic-dn']), \
-                mock.patch.object(backend, 'set_default_sink',
-                                  return_value=False):
-            backend.create_virtual_sink('ds5-mic-dn')
-        self.assertIsNotNone(backend.default_sink_restore_error)
+        defsink.assert_not_called()
+        setdef.assert_not_called()
+        self.assertFalse(hasattr(backend, 'default_sink_restore_error'))
 
     def test_monitor_unsupported_reports_reason(self):
         backend = self._backend()

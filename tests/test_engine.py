@@ -19,6 +19,10 @@ if _ROOT not in sys.path:
 
 from ds5 import audio  # noqa: E402
 from ds5.audio import MonitorTap, PwOut  # noqa: E402
+from ds5.audio_routing import (  # noqa: E402
+    BackendSinkCommands,
+    WARNING_DUALSENSE,
+)
 from ds5.config import Config  # noqa: E402
 from ds5 import engine as engine_mod  # noqa: E402
 from ds5.engine import Engine, HOP, PadLink, _thread_alive  # noqa: E402
@@ -27,6 +31,20 @@ from ds5.engine import Engine, HOP, PadLink, _thread_alive  # noqa: E402
 class _FakeDsp:
     def process(self, left, right):
         return (left * 0.5).astype(np.float32), (right * 0.5).astype(np.float32)
+
+
+def _seed_baseline(eng, default_sink):
+    class _Commands:
+        def default_sink(self):
+            return default_sink
+
+        def list_sinks(self):
+            return [default_sink] if default_sink else []
+
+        def set_default_sink(self, name):
+            return False
+
+    eng._routing.capture_baseline(_Commands(), wait=True)
 
 
 class _FakeOut:
@@ -1454,12 +1472,12 @@ class EngineDefaultSinkTests(unittest.TestCase):
         with mock.patch('ds5.audio.pactl_default_sink',
                         return_value='builtin-sink'):
             eng._capture_default_sink_baseline()
-        self.assertEqual(eng._prior_default_sink, 'builtin-sink')
+        self.assertEqual(eng._routing.snapshot().baseline, 'builtin-sink')
         self.assertEqual(eng.status['default_sink'], 'builtin-sink')
 
     def test_auto_restores_previous_default_after_card_switch(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
         self.assertTrue(self._open(eng, backend))
@@ -1477,7 +1495,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_delayed_switch_on_connect_within_window_is_restored(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='builtin-sink', sinks=['builtin-sink', 'ds-sink'])
         self.assertTrue(self._open(eng, backend))
@@ -1497,7 +1515,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
     def test_manual_dualsense_selection_then_pipeline_reopen_is_not_overridden(
             self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
         self.assertTrue(self._open(eng, backend))
@@ -1519,9 +1537,38 @@ class EngineDefaultSinkTests(unittest.TestCase):
         self.assertIsNotNone(eng.status['default_sink_warning'])
         self.assertFalse(eng.status['default_sink_restored'])
 
+    def test_teardown_and_restart_clear_stale_output_sink(self):
+        eng = self._engine()
+        try:
+            backend = _FakeAudioBackend(
+                default_sink='builtin-sink', sinks=['builtin-sink', 'ds-sink'])
+            self.assertTrue(self._open(eng, backend))
+            self.assertEqual(eng._sink, 'ds-sink')
+            self.assertEqual(eng._routing._output_sink, 'ds-sink')
+
+            eng._teardown_pipeline()
+            self.assertIsNone(eng._sink)
+            self.assertEqual(eng._routing._output_sink, '')
+
+            # Same Engine object restarts: baseline capture runs before audio
+            # opens, with Engine._sink still None.  The stale 'ds-sink' must
+            # not classify that ordinary sink as DualSense and refuse to
+            # adopt it as the baseline.
+            restarted = _FakeAudioBackend(
+                default_sink='ds-sink', sinks=['ds-sink'])
+            eng._backend = restarted
+            eng._capture_default_sink_baseline()
+            snap = eng._routing.snapshot()
+            self.assertEqual(snap.default_sink, 'ds-sink')
+            self.assertEqual(snap.baseline, 'ds-sink')
+            self.assertFalse(snap.is_dualsense)
+            self.assertEqual(eng.status['default_sink'], 'ds-sink')
+        finally:
+            eng._teardown_pipeline()
+
     def test_manual_dualsense_selection_survives_teardown_and_reconnect(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
         self.assertTrue(self._open(eng, backend))
@@ -1529,7 +1576,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
         # User deliberately chooses DualSense after the automatic restore.
         backend.default_sink_value = 'ds-sink'
         eng._observe_default_sink()
-        self.assertTrue(eng._manual_dualsense_default)
+        self.assertTrue(eng._routing.snapshot().manual_dualsense)
         backend.calls.clear()
         # Full teardown + reopen (e.g. device reconnect) must not re-arm the
         # old baseline restore and override the user's choice.
@@ -1543,7 +1590,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_failed_automatic_restore_warns_and_keeps_switch_available(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'],
             set_default_result=False)
@@ -1564,7 +1611,6 @@ class EngineDefaultSinkTests(unittest.TestCase):
         self.assertFalse(eng.status['default_sink_is_dualsense'])
         # The card was already ready without switching default; a later
         # selection of DualSense after the restore window is a manual choice.
-        eng._restore_deadline = time.monotonic() - 1.0
         backend.default_sink_value = 'ds-sink'
         eng._observe_default_sink()
         self.assertEqual(backend.default_sink_value, 'ds-sink')
@@ -1597,7 +1643,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_unavailable_previous_sink_keeps_dualsense_default_with_warning(self):
         eng = self._engine()
-        eng._prior_default_sink = 'gone-sink'
+        _seed_baseline(eng, 'gone-sink')
         backend = _FakeAudioBackend(default_sink='ds-sink', sinks=['ds-sink'])
         self.assertTrue(self._open(eng, backend))
         self.assertEqual(backend.default_sink_value, 'ds-sink')
@@ -1608,7 +1654,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_manual_dualsense_selection_after_restore_is_not_overridden(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds-sink', sinks=['builtin-sink', 'ds-sink'])
         self.assertTrue(self._open(eng, backend))
@@ -1633,7 +1679,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
         self.assertTrue(self._open(eng, backend))
         backend.default_sink_value = 'hdmi-sink'
         eng._observe_default_sink()
-        self.assertEqual(eng._prior_default_sink, 'hdmi-sink')
+        self.assertEqual(eng._routing.snapshot().baseline, 'hdmi-sink')
         backend.default_sink_value = 'ds-sink'
         eng._observe_default_sink()
         self.assertEqual(backend.default_sink_value, 'ds-sink')
@@ -1643,7 +1689,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_virtual_mic_default_restores_prior_non_virtual_sink(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds5-mic-dn',
             sinks=['builtin-sink', 'ds5-mic-dn', 'ds-sink'])
@@ -1659,7 +1705,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_virtual_mic_default_ignores_virtual_prior_and_warns(self):
         eng = self._engine()
-        eng._prior_default_sink = 'ds5-mic-dn'
+        _seed_baseline(eng, 'ds5-mic-dn')
         backend = _FakeAudioBackend(
             default_sink='ds5-mic-dn',
             sinks=['builtin-sink', 'ds5-mic-dn', 'ds-sink'])
@@ -1677,7 +1723,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_virtual_mic_default_restore_failure_warns_with_switch(self):
         eng = self._engine()
-        eng._prior_default_sink = 'gone-sink'
+        _seed_baseline(eng, 'gone-sink')
         backend = _FakeAudioBackend(
             default_sink='ds5-mic-dn',
             sinks=['builtin-sink', 'ds5-mic-dn'],
@@ -1694,7 +1740,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
 
     def test_virtual_mic_default_restore_set_failure_warns_with_switch(self):
         eng = self._engine()
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='ds5-mic-dn',
             sinks=['builtin-sink', 'ds5-mic-dn', 'ds-sink'],
@@ -1742,7 +1788,7 @@ class EngineDefaultSinkTests(unittest.TestCase):
     def test_virtual_mic_default_detects_known_micbridge_sink_name(self):
         eng = self._engine()
         eng._mic = types.SimpleNamespace(sink_name='custom-mic-sink')
-        eng._prior_default_sink = 'builtin-sink'
+        _seed_baseline(eng, 'builtin-sink')
         backend = _FakeAudioBackend(
             default_sink='custom-mic-sink',
             sinks=['builtin-sink', 'custom-mic-sink'])
@@ -3193,6 +3239,313 @@ class EngineHardeningTests(unittest.TestCase):
         self.assertFalse(result.get('ok'))
         self.assertIs(eng._out, new)
         self.assertNotIn('old stream closed', eng.status['error'] or '')
+
+
+class EngineRoutingIntegrationTests(unittest.TestCase):
+    def _config(self):
+        tmp = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        try:
+            json.dump({'mic_denoise': False}, tmp)
+            tmp.close()
+            return Config(tmp.name)
+        finally:
+            os.unlink(tmp.name)
+
+    def _engine(self, clock=None):
+        eng = Engine(self._config(), manage_bridge=False, clock=clock)
+        eng.running.set()
+        return eng
+
+    def _dev(self):
+        return types.SimpleNamespace(path='/dev/hidraw0', bus='usb',
+                                     virtual=True)
+
+    def _cleanup(self, eng):
+        try:
+            eng._teardown_pipeline()
+        except Exception:
+            pass
+
+    def test_drop_audio_output_resets_routing_outside_audio_io_lock(self):
+        eng = self._engine()
+        eng._out = _FakeOut()
+        ownership = []
+        original = eng._routing.reset_status_fields
+
+        def reset():
+            ownership.append(eng._audio_io_lock._is_owned())
+            return original()
+
+        eng._routing.reset_status_fields = reset
+        self.assertTrue(eng._drop_audio_output())
+        self.assertEqual(ownership, [False])
+        self.assertEqual(eng.status['default_sink'], '')
+        self.assertFalse(eng.status['default_sink_is_dualsense'])
+        self.assertIsNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['default_sink_restored'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+
+    def test_drop_and_inflight_observe_converges_to_cleared_state(self):
+        eng = self._engine()
+        eng._out = _FakeOut()
+        gate = (threading.Event(), threading.Event())
+
+        class BlockingBackend(_FakeAudioBackend):
+            def default_sink(self):
+                self.calls.append(('default_sink',))
+                gate[0].set()
+                gate[1].wait(2.0)
+                return 'builtin-sink'
+
+        backend = BlockingBackend(default_sink='builtin-sink')
+        results = []
+
+        def observe():
+            results.append(eng._observe_default_snapshot(
+                backend=backend, wait=False))
+
+        thread = threading.Thread(target=observe, daemon=True)
+        thread.start()
+        self.assertTrue(gate[0].wait(1.0))
+        try:
+            self.assertTrue(eng._drop_audio_output())
+        finally:
+            gate[1].set()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(results[0].fresh)
+        self.assertEqual(eng.status['default_sink'], '')
+        self.assertFalse(eng.status['default_sink_restored'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
+        self.assertEqual(
+            [c for c in backend.calls if c[0] == 'set_default_sink'], [])
+
+    def test_refresh_tap_skips_nonfresh_observe_without_publishing(self):
+        eng = self._engine()
+        eng._out = _FakeOut()
+        backend = _FakeAudioBackend(
+            default_sink='builtin-sink', monitor_cap=False,
+            monitor_reason='unavailable')
+        eng._backend = backend
+        eng.status['default_sink'] = 'kept'
+        gate = (threading.Event(), threading.Event())
+
+        class SlowCommands:
+            def default_sink(self):
+                gate[0].set()
+                gate[1].wait(2.0)
+                return 'usb-DualSense'
+
+            def list_sinks(self):
+                return ['builtin-sink', 'usb-DualSense']
+
+            def set_default_sink(self, name):
+                return True
+
+        results = []
+        thread = threading.Thread(
+            target=lambda: results.append(eng._routing.observe(
+                SlowCommands(), wait=True)),
+            daemon=True)
+        thread.start()
+        self.assertTrue(gate[0].wait(1.0))
+        try:
+            eng._refresh_tap_if_needed()
+            self.assertEqual(eng.status['default_sink'], 'kept')
+            self.assertEqual(backend.calls, [])
+        finally:
+            gate[1].set()
+            thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+
+    def test_open_audio_nonfresh_observe_continues_without_publishing(self):
+        eng = self._engine()
+        out = _FakeOut()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(
+            out=out, default_sink='builtin-sink',
+            sinks=['builtin-sink', 'ds-sink'], monitor_cap=False)
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/vhci/card4'}
+        stale = types.SimpleNamespace(fresh=False, default_sink='stale')
+        with mock.patch('ds5.audio.list_dualsense_cards',
+                        return_value=[card]), \
+                mock.patch('ds5.audio_backend.select_backend',
+                           return_value=backend), \
+                mock.patch.object(eng._routing, 'observe',
+                                  return_value=stale):
+            self.assertTrue(eng._open_audio(self._dev()))
+        self.assertTrue(eng.status['audio'])
+        self.assertTrue(eng.status['haptics'])
+        self.assertEqual(eng.status['default_sink'], '')
+        self.assertFalse(eng.status['default_sink_restored'])
+        self._cleanup(eng)
+
+    def test_switch_default_engine_epoch_change_not_published(self):
+        eng = self._engine()
+        gate = (threading.Event(), threading.Event())
+
+        class BlockingSetBackend(_FakeAudioBackend):
+            def set_default_sink(self, name):
+                self.calls.append(('set_default_sink', name))
+                gate[0].set()
+                gate[1].wait(2.0)
+                self.default_sink_value = name
+                return True
+
+        backend = BlockingSetBackend(
+            default_sink='usb-DualSense',
+            sinks=['builtin-sink', 'usb-DualSense'])
+        eng._backend = backend
+        results = []
+        thread = threading.Thread(
+            target=lambda: results.append(eng.switch_default_sink()),
+            daemon=True)
+        thread.start()
+        self.assertTrue(gate[0].wait(1.0))
+        try:
+            eng._routing.reset_status_fields()
+        finally:
+            gate[1].set()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0], 'builtin-sink')
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertEqual(eng.status['default_sink'], '')
+        self.assertFalse(eng.status['default_sink_restored'])
+
+    def test_observe_backend_none_returns_nonfresh_snapshot_no_publish(self):
+        eng = self._engine()
+        eng.status['default_sink'] = 'sentinel'
+        snap = eng._observe_default_snapshot(backend=None)
+        self.assertFalse(snap.fresh)
+        self.assertEqual(eng.status['default_sink'], 'sentinel')
+        self.assertEqual(eng._observe_default_sink(backend=None), '')
+        self.assertEqual(eng.status['default_sink'], 'sentinel')
+
+    def test_shared_routing_custom_virtual_claim_restores_baseline(self):
+        eng = self._engine()
+        eng._mic = types.SimpleNamespace(sink_name='custom-mic-sink')
+
+        class Seed:
+            def default_sink(self):
+                return 'builtin-sink'
+
+            def list_sinks(self):
+                return []
+
+            def set_default_sink(self, name):
+                return False
+
+        eng._routing.capture_baseline(Seed(), wait=True)
+        token = eng._routing.claim_virtual_sink(
+            'custom-mic-sink', 'builtin-sink')
+        self.assertTrue(token)
+        backend = _FakeAudioBackend(
+            default_sink='custom-mic-sink',
+            sinks=['builtin-sink', 'custom-mic-sink'])
+        eng._backend = backend
+        snap = eng._observe_default_snapshot(backend=backend, wait=True)
+        self.assertTrue(snap.fresh)
+        self.assertEqual(snap.default_sink, 'builtin-sink')
+        self.assertTrue(snap.restored)
+        self.assertEqual(eng.status['default_sink'], 'builtin-sink')
+        self.assertTrue(eng.status['default_sink_restored'])
+        self.assertEqual(
+            eng._routing.virtual_target('custom-mic-sink'), 'builtin-sink')
+        self.assertIsNone(eng._routing.mic_error('custom-mic-sink'))
+
+        # Mid-run takeover is restored through the shared routing ensure path.
+        backend.default_sink_value = 'custom-mic-sink'
+        self.assertTrue(eng._routing.ensure_virtual_sink(
+            BackendSinkCommands(backend), 'custom-mic-sink',
+            force=True, wait=True))
+        self.assertEqual(backend.default_sink_value, 'builtin-sink')
+        self.assertEqual(
+            eng._routing.virtual_target('custom-mic-sink'), 'builtin-sink')
+        self.assertIsNone(eng._routing.mic_error('custom-mic-sink'))
+
+    def test_exact_output_sink_claim_restore_keeps_baseline_and_ds_manual(self):
+        class FakeClock:
+            def __init__(self, now=100.0):
+                self.now = float(now)
+
+            def __call__(self):
+                return self.now
+
+            def advance(self, delta):
+                self.now += float(delta)
+
+        clock = FakeClock(100.0)
+        eng = self._engine(clock=clock)
+        _seed_baseline(eng, 'builtin-sink')
+        out = _FakeOut()
+        out.sink = 'ds-sink'
+        backend = _FakeAudioBackend(
+            out=out, default_sink='builtin-sink',
+            sinks=['builtin-sink', 'ds-sink'])
+        card = {'id': 'Controller', 'index': 4,
+                'device_path': '/sys/devices/vhci/card4'}
+        try:
+            with mock.patch('ds5.audio.list_dualsense_cards',
+                            return_value=[card]), \
+                    mock.patch('ds5.audio_backend.select_backend',
+                               return_value=backend):
+                self.assertTrue(eng._open_audio(self._dev()))
+            self.assertEqual(eng._sink, 'ds-sink')
+            self.assertEqual(eng._routing.snapshot().baseline, 'builtin-sink')
+            clock.advance(4.0)  # restore window expired
+            self.assertTrue(eng._routing.claim_virtual_sink(
+                'ds5-mic-dn', 'ds-sink'))
+            backend.default_sink_value = 'ds5-mic-dn'
+            # MicBridge's ensure passes no output_sink; Engine stored it.
+            self.assertTrue(eng._routing.ensure_virtual_sink(
+                BackendSinkCommands(backend), 'ds5-mic-dn',
+                force=True, wait=True))
+            snap = eng._routing.snapshot()
+            self.assertEqual(snap.default_sink, 'ds-sink')
+            self.assertTrue(snap.is_dualsense)
+            self.assertEqual(snap.warning, WARNING_DUALSENSE)
+            self.assertFalse(snap.restored)
+            self.assertTrue(snap.can_switch)
+            self.assertEqual(snap.switch_target, 'builtin-sink')
+            self.assertTrue(snap.manual_dualsense)
+            self.assertEqual(snap.baseline, 'builtin-sink')
+
+            observed = eng._observe_default_snapshot(
+                backend=backend, wait=True)
+            self.assertTrue(observed.fresh)
+            self.assertEqual(observed.default_sink, 'ds-sink')
+            self.assertTrue(observed.is_dualsense)
+            self.assertEqual(observed.warning, WARNING_DUALSENSE)
+            self.assertFalse(observed.restored)
+            self.assertEqual(observed.baseline, 'builtin-sink')
+            self.assertTrue(eng.status['default_sink_is_dualsense'])
+            self.assertEqual(eng.status['default_sink'], 'ds-sink')
+            self.assertIsNotNone(eng.status['default_sink_warning'])
+            self.assertFalse(eng.status['default_sink_restored'])
+            self.assertTrue(eng.status['can_switch_default_sink'])
+        finally:
+            self._cleanup(eng)
+
+    def test_switch_default_to_dualsense_clears_routing_baseline(self):
+        eng = self._engine()
+        _seed_baseline(eng, 'builtin-sink')
+        backend = _FakeAudioBackend(
+            default_sink='ds5-mic-dn', sinks=['usb-DualSense'])
+        eng._backend = backend
+        eng._sink = 'usb-DualSense'
+        self.assertEqual(eng.switch_default_sink(), 'usb-DualSense')
+        snap = eng._routing.snapshot()
+        self.assertEqual(snap.default_sink, 'usb-DualSense')
+        self.assertTrue(snap.is_dualsense)
+        self.assertEqual(snap.warning, WARNING_DUALSENSE)
+        self.assertTrue(snap.manual_dualsense)
+        self.assertEqual(snap.baseline, '')
+        self.assertTrue(eng.status['default_sink_is_dualsense'])
+        self.assertIsNotNone(eng.status['default_sink_warning'])
+        self.assertFalse(eng.status['default_sink_restored'])
+        self.assertFalse(eng.status['can_switch_default_sink'])
 
 
 if __name__ == '__main__':

@@ -9,12 +9,20 @@ import numpy as np
 
 from . import config as cfgmod
 from . import hidproto, triggers
+from .audio_routing import (
+    DEFAULT_SINK_RESTORE_WINDOW,
+    AudioModuleSinkCommands,
+    AudioRouting,
+    BackendSinkCommands,
+    is_dualsense_sink,
+    is_virtual_mic_sink,
+    select_switch_default_sink,
+)
 from .device import HidDevice, enumerate_devices, find_device
 from .runtime_status import RuntimeSources, RuntimeStatus
 from .sample_clock import SampleClock
 
 HOP = 480
-DEFAULT_SINK_RESTORE_WINDOW = 3.0
 _UNSET = object()
 
 
@@ -278,7 +286,7 @@ class PadLink:
 
 
 class Engine:
-    def __init__(self, config: cfgmod.Config, manage_bridge=True):
+    def __init__(self, config: cfgmod.Config, manage_bridge=True, clock=None):
         self.config = config
         self.manage_bridge = bool(manage_bridge)
         self.link = None
@@ -344,12 +352,7 @@ class Engine:
         # Kept at 1.0: the user's sink volume is respected as-is (no
         # inverse-cubic boost / saturation).
         self._haptic_comp = 1.0
-        self._prior_default_sink = ''
-        self._restore_pending = False
-        self._restore_deadline = 0.0
-        self._restore_prior = ''
-        self._restore_armed_key = None
-        self._manual_dualsense_default = False
+        self._routing = AudioRouting(clock=clock or time.monotonic)
         self._bridge_cleanup_retry = None
         self._bridge_cleanup_retry_at = 0.0
         self._bridge_cleanup_retry_delay = 5.0
@@ -1518,50 +1521,35 @@ class Engine:
         self._sync_mic()
 
     # ---------- default sink isolation ----------
-    def _is_virtual_mic_sink(self, name):
-        name = str(name or '')
-        if not name:
-            return False
-        if name.startswith('ds5-mic-dn'):
-            return True
+    def _virtual_names(self):
         mic = getattr(self, '_mic', None)
-        sink_name = getattr(mic, 'sink_name', None)
-        return bool(sink_name and name == sink_name)
+        sink_name = getattr(mic, 'sink_name', None) if mic is not None else None
+        return (str(sink_name),) if sink_name else ()
+
+    def _is_virtual_mic_sink(self, name):
+        return is_virtual_mic_sink(
+            name, active_names=self._routing.active_claim_names(),
+            virtual_names=self._virtual_names())
 
     def _default_sink_is_dualsense(self, name):
-        name = str(name or '')
-        if not name or self._is_virtual_mic_sink(name):
-            return False
-        if self._sink and name == self._sink:
-            return True
-        low = name.lower()
-        return ('dualsense' in low
-                or ('054c' in low and ('0ce6' in low or '0df2' in low)))
+        return is_dualsense_sink(
+            name, output_sink=self._sink,
+            active_names=self._routing.active_claim_names(),
+            virtual_names=self._virtual_names())
 
     def _capture_default_sink_baseline(self):
-        default = ''
         backend = getattr(self, '_backend', None)
-        try:
-            if backend is not None:
-                default = backend.default_sink() or ''
-            else:
-                from . import audio as audio_mod
-                default = audio_mod.pactl_default_sink() or ''
-        except Exception:
-            default = ''
-        if not default:
-            return
-        self.status['default_sink'] = default
-        if (not self._default_sink_is_dualsense(default)
-                and not self._is_virtual_mic_sink(default)):
-            self._prior_default_sink = default
+        commands = (BackendSinkCommands(backend) if backend is not None
+                    else AudioModuleSinkCommands())
+        snapshot = self._routing.capture_baseline(
+            commands, virtual_names=self._virtual_names(), wait=True,
+            output_sink=self._sink)
+        if snapshot.default_sink:
+            self.status['default_sink'] = snapshot.default_sink
 
     def _list_available_sinks(self, backend):
-        fn = getattr(backend, 'list_sinks', None)
-        if not callable(fn):
-            return []
         try:
-            names = fn() or []
+            names = BackendSinkCommands(backend).list_sinks() or []
         except Exception:
             return []
         out = []
@@ -1573,197 +1561,71 @@ class Engine:
 
     @staticmethod
     def _set_backend_default_sink(backend, name):
-        fn = getattr(backend, 'set_default_sink', None)
-        if not callable(fn) or not name:
+        if not name:
             return False
         try:
-            return bool(fn(name))
+            return bool(BackendSinkCommands(backend).set_default_sink(name))
         except Exception:
             return False
 
     def _pick_switch_default_sink(self, backend, allow_dualsense=False):
         names = self._list_available_sinks(backend)
-        primary = []
-        fallback = []
-        for name in names:
-            if not name or self._is_virtual_mic_sink(name):
-                continue
-            if self._default_sink_is_dualsense(name):
-                if allow_dualsense:
-                    fallback.append(name)
-            else:
-                primary.append(name)
-        prior = self._prior_default_sink
-        if prior and not self._is_virtual_mic_sink(prior):
-            if prior in primary:
-                return prior
-            if allow_dualsense and prior in fallback:
-                return prior
-        for name in primary:
-            low = name.lower()
-            if 'pci' in low or 'builtin' in low:
-                return name
-        if primary:
-            return primary[0]
-        if allow_dualsense:
-            if fallback:
-                return fallback[0]
-            sink = self._sink
-            if sink and not self._is_virtual_mic_sink(sink):
-                return sink
-        return None
+        baseline = self._routing.snapshot().baseline
+        return select_switch_default_sink(
+            names, prior=baseline, allow_dualsense=allow_dualsense,
+            output_sink=self._sink,
+            active_names=self._routing.active_claim_names(),
+            virtual_names=self._virtual_names())
 
     def _arm_default_sink_restore(self, dev):
         key = (getattr(dev, 'path', None), getattr(dev, 'bus', None),
                bool(getattr(dev, 'virtual', False)))
-        if self._restore_armed_key == key:
-            return
-        self._restore_armed_key = key
-        if self._manual_dualsense_default:
-            # The user already chose DualSense explicitly; reconnecting a
-            # device must not override that choice with an old baseline.
-            self._restore_prior = ''
-            self._restore_pending = False
-            self._restore_deadline = 0.0
-            return
-        prior = self._prior_default_sink
-        if (not prior or self._is_virtual_mic_sink(prior)
-                or self._default_sink_is_dualsense(prior)):
-            prior = ''
-        self._restore_prior = prior
-        self._restore_pending = True
-        self._restore_deadline = (
-            time.monotonic() + DEFAULT_SINK_RESTORE_WINDOW)
-
-    def _clear_restore_pending(self):
-        self._restore_pending = False
-        self._restore_deadline = 0.0
-        self._restore_prior = ''
+        self._routing.activate_output(key, output_sink=self._sink)
 
     def _handle_virtual_mic_default(self, current, backend):
-        self.status['default_sink_is_dualsense'] = False
-        prior = self._prior_default_sink
-        if (not prior or prior == current
-                or self._is_virtual_mic_sink(prior)):
-            prior = ''
-        target = prior
-        if target:
-            available = self._list_available_sinks(backend)
-            if available and target not in available:
-                target = ''
-        if target and self._set_backend_default_sink(backend, target):
-            is_dualsense = self._default_sink_is_dualsense(target)
-            if not is_dualsense:
-                self._prior_default_sink = target
-            self.status['default_sink'] = target
-            self.status['default_sink_is_dualsense'] = is_dualsense
-            self.status['default_sink_warning'] = None
-            self.status['default_sink_restored'] = True
-            self.status['can_switch_default_sink'] = False
-            return target
-        self.status['default_sink_restored'] = False
-        switch_target = self._pick_switch_default_sink(
-            backend, allow_dualsense=True)
-        self.status['can_switch_default_sink'] = bool(switch_target)
-        self.status['default_sink_warning'] = (
-            '默认输出是虚拟麦克风，系统声音会无声')
-        return current
+        """Compatibility delegate; routing owns the virtual-sink policy."""
+        backend = backend or getattr(self, '_backend', None)
+        if backend is None:
+            return current
+        snapshot = self._observe_default_snapshot(backend=backend, wait=True)
+        return snapshot.default_sink or current
+
+    def _observe_default_snapshot(self, backend=None, *, wait=False):
+        backend = backend or getattr(self, '_backend', None)
+        if backend is None:
+            return self._routing.snapshot()
+        snapshot = self._routing.observe(
+            BackendSinkCommands(backend), output_sink=self._sink,
+            virtual_names=self._virtual_names(), wait=wait)
+        if snapshot.fresh:
+            # Best-effort five-key publication; the next successful observe
+            # converges any concurrent drop/deactivate reset.
+            self.status.update(snapshot.status_fields())
+        return snapshot
 
     def _observe_default_sink(self, allow_restore=False, backend=None):
         backend = backend or getattr(self, '_backend', None)
         if backend is None:
             return ''
-        try:
-            current = backend.default_sink() or ''
-        except Exception:
-            current = ''
-        now = time.monotonic()
-        if self._restore_pending and now > self._restore_deadline:
-            self._clear_restore_pending()
-        if not current:
-            self.status['default_sink'] = ''
-            self.status['default_sink_is_dualsense'] = False
-            self.status['default_sink_warning'] = None
-            self.status['default_sink_restored'] = False
-            self.status['can_switch_default_sink'] = False
-            return ''
-        self.status['default_sink'] = current
-        if self._is_virtual_mic_sink(current):
-            return self._handle_virtual_mic_default(current, backend)
-        if not self._default_sink_is_dualsense(current):
-            self._prior_default_sink = current
-            self._manual_dualsense_default = False
-            self.status['default_sink_is_dualsense'] = False
-            self.status['default_sink_warning'] = None
-            self.status['default_sink_restored'] = False
-            self.status['can_switch_default_sink'] = False
-            if self._restore_pending:
-                if (not self._restore_prior
-                        or current != self._restore_prior):
-                    # No known baseline, or the user selected another output.
-                    self._clear_restore_pending()
-            return current
-        self.status['default_sink_is_dualsense'] = True
-        if self._restore_pending:
-            prior = self._restore_prior or self._prior_default_sink
-            if (prior and prior != current
-                    and not self._is_virtual_mic_sink(prior)):
-                available = self._list_available_sinks(backend)
-                if not available or prior in available:
-                    if self._set_backend_default_sink(backend, prior):
-                        self._clear_restore_pending()
-                        self._prior_default_sink = prior
-                        self._manual_dualsense_default = False
-                        self.status['default_sink'] = prior
-                        self.status['default_sink_is_dualsense'] = False
-                        self.status['default_sink_warning'] = None
-                        self.status['default_sink_restored'] = True
-                        self.status['can_switch_default_sink'] = False
-                        return prior
-            # One-shot restore: never retry on this device instance.
-            self._clear_restore_pending()
-        # Whether the user selected DualSense deliberately or a one-shot
-        # restore failed, remember the choice so device reconnect/teardown
-        # will not override it with an older baseline.
-        self._manual_dualsense_default = True
-        self.status['default_sink_restored'] = False
-        target = self._pick_switch_default_sink(backend)
-        self.status['can_switch_default_sink'] = bool(target)
-        self.status['default_sink_warning'] = (
-            '系统立体声会上混到后声道并与触觉叠加')
-        return current
+        snapshot = self._observe_default_snapshot(
+            backend=backend, wait=True)
+        return snapshot.default_sink
 
     def switch_default_sink(self):
         """User action: switch default output away from the DualSense sink."""
         backend = getattr(self, '_backend', None)
         if backend is None:
             return None
-        try:
-            current = backend.default_sink() or ''
-        except Exception:
-            current = ''
-        target = self._pick_switch_default_sink(
-            backend, allow_dualsense=self._is_virtual_mic_sink(current))
-        if not target or not self._set_backend_default_sink(backend, target):
-            return None
-        self._clear_restore_pending()
-        self._prior_default_sink = '' if self._default_sink_is_dualsense(target) else target
-        is_dualsense = self._default_sink_is_dualsense(target)
-        self._manual_dualsense_default = is_dualsense
-        self.status['default_sink'] = target
-        self.status['default_sink_is_dualsense'] = is_dualsense
-        self.status['default_sink_warning'] = (
-            '系统立体声会上混到后声道并与触觉叠加' if is_dualsense else None)
-        self.status['default_sink_restored'] = False
-        self.status['can_switch_default_sink'] = False
-        return target
+        outcome = self._routing.switch_default(
+            BackendSinkCommands(backend), output_sink=self._sink,
+            virtual_names=self._virtual_names())
+        if outcome.committed:
+            self.status.update(outcome.snapshot.status_fields())
+        return outcome.target
 
     def _reset_default_sink_state(self):
-        self.status['default_sink'] = ''
-        self.status['default_sink_is_dualsense'] = False
-        self.status['default_sink_warning'] = None
-        self.status['default_sink_restored'] = False
-        self.status['can_switch_default_sink'] = False
+        snapshot = self._routing.reset_status_fields()
+        self.status.update(snapshot.status_fields())
 
     def _open_audio(self, dev):
         if not self.running.is_set():
@@ -1813,7 +1675,7 @@ class Engine:
             self._using_pw = bool(self._sink)
             self._refresh_sink_volume()
             self._arm_default_sink_restore(dev)
-            self._observe_default_sink(backend=backend)
+            self._observe_default_snapshot(backend=backend, wait=True)
             self.status['audio'] = True
             self._audio_retry_at = 0.0
             self._vol_check_at = 0.0
@@ -1896,10 +1758,8 @@ class Engine:
             self.status['monitor_error'] = str(exc)
             self._monitor_retry_at = now + 3.0
             return False
-        try:
-            default = backend.default_sink() or ''
-        except Exception:
-            default = ''
+        default = self._routing.current_default(
+            BackendSinkCommands(backend))
         self._swap_tap(tap)
         self._default_sink = default
         self._tap_channels = int(getattr(tap, 'channels', 2))
@@ -1928,7 +1788,11 @@ class Engine:
         audio_thread = getattr(self, '_audio_thread', None)
         if audio_thread is not None and not _thread_alive(audio_thread):
             return
-        default = self._observe_default_sink(backend=backend)
+        snapshot = self._observe_default_snapshot(
+            backend=backend, wait=False)
+        if not snapshot.fresh:
+            return
+        default = snapshot.default_sink
         cap = backend.capability('monitor')
         if not cap.ok:
             if self.status.get('monitor') or self._tap is not None:
@@ -2065,9 +1929,8 @@ class Engine:
         self._sink_mute = False
         self._haptic_comp = 1.0
         self._expose_sink_status()
-        self._reset_default_sink_state()
-        self._clear_restore_pending()
-        self._restore_armed_key = None
+        snapshot = self._routing.deactivate_output()
+        self.status.update(snapshot.status_fields())
         self._backend = None
         self._default_sink = ''
         self._tap_channels = 2
@@ -2406,7 +2269,7 @@ class Engine:
             from .mic import MicBridge
             mic = MicBridge(source=source, strength=strength,
                             threshold_db=threshold, rnnoise=rnnoise_on,
-                            backend=backend)
+                            backend=backend, routing=self._routing)
             self._mic = mic
             self._apply_mic_controls(mic, denoise_on, strength, threshold,
                                      rnnoise_on)
@@ -2738,7 +2601,7 @@ class Engine:
             self._sink_mute = False
             self._haptic_comp = 1.0
             self._expose_sink_status()
-            self._reset_default_sink_state()
+            reset_needed = True
             self._tap_channels = 2
             self._default_sink = ''
             self._audio_retry_at = time.monotonic() + 1.0
@@ -2746,6 +2609,11 @@ class Engine:
             self.status['haptics'] = False
             self.status['monitor'] = False
             self.status['monitor_error'] = None
+        if reset_needed:
+            # Reset shared routing state outside _audio_io_lock; the epoch
+            # bump cancels any in-flight observe from overwriting these
+            # cleared five keys (best-effort; the next observe converges).
+            self._reset_default_sink_state()
         for closer in (tap, out):
             if closer is not None:
                 try:

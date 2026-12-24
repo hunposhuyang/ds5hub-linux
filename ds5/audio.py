@@ -14,9 +14,11 @@ import select
 import subprocess
 import threading
 import time
-from collections import namedtuple
 
 import numpy as np
+
+from . import audio_env as _audio_env
+from . import audio_routing as _routing
 
 DS_VENDOR = 0x054C
 DS_PRODUCTS = (0x0CE6, 0x0DF2)
@@ -497,20 +499,8 @@ class AlsaOut:
 # PulseAudio/PipeWire helper subprocesses
 # ---------------------------------------------------------------------------
 
-_STRIPPED_ENV_KEYS = (
-    'LD_LIBRARY_PATH',
-    'LD_PRELOAD',
-    'LD_AUDIT',
-    'GCONV_PATH',
-    'LOCPATH',
-    'PYTHONPATH',
-    'PYTHONHOME',
-    'GI_TYPELIB_PATH',
-    'GSETTINGS_SCHEMA_DIR',
-    'GDK_PIXBUF_MODULE_FILE',
-    'PYTHONSAFEPATH',
-    'DS5_LIB_DIR',
-)
+# Compatibility alias; the shared tuple lives in ds5.audio_env.
+_STRIPPED_ENV_KEYS = _audio_env.STRIPPED_ENV_KEYS
 
 _PW_CAT_RAW_SUPPORT = None
 
@@ -538,7 +528,7 @@ def sanitize_audio_env(env):
     return clean
 
 
-def host_env():
+def host_env(env=None):
     """Return a copy of the host environment safe for external commands.
 
     AppImage/AppDir launchers inject library and Python search paths that
@@ -546,12 +536,7 @@ def host_env():
     keeping session/socket variables such as XDG_RUNTIME_DIR,
     DBUS_SESSION_BUS_ADDRESS, PULSE_SERVER and DISPLAY intact.
     """
-    env = os.environ.copy()
-    for key in _STRIPPED_ENV_KEYS:
-        env.pop(key, None)
-    # Tool output parsing (pactl JSON/text, pw-*) expects C numeric separators.
-    env['LC_ALL'] = 'C'
-    return env
+    return _audio_env.host_env(env)
 
 
 def pw_cat_supports_raw(refresh=False):
@@ -600,6 +585,11 @@ def _run_cmd(cmd, timeout=3.0, **kwargs):
         return 124, '', f'{cmd[0]}: timed out'
     except OSError as exc:
         return 1, '', str(exc)
+
+
+def run_command(cmd, timeout=3.0, **kwargs):
+    """Public subprocess seam preserving patches to the legacy _run_cmd."""
+    return _run_cmd(cmd, timeout=timeout, **kwargs)
 
 
 def pactl_default_sink():
@@ -655,6 +645,14 @@ def set_pulse_default_sink(sink_name):
     return rc == 0
 
 
+def set_pulse_sink_volume(sink_name, percent=100):
+    """Set a Pulse/PipeWire sink volume (returns success)."""
+    rc, _, _ = run_command(
+        ['pactl', 'set-sink-volume', sink_name, f'{int(percent)}%'],
+        timeout=2.0)
+    return rc == 0
+
+
 def resolve_monitor_source(sink=None, source=None):
     if source:
         return source
@@ -669,37 +667,19 @@ def resolve_monitor_source(sink=None, source=None):
 
 
 def _looks_like_dualsense(text):
-    t = (text or '').lower()
-    if 'dualsense' in t:
-        return True
-    # Also catch generic Controller cards that carry the Sony USB id.
-    if '054c' in t and ('0ce6' in t or '0df2' in t):
-        return True
-    return False
+    return _routing.looks_like_dualsense(text)
 
 
-def is_virtual_mic_sink(name):
+def is_virtual_mic_sink(name, *, active_names=(), virtual_names=()):
     """Return True for the runtime virtual microphone sink name."""
-    return str(name or '').startswith('ds5-mic-dn')
+    return _routing.is_virtual_mic_sink(
+        name, active_names=active_names, virtual_names=virtual_names)
 
 
 def select_restore_default_sink(previous, virtual_name, available=()):
-    """Pick a non-virtual sink to restore as default.
-
-    Prefer *previous* when it is valid; otherwise return the first available
-    sink that is neither the virtual sink nor another virtual mic sink.
-    """
-    prev = str(previous or '').strip()
-    virtual_name = str(virtual_name or '').strip()
-    if prev and prev != virtual_name and not is_virtual_mic_sink(prev):
-        return prev
-    for name in available or ():
-        name = str(name or '').strip()
-        if (not name or name == virtual_name
-                or is_virtual_mic_sink(name)):
-            continue
-        return name
-    return ''
+    """Pick a non-virtual sink to restore as default."""
+    return _routing.select_restore_default_sink(
+        previous, virtual_name, available)
 
 
 def _endpoint_text(item):
@@ -1394,40 +1374,18 @@ def pulse_sink_channels(sink_name, default=2):
 # MonitorTap
 # ---------------------------------------------------------------------------
 
-DEFAULT_4CH_CHANNEL_MAP = 'front-left,front-right,rear-left,rear-right'
+DEFAULT_4CH_CHANNEL_MAP = _routing.DEFAULT_4CH_CHANNEL_MAP
 
-MonitorPlan = namedtuple(
-    'MonitorPlan', 'target channels channel_map is_dualsense')
+MonitorPlan = _routing.MonitorPlan
 
 
 def resolve_monitor_plan(sink=None, default_sink=None, sink_channels=None):
-    """Shared monitor target/channel resolution for backend and engine.
-
-    Non-DualSense default sinks are always captured as 2 channels, regardless
-    of their native channel count.  A DualSense target is captured as 4
-    channels with an explicit channel map; if the sink reports fewer than 4
-    channels we refuse to downmix into FL/FR.
-    """
-    default = str(default_sink or '').strip()
-    if not default:
-        raise AudioError('无法确定默认输出 sink（系统音频监听不可用）')
-    sink = str(sink or '').strip()
-    target = sink if (sink and default == sink) else default
+    """Shared monitor target/channel resolution for backend and engine."""
     try:
-        is_dualsense = bool(_looks_like_dualsense(target))
-    except Exception:
-        is_dualsense = False
-    if not is_dualsense:
-        return MonitorPlan(target, 2, None, False)
-    try:
-        detected = int(sink_channels(target)) if callable(sink_channels) else 0
-    except Exception:
-        detected = 0
-    if detected < 4:
-        raise AudioError(
-            f'无法以 4 声道采集系统监听 {target}'
-            f'（检测到 {detected} 声道，拒绝 2 声道下混）')
-    return MonitorPlan(target, 4, DEFAULT_4CH_CHANNEL_MAP, True)
+        return _routing.resolve_monitor_plan(
+            sink, default_sink, sink_channels)
+    except _routing.MonitorPlanError as exc:
+        raise AudioError(str(exc)) from exc
 
 
 class MonitorTap:
@@ -1934,6 +1892,13 @@ def _pw_node_is_managed_null_sink(name, node_id, description=None,
             and media_class == 'Audio/Sink'):
         return True
     return False
+
+
+def pw_node_is_managed_null_sink(name, node_id, description=None,
+                                 timeout=3.0, env=None):
+    """Public seam preserving patches to the legacy private helper."""
+    return _pw_node_is_managed_null_sink(
+        name, node_id, description=description, timeout=timeout, env=env)
 
 
 def _valid_pulse_module_id(value):

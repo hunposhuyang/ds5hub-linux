@@ -19,25 +19,10 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 
+from .audio_env import STRIPPED_ENV_KEYS, host_env
+
 AUDIO_TOOLS = ('pactl', 'parec', 'pacat', 'pw-cli', 'pw-dump', 'pw-cat')
 SND_DIR = '/dev/snd'
-
-# Environment variables injected by AppImage/Python wrappers that break
-# system audio tools.  Keep in sync with ds5.audio.
-STRIPPED_ENV_KEYS = (
-    'LD_LIBRARY_PATH',
-    'LD_PRELOAD',
-    'LD_AUDIT',
-    'GCONV_PATH',
-    'LOCPATH',
-    'PYTHONPATH',
-    'PYTHONHOME',
-    'GI_TYPELIB_PATH',
-    'GSETTINGS_SCHEMA_DIR',
-    'GDK_PIXBUF_MODULE_FILE',
-    'PYTHONSAFEPATH',
-    'DS5_LIB_DIR',
-)
 
 
 @dataclass(frozen=True)
@@ -81,15 +66,6 @@ class AudioProbe:
         if self.remote_pipewire:
             label += '（PIPEWIRE_REMOTE 远程）'
         return label
-
-
-def host_env(env=None):
-    """Copy *env* and strip library/Python override variables."""
-    result = dict(os.environ if env is None else env)
-    for key in STRIPPED_ENV_KEYS:
-        result.pop(key, None)
-    result['LC_ALL'] = 'C'
-    return result
 
 
 def _exec_probe(cmd, env, timeout=2.0):
