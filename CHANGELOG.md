@@ -2,6 +2,30 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.3.9] - 2026-12-24
+
+> v0.4.0 验收口径：**v0.4.0 = offline foundation + opt-in 能力完成，不是
+> issue-complete**；所有真机验收 checkbox 保持 `[ ]`，真机测量/录制 pending。
+> 本版为 Wave0（文档/ADR/opt-in 配置 schema），默认行为保持 v0.3.8 逐样本/
+> 逐字节一致。
+
+### 新增
+
+- `ds5/config.py` 新增独立 `OPT_IN_DEFAULTS`/`CONFIG_SCHEMA`、`Config.sanitize` 与 `tests/test_config_opt_in.py`：34 个 opt-in 键覆盖触觉波形/素材、quality 蓝牙降采样/dither/噪声整形、静音阈值、BT 队列/延迟字节、事件调度、输出仲裁（`control_arbiter_mode=off|observe|enforce`）、延迟遥测、音频采集策略/延迟/process/sink、扬声器 cue/sync、执行器补偿与设备能力；默认全部保持旧行为；`Config.get` 支持 `data→DEFAULTS→OPT_IN_DEFAULTS→caller default`；`load` 清洗两套键并忽略未知键、`reset` 清除 opt-in 覆盖、`save` 只写 `data`；旧 16 键 `set/update` 保持 raw/NaN save 契约，新键 set/update 前 sanitize，update 原子回滚；旧 `DEFAULTS` 16 键、`Config().data == DEFAULTS`、默认保存结果与默认 argv 逐字不变。
+- 新增 7 个 ADR（状态 Proposed，日期 2026-12-24，决策者“评审通过（critic APPROVE，v10）”，不声称代码已实现）：`docs/adr/0012-v040-offline-acceptance-device-identity-capabilities.md`、`0013-output-ownership-control-sink-p2-09.md`、`0014-haptic-bus-waveform-assets-speaker-sync.md`、`0015-quality-bt-downsampler-latency-telemetry-config.md`、`0016-event-due-sample-capability-inbox-clock.md`、`0017-audio-capture-policy-pure-pipewire.md`、`0018-actuator-response-calibration.md`。
+
+### 变更
+
+- 旧 ADR 追加勘误/更新并互链（不改写历史结论）：0001（两层总线/P1-05/P1-06 输出 stage → ADR-0014）、0002（due_sample/时钟原点/无目标值裁决/host telemetry+预算+probe/queue 配置 → ADR-0015/0016，真机 pending）、0003（off/observe/enforce、ControlSink、默认 trigger-off、raw payload、USB advisory → ADR-0013）、0004（direct 16:1 规格/dither-NS 默认关/门控解耦/close/默认 legacy → ADR-0015）、0005（`HAPTIC_SILENCE_LEVEL` 策略/direct 16:1/close 所有权/#11-13 不变 → ADR-0015）、0006（17/9/六视图不扩、telemetry 独立、queue meta、control snapshot → ADR-0015/0013）、0010（Event due_sample/旧 pickle/校验顺序/capability → ADR-0016）；0007/0008/0009/0011 未改。
+- `docs/adr/README.md` 索引加入 0012–0018。
+- `docs/roadmap-issues.md` 顶部新增 v0.4.0 验收口径图例（离线完成 / 真机待验（checkbox 保持 `[ ]`）/ 明确延期；明写 0.4.0 = offline foundation + opt-in，不是 issue-complete）与全局真机 pending 清单；10 项 Issue 新增“v0.4.0 状态”小节（离线部分/验收口径修订/真机 pending/延期项），保留原验收文本与未勾选状态，不勾选任何真机 checkbox；P2-10 明确 0.4.0 仅 Stage A、Stage B/C 延期 v0.5.x。
+- 默认行为不变：opt-in 键默认均为旧行为；未修改 `ds5/engine.py`/`bridge.py`/`haptic_mixer.py`/`audio.py`/`btcodec.py` 运行热路径（本版仅配置 schema/文档/ADR）；真机验收/实测全部 pending。
+
+### 构建与测试
+
+- 新增 `tests/test_config_opt_in.py`（31 项）覆盖 schema 默认/键集合、sanitize 边界、load/迁移、set/update raw/sanitize 与原子回滚、reset/save 默认 16 键；旧测试/默认 golden/argv 未修改。
+- 本版为 Wave0 文档与配置 schema 基础：全量 unittest 运行 **1563 tests OK（skipped=4）**；baseline 确定性字段与 v0.3.8 一致（仅耗时字段波动）；`tools/ds5_benchmark.py --mode boundary --strict` 与 `--mode performance --strict` 通过；Wave1–Wave5 后续验证另行执行。所有真机 checkbox 保持 `[ ]`，未进行真机测量。
+
 ## [0.3.8] - 2026-12-24
 
 ### 新增
