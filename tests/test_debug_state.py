@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -193,6 +194,42 @@ class DebugStateTests(unittest.TestCase):
         snap = state.snapshot()
         self.assertEqual(snap['counters']['in_packets'], 0)
         self.assertEqual(snap['rates']['in_packets_per_s'], 0)
+
+    def test_live_snapshot_is_lightweight_single_clock_source_no_output(self):
+        calls = []
+
+        def clock():
+            calls.append(1)
+            return 100.5
+
+        state = DebugState(clock=clock)
+        state.start_capture(5.0)
+        state.record_input(_usb_input(), bus='usb')
+        common = bytearray(47)
+        common[44:47] = bytes((1, 2, 3))
+        report = bytes([hidproto.USB_OUTPUT_ID]) + bytes(common) + bytes(15)
+        state.record_output(report, source='test')
+        calls.clear()
+        with mock.patch('ds5.debug._json_safe',
+                        side_effect=AssertionError('_json_safe called')):
+            live = state.live_snapshot()
+        self.assertEqual(set(live), {
+            'input', 'counters', 'rates', 'capture', 'time'})
+        self.assertNotIn('output', live)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(live['time'], 100.5)
+        self.assertEqual(live['input']['ts'], 100.5)
+        self.assertEqual(live['input']['gyro'][0], -1234)
+        self.assertEqual(live['counters']['in_packets'], 1)
+        self.assertEqual(live['counters']['out_packets'], 1)
+        self.assertEqual(live['rates']['in_packets_per_s'], 1)
+        self.assertEqual(live['rates']['out_packets_per_s'], 1)
+        self.assertTrue(live['capture']['recording'])
+        self.assertEqual(live['capture']['count'], 2)
+        # The full snapshot still decodes/validates output and is unchanged.
+        full = state.snapshot()
+        self.assertIn('output', full)
+        self.assertEqual(full['output']['source'], 'test')
 
     def test_capture_duration_limits_and_payload(self):
         clock = FakeClock()

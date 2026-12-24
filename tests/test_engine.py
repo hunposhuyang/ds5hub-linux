@@ -169,6 +169,65 @@ class FakeBridge:
         self.order.append('bridge.stop')
         self.running = False
 
+    def observe(self, include_metrics=True):
+        backend = self.backend
+        metrics = {}
+        if include_metrics and backend is not None:
+            getter = getattr(backend, 'debug_metrics', None)
+            if callable(getter):
+                try:
+                    value = getter()
+                    if isinstance(value, dict):
+                        metrics = value
+                except Exception:
+                    metrics = {}
+        mic = None
+        if backend is not None:
+            getter = getattr(backend, 'mic_summary', None)
+            if callable(getter):
+                try:
+                    value = getter()
+                    if isinstance(value, dict):
+                        mic = dict(value)
+                except Exception:
+                    mic = None
+        return {
+            'running': bool(self.running),
+            'backend_present': backend is not None,
+            'mic_status_available': bool(
+                backend is not None
+                and callable(getattr(backend, 'mic_status', None))),
+            'error': self.error,
+            'driver_state': getattr(self, 'driver_state', None),
+            'driver_error': getattr(self, 'driver_error', None),
+            'cleanup_errors': list(
+                getattr(self, 'cleanup_errors', None) or []),
+            'metrics': metrics,
+            'mic': mic,
+        }
+
+    def mic_status(self):
+        backend = self.backend
+        if backend is None:
+            return None
+        getter = getattr(backend, 'mic_status', None)
+        if not callable(getter):
+            return None
+        return getter()
+
+    def mic_summary(self):
+        backend = self.backend
+        if backend is None:
+            return None
+        getter = getattr(backend, 'mic_summary', None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:
+            return None
+        return dict(value) if isinstance(value, dict) else None
+
 
 class EngineStopAndFallbackTests(unittest.TestCase):
     def _config(self, values=None):
@@ -676,6 +735,256 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertIsNone(eng._out)
         self.assertTrue(closed)
         self.assertIn('pw-cat gone', eng.status['error'] or '')
+
+    def test_bridge_step_owned_uses_observe_error_text_exactly(self):
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        eng.running.set()
+
+        class DeadBridge:
+            running = False
+            error = None
+            detach_error = None
+            driver_state = None
+            driver_error = None
+            cleanup_errors = []
+            hidden_modes = {}
+
+            def observe(self, include_metrics=True):
+                return {
+                    'running': False,
+                    'backend_present': True,
+                    'mic_status_available': True,
+                    'error': 'observed exact bridge error',
+                    'driver_state': None,
+                    'driver_error': None,
+                    'cleanup_errors': [],
+                    'metrics': {},
+                    'mic': None,
+                }
+
+            def stop(self):
+                self.running = False
+
+        eng._bridge = DeadBridge()
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device',
+                                  return_value=None):
+            eng._bridge_step()
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'error')
+        self.assertEqual(eng.status['bridge_error'],
+                         'observed exact bridge error')
+
+    def test_bridge_start_stop_race_observes_error_without_state_lock(self):
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        eng.running.set()
+        raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
+        created = []
+
+        class RaceBridge:
+            def __init__(self):
+                self.running = False
+                self.error = None
+                self.stop_calls = 0
+                self.observe_lock_free = None
+                created.append(self)
+
+            def start(self):
+                # Simulate stop() clearing running while start() is in flight.
+                eng.running.clear()
+                return True
+
+            def stop(self):
+                self.stop_calls += 1
+                self.running = False
+
+            def observe(self, include_metrics=True):
+                probe_done = threading.Event()
+
+                def probe():
+                    with eng._bridge_cond:
+                        probe_done.set()
+
+                thread = threading.Thread(target=probe, daemon=True)
+                thread.start()
+                self.observe_lock_free = probe_done.wait(1.0)
+                thread.join(1.0)
+                return {
+                    'running': False,
+                    'backend_present': False,
+                    'mic_status_available': False,
+                    'error': 'race observed exact error',
+                    'driver_state': None,
+                    'driver_error': None,
+                    'cleanup_errors': [],
+                    'metrics': {},
+                    'mic': None,
+                }
+
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device',
+                                  return_value=raw):
+            eng._bridge_step_owned(RaceBridge)
+        bridge = created[0]
+        self.assertTrue(bridge.observe_lock_free,
+                        'observe() was called while holding _bridge_cond')
+        self.assertEqual(bridge.stop_calls, 1)
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'off')
+        self.assertEqual(eng.status['bridge_error'],
+                         'race observed exact error')
+
+    def test_bridge_step_owned_legacy_backend_error_text_exactly(self):
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        eng.running.set()
+
+        class LegacyBackend:
+            error = 'legacy backend exact error'
+
+            def mic_status(self):
+                return {'active': False}
+
+        class LegacyBridge:
+            running = False
+            error = None
+            backend = LegacyBackend()
+            detach_error = None
+            driver_state = None
+            driver_error = None
+            cleanup_errors = []
+            hidden_modes = {}
+
+            def stop(self):
+                self.running = False
+
+        eng._bridge = LegacyBridge()
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device',
+                                  return_value=None):
+            eng._bridge_step()
+        self.assertIsNone(eng._bridge)
+        self.assertEqual(eng.status['bridge'], 'error')
+        self.assertEqual(eng.status['bridge_error'],
+                         'legacy backend exact error')
+
+    def test_observe_public_bridge_legacy_public_backend_fields(self):
+        class LegacyBackend:
+            error = 'legacy backend error'
+
+            def mic_status(self):
+                return {'active': True, 'level': 0.25}
+
+            def mic_summary(self):
+                return {
+                    'packets': 2, 'enabled': True, 'stream_active': True}
+
+        class LegacyBridge:
+            running = True
+            error = None
+            backend = LegacyBackend()
+            driver_state = 'detached'
+            driver_error = None
+            cleanup_errors = ['cleanup']
+
+            def debug_metrics(self):
+                return {'stream_mode': 'full'}
+
+        bridge = LegacyBridge()
+        observation = engine_mod._observe_public_bridge(
+            bridge, include_metrics=True)
+        self.assertTrue(observation['running'])
+        self.assertTrue(observation['backend_present'])
+        self.assertTrue(observation['mic_status_available'])
+        self.assertEqual(observation['error'], 'legacy backend error')
+        self.assertEqual(engine_mod._bridge_public_error(bridge),
+                         'legacy backend error')
+        self.assertEqual(observation['metrics'],
+                         {'stream_mode': 'full'})
+        self.assertEqual(observation['mic'], {
+            'packets': 2, 'enabled': True, 'stream_active': True})
+        self.assertEqual(observation['driver_state'], 'detached')
+        self.assertEqual(observation['cleanup_errors'], ['cleanup'])
+
+        bridge.error = 'bridge exact error'
+        self.assertEqual(engine_mod._bridge_public_error(bridge),
+                         'bridge exact error')
+
+        class HostileBackend:
+            @property
+            def error(self):
+                raise RuntimeError('backend error boom')
+
+            @property
+            def mic_status(self):
+                raise RuntimeError('backend mic boom')
+
+        class HostileLegacyBridge:
+            running = True
+            error = None
+            backend = HostileBackend()
+
+        observation = engine_mod._observe_public_bridge(
+            HostileLegacyBridge(), include_metrics=False)
+        self.assertTrue(observation['running'])
+        self.assertTrue(observation['backend_present'])
+        self.assertFalse(observation['mic_status_available'])
+        self.assertIsNone(observation['error'])
+
+    def test_hostile_backend_observe_does_not_stop_running_bridge(self):
+        from ds5.bridge import Bridge
+
+        class HostileBackend:
+            @property
+            def stop(self):
+                raise RuntimeError('stop boom')
+
+            @property
+            def error(self):
+                raise RuntimeError('error boom')
+
+            @property
+            def feature_error(self):
+                raise RuntimeError('feature boom')
+
+            @property
+            def bt_write_error(self):
+                raise RuntimeError('write boom')
+
+            @property
+            def mic_status(self):
+                raise RuntimeError('mic boom')
+
+            def debug_metrics(self):
+                raise RuntimeError('metrics boom')
+
+            def mic_summary(self):
+                raise RuntimeError('summary boom')
+
+        eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
+                     manage_bridge=True)
+        eng.running.set()
+        bridge = Bridge()
+        bridge.backend = HostileBackend()
+        bridge._running = True
+        bridge.stop = mock.Mock()
+        eng._bridge = bridge
+        observation = engine_mod._observe_public_bridge(
+            bridge, include_metrics=False)
+        self.assertTrue(observation['running'])
+        self.assertTrue(bridge.running)
+        with mock.patch.object(engine_mod, 'enumerate_devices',
+                               return_value=[]), \
+                mock.patch.object(engine_mod, 'find_device',
+                                  return_value=None):
+            eng._bridge_step()
+        bridge.stop.assert_not_called()
+        self.assertIs(eng._bridge, bridge)
 
     def test_sync_mic_cleans_up_inactive_bridge_and_retries(self):
         eng = Engine(self._config({'mic_denoise': True}), manage_bridge=False)

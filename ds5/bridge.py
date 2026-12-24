@@ -130,6 +130,16 @@ def _output_text(value):
     return str(value)
 
 
+def _safe_attr(obj, name, default=None):
+    """Read an attribute with per-field exception isolation."""
+    if obj is None:
+        return default
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
 def _helper_hint(msg, detail=''):
     """Append actionable hints without hiding the helper's own error."""
     detail = str(detail or '').lower()
@@ -620,6 +630,16 @@ class BridgeBackend(DeviceBackend):
                 d.set_rnnoise_enabled(rnnoise)
                 d.set_threshold_db(threshold_db)
         return self
+
+    def mic_summary(self):
+        """Lightweight scalar microphone summary (no locks, no mic_status)."""
+        alive = not self.stop.is_set()
+        enabled = bool(self.mic_enabled)
+        return {
+            'packets': int(self.mic_packets),
+            'enabled': enabled,
+            'stream_active': bool(alive and enabled),
+        }
 
     def mic_status(self):
         """Return microphone status for the virtual USB device.
@@ -1521,33 +1541,154 @@ class Bridge:
         except Exception:
             return {}
 
-    @property
-    def error(self):
+    def mic_summary(self):
+        """Lightweight bridge microphone summary (packets/enabled/stream)."""
+        backend = getattr(self, 'backend', None)
+        if backend is None:
+            return None
+        getter = getattr(backend, 'mic_summary', None)
+        if not callable(getter):
+            return None
+        try:
+            result = getter()
+        except Exception:
+            return None
+        if not isinstance(result, dict):
+            return None
+        return dict(result)
+
+    def mic_status(self):
+        """Pass-through to the backend microphone status.
+
+        Returns ``None`` when no backend (or no ``mic_status`` method) is
+        available; otherwise the backend's raw result is returned unchanged
+        and exceptions propagate to the caller.  Callers that need to
+        distinguish "no backend" from a backend returning ``None`` must use
+        :meth:`observe`'s ``backend_present``/``mic_status_available`` fields.
+        """
+        backend = getattr(self, 'backend', None)
+        if backend is None:
+            return None
+        getter = getattr(backend, 'mic_status', None)
+        if not callable(getter):
+            return None
+        return getter()
+
+    def _merged_error(self):
         parts = []
 
         def add(value):
             if value is None:
                 return
-            text = str(value).strip()
+            try:
+                text = str(value).strip()
+            except Exception:
+                return
             if not text or text in parts:
                 return
             if any(text in existing for existing in parts):
                 return
             parts.append(text)
 
-        add(self._error)
-        b = getattr(self, 'backend', None)
+        add(_safe_attr(self, '_error', None))
+        b = _safe_attr(self, 'backend', None)
         if b is not None:
-            add(getattr(b, 'error', None))
-            add(getattr(b, 'feature_error', None))
-            add(getattr(b, 'bt_write_error', None))
-        for msg in list(getattr(self, '_backend_errors', [])):
+            add(_safe_attr(b, 'error', None))
+            add(_safe_attr(b, 'feature_error', None))
+            add(_safe_attr(b, 'bt_write_error', None))
+        try:
+            backend_errors = list(
+                _safe_attr(self, '_backend_errors', None) or [])
+        except Exception:
+            backend_errors = []
+        for msg in backend_errors:
             add(msg)
-        add(self.driver_error)
-        add(self.detach_error)
-        for msg in list(self.cleanup_errors):
+        add(_safe_attr(self, 'driver_error', None))
+        add(_safe_attr(self, 'detach_error', None))
+        try:
+            cleanup_errors = list(
+                _safe_attr(self, 'cleanup_errors', None) or [])
+        except Exception:
+            cleanup_errors = []
+        for msg in cleanup_errors:
             add(msg)
         return '; '.join(parts) if parts else None
+
+    def observe(self, include_metrics=True):
+        """Best-effort read-only observation without Bridge.lock or writes.
+
+        This never starts threads, performs ioctls, mutates streams or calls
+        the :attr:`running` property (which may record ``_error``).  Fields
+        may be read across concurrent state changes and are therefore not an
+        atomic snapshot.  ``metrics`` is only populated when
+        ``include_metrics`` is true; metric and microphone reads are isolated
+        so either failure does not affect the other fields.
+
+        ``error`` uses the same deduplicated merge as the public
+        :attr:`error` property (stored ``_error``, backend
+        error/feature/write errors, captured backend errors and
+        driver/detach/cleanup errors) but is computed read-only, so it never
+        writes a lazy backend error into ``_error``.
+        """
+        backend = _safe_attr(self, 'backend', None)
+        backend_present = backend is not None
+        try:
+            mic_status_available = bool(
+                backend_present
+                and callable(_safe_attr(backend, 'mic_status', None)))
+        except Exception:
+            mic_status_available = False
+        running = False
+        try:
+            should_run = bool(_safe_attr(self, '_running', False))
+        except Exception:
+            should_run = False
+        if should_run and backend_present:
+            stop_ev = _safe_attr(backend, 'stop', None)
+            try:
+                stopped = bool(stop_ev is not None and stop_ev.is_set())
+            except Exception:
+                stopped = False
+            running = not stopped
+        try:
+            error = self._merged_error()
+        except Exception:
+            error = None
+        driver_state = _safe_attr(self, 'driver_state', None)
+        driver_error = _safe_attr(self, 'driver_error', None)
+        try:
+            cleanup_errors = list(
+                _safe_attr(self, 'cleanup_errors', None) or [])
+        except Exception:
+            cleanup_errors = []
+        metrics = {}
+        if include_metrics:
+            try:
+                result = self.debug_metrics()
+                metrics = dict(result) if isinstance(result, dict) else {}
+            except Exception:
+                metrics = {}
+        try:
+            mic = self.mic_summary()
+            if isinstance(mic, dict):
+                mic = dict(mic)
+        except Exception:
+            mic = None
+        return {
+            'running': bool(running),
+            'backend_present': backend_present,
+            'mic_status_available': mic_status_available,
+            'error': error,
+            'driver_state': driver_state,
+            'driver_error': driver_error,
+            'cleanup_errors': cleanup_errors,
+            'metrics': metrics,
+            'mic': mic,
+        }
+
+    @property
+    def error(self):
+        return self._merged_error()
 
     @error.setter
     def error(self, value):
@@ -1555,14 +1696,19 @@ class Bridge:
 
     @property
     def running(self):
-        if not self._running:
+        if not _safe_attr(self, '_running', False):
             return False
-        b = self.backend
+        b = _safe_attr(self, 'backend', None)
         if b is not None:
-            stop_ev = getattr(b, 'stop', None)
-            if stop_ev is not None and stop_ev.is_set():
-                err = getattr(b, 'error', None)
-                if err and not self._error:
+            stop_ev = _safe_attr(b, 'stop', None)
+            try:
+                stopped = bool(
+                    stop_ev is not None and stop_ev.is_set())
+            except Exception:
+                stopped = False
+            if stopped:
+                err = _safe_attr(b, 'error', None)
+                if err and not _safe_attr(self, '_error', None):
                     self._error = err
                 return False
         return True

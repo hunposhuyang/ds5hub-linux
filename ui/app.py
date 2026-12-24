@@ -16,6 +16,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from ds5 import __version__, appimage, diagnostics  # noqa: E402
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine  # noqa: E402
+from ds5.runtime_status import RuntimeStatus  # noqa: E402
 from ui.tray import TrayIcon  # noqa: E402
 
 SPEAKER_OUTPUTS = ('扬声器', '耳机')
@@ -85,18 +86,82 @@ def _bridge_warning_text(state):
     return prefix + _clip_text(detail, room)
 
 
+def _runtime_status_for(engine):
+    getter = getattr(engine, 'runtime_status', None)
+    if callable(getter):
+        try:
+            status = getter()
+            if status is not None and callable(
+                    getattr(status, 'overview', None)):
+                return status
+        except Exception:
+            pass
+    return RuntimeStatus.from_engine_like(engine)
+
+
+_BRIDGE_WARNING_PREFIXES = {
+    'driver': '桥接驱动恢复失败: ',
+    'cleanup': '桥接清理失败: ',
+    'error': '桥接错误: ',
+}
+
+
+def _bridge_overview_warning(state):
+    kind = state.get('warning_kind')
+    prefix = _BRIDGE_WARNING_PREFIXES.get(kind)
+    if not prefix:
+        return None
+    detail = state.get('detail')
+    detail = str(detail) if detail is not None else ''
+    detail = detail.splitlines()[0] if detail else ''
+    room = MAX_DESC_CHARS - len(prefix)
+    if room <= 1:
+        return _clip_text(prefix, MAX_DESC_CHARS)
+    return prefix + _clip_text(detail, room)
+
+
+def _bridge_extra_mic(mic):
+    if not isinstance(mic, dict):
+        return ''
+    try:
+        return (f" · mic {mic.get('packets', 0)} 包 / "
+                f"{mic.get('enabled') and '开' or '关'}")
+    except Exception:
+        return ''
+
+
 def _bridge_status_subtitle(state, bridge=None):
+    if isinstance(state, dict) and 'state' in state:
+        br = state.get('state')
+        warning = _bridge_overview_warning(state)
+        if br == 'running':
+            return '运行中（虚拟 USB）' + _bridge_extra_mic(state.get('mic'))
+        if br == 'usb':
+            base = 'USB 直连，无需桥接'
+            if warning:
+                return _clip_text(f'{base} · {warning}', MAX_DESC_CHARS)
+            return base
+        if br == 'error':
+            if warning:
+                return warning
+            detail = state.get('detail')
+            return _clip_text('错误: ' + str(detail or ''), MAX_DESC_CHARS)
+        if warning:
+            return warning
+        return '关闭'
+    if not isinstance(state, dict):
+        state = {}
     br = state.get('bridge')
     if br == 'running':
-        extra = ''
-        backend = getattr(bridge, 'backend', None)
-        if backend is not None:
-            try:
-                extra = (f" · mic {backend.mic_packets} 包 / "
-                         f"{backend.mic_enabled and '开' or '关'}")
-            except Exception:
-                extra = ''
-        return '运行中（虚拟 USB）' + extra
+        mic = None
+        if bridge is not None:
+            getter = getattr(bridge, 'mic_summary', None)
+            if callable(getter):
+                try:
+                    mic = getter()
+                except Exception:
+                    mic = None
+        return '运行中（虚拟 USB）' + _bridge_extra_mic(mic)
     warning = _bridge_warning_text(state)
     if br == 'usb':
         base = 'USB 直连，无需桥接'
@@ -762,7 +827,12 @@ class MainWindow(Adw.ApplicationWindow):
     def _apply(self):
         """Config changed: re-apply live engine settings."""
         eng = self.engine
-        if eng.link is None:
+        try:
+            overview = _runtime_status_for(eng).overview()
+        except Exception:
+            overview = {}
+        device = overview.get('device') if isinstance(overview, dict) else None
+        if not isinstance(device, dict) or not device.get('connected'):
             return
         try:
             eng._apply_speaker()
@@ -882,94 +952,117 @@ class MainWindow(Adw.ApplicationWindow):
         return page
 
     def _update_status(self):
-        st = self.engine.status
-        link = getattr(self.engine, 'link', None)
-        if link is not None:
-            dev = link.dev
-            model = 'DualSense Edge' if dev.product == 0x0DF2 else 'DualSense'
-            kind = '蓝牙(虚拟USB)' if dev.virtual else dev.bus.upper()
+        overview = _runtime_status_for(self.engine).overview()
+        dev = overview.get('device') or {}
+        if dev.get('connected'):
+            model = ('DualSense Edge'
+                     if (dev.get('product') == 0x0DF2
+                         or dev.get('is_edge')) else 'DualSense')
+            kind_code = dev.get('kind')
+            if kind_code == 'virtual_usb':
+                kind = '蓝牙(虚拟USB)'
+            elif kind_code == 'usb':
+                kind = 'USB'
+            elif kind_code == 'bt':
+                kind = 'BT'
+            elif kind_code:
+                kind = str(kind_code).upper()
+            else:
+                kind = '-'
             device_text = f'{model} · {kind}'
+            product = dev.get('product')
+            product_text = (f'{product:04x}'
+                            if isinstance(product, int) else '-')
             _set_row_subtitle(
                 self.lbl_dev,
-                f'{model} · {kind} · {dev.path} · {dev.product:04x}')
+                f'{model} · {kind} · {dev.get("path")} · {product_text}')
         else:
             device_text = '未连接手柄'
             _set_row_subtitle(self.lbl_dev, '未连接')
-        bat = st.get('battery')
+        bat = dev.get('battery')
         _set_row_subtitle(
             self.lbl_batt, f'{bat}%' if bat is not None else '-')
         summary_row = getattr(self, 'lbl_summary', None)
         if summary_row is not None:
             bat_text = f'电量 {bat}%' if bat is not None else '电量 -'
-            if st.get('error'):
-                health = '有错误需要处理'
-            elif link is None:
-                health = '插上 USB 或蓝牙配对即可开始'
-            elif st.get('audio') and st.get('haptics'):
-                health = '音频与触觉已就绪'
-            elif st.get('audio'):
-                health = '音频可用，触觉未就绪'
-            else:
-                health = '音频初始化中…'
+            health_labels = {
+                'error': '有错误需要处理',
+                'disconnected': '插上 USB 或蓝牙配对即可开始',
+                'ready': '音频与触觉已就绪',
+                'audio_only': '音频可用，触觉未就绪',
+                'initializing': '音频初始化中…',
+            }
+            health = health_labels.get(
+                overview.get('health'), '音频初始化中…')
             _set_row_subtitle(
                 summary_row, f'{device_text} · {bat_text} · {health}')
+        audio = overview.get('audio') or {}
+        events = overview.get('events') or {}
         parts = []
-        parts.append('音频输出: ' + ('可用' if st.get('audio') else '不可用'))
-        backend_name = st.get('audio_backend')
+        parts.append('音频输出: ' + (
+            '可用' if audio.get('available') else '不可用'))
+        backend_name = audio.get('backend')
         if backend_name:
             backend_label = {'pulse': 'Pulse/PipeWire-Pulse',
                              'pipewire': 'PipeWire 原生',
                              'alsa': 'ALSA 直连'}.get(backend_name, backend_name)
             parts.append('后端: ' + backend_label)
-        monitor = '系统监听: ' + ('可用' if st.get('monitor') else '不可用')
-        if not st.get('monitor') and st.get('monitor_error'):
-            monitor += '（' + str(st['monitor_error']) + '）'
+        monitor = '系统监听: ' + (
+            '可用' if audio.get('monitor') else '不可用')
+        if not audio.get('monitor') and audio.get('monitor_error'):
+            monitor += '（' + str(audio['monitor_error']) + '）'
         parts.append(monitor)
-        parts.append('触觉管线: ' + ('运行' if st.get('haptics') else '停止'))
+        parts.append('触觉管线: ' + (
+            '运行' if audio.get('haptics') else '停止'))
         parts.append('音频/事件→触觉合成: ' + (
             '开' if self.config.get('haptics_enabled') else '关'))
-        if st.get('event_port'):
-            parts.append(f"事件端口: {st['event_port']}")
-        if st.get('event_error'):
-            parts.append('事件服务错误: ' + str(st['event_error']))
-        if st.get('error'):
-            parts.append('错误: ' + str(st['error']))
+        if events.get('port'):
+            parts.append(f"事件端口: {events['port']}")
+        if events.get('error'):
+            parts.append('事件服务错误: ' + str(events['error']))
+        if overview.get('error'):
+            parts.append('错误: ' + str(overview['error']))
         _set_row_subtitle(self.lbl_audio, ' · '.join(parts))
-        warning = st.get('default_sink_warning')
+        sink = overview.get('sink') or {}
+        warning = sink.get('warning')
         if warning:
             sink_text = str(warning)
-        elif st.get('default_sink_restored'):
+        elif sink.get('restored'):
             sink_text = '已恢复原默认输出'
         else:
-            default_sink = st.get('default_sink') or ''
+            default_sink = sink.get('default_sink') or ''
             sink_text = ('当前: ' + default_sink[:26]) if default_sink else '-'
         _set_row_subtitle(self.lbl_sink, sink_text)
         self.btn_sink.set_visible(
-            bool(warning and st.get('can_switch_default_sink')))
+            bool(warning and sink.get('can_switch')))
+        bridge_info = overview.get('bridge') or {}
         _set_row_subtitle(
             self.lbl_bridge,
-            _bridge_status_subtitle(st, getattr(self.engine, '_bridge', None)))
-        if st.get('mic'):
+            _bridge_status_subtitle(bridge_info))
+        mic = overview.get('mic') or {}
+        if mic.get('active'):
             mic_parts = ['运行']
-            mic_parts.append('降噪: ' + ('开' if st.get('mic_denoise') else '关'))
-            if st.get('mic_rnnoise'):
+            mic_parts.append('降噪: ' + (
+                '开' if mic.get('denoise') else '关'))
+            if mic.get('rnnoise'):
                 mic_parts.append('RNNoise: 开')
             elif (self.config.get('mic_rnnoise')
-                  and not st.get('mic_rnnoise_available', False)):
+                  and not mic.get('rnnoise_available', False)):
                 mic_parts.append('RNNoise: 不可用')
             else:
                 mic_parts.append('RNNoise: 关')
-            if st.get('mic_gate'):
+            if mic.get('gate'):
                 mic_parts.append(
-                    '门控: %g dBFS' % float(st.get('mic_gate_threshold_db', -80.0)))
+                    '门控: %g dBFS' % float(
+                        mic.get('gate_threshold_db', -80.0)))
             else:
                 mic_parts.append('门控: 关')
-            mic_parts.append('电平: %.3f' % float(st.get('mic_level', 0.0)))
-            if st.get('mic_error'):
-                mic_parts.append('错误: ' + str(st['mic_error']))
+            mic_parts.append('电平: %.3f' % float(mic.get('level', 0.0)))
+            if mic.get('error'):
+                mic_parts.append('错误: ' + str(mic['error']))
             _set_row_subtitle(self.lbl_mic, ' · '.join(mic_parts))
         else:
-            err = st.get('mic_error')
+            err = mic.get('error')
             _set_row_subtitle(
                 self.lbl_mic,
                 '停止' + (' · 错误: ' + str(err) if err else ''))

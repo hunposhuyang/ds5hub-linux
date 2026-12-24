@@ -1046,6 +1046,457 @@ class MarkupTests(FakeGILayer):
         self.assertEqual(win.lbl_summary.markup_updates, [False, False])
 
 
+class RuntimeStatusUiTests(FakeGILayer):
+    @staticmethod
+    def _overview(**updates):
+        data = {
+            'device': {
+                'connected': True, 'name': 'DualSense',
+                'path': '/dev/hidraw9', 'bus': 'usb', 'virtual': False,
+                'is_edge': False, 'product': 0x0CE6, 'battery': 82,
+                'kind': 'usb',
+            },
+            'health': 'ready',
+            'error': None,
+            'audio': {
+                'available': True, 'backend': 'pulse', 'monitor': True,
+                'monitor_error': None, 'haptics': True,
+            },
+            'mic': {
+                'active': False, 'level': 0.0, 'input_rms': 0.0,
+                'output_rms': 0.0, 'denoise': False, 'gate': False,
+                'gate_threshold_db': -80.0, 'strength': 0.3,
+                'rnnoise': False, 'rnnoise_available': False, 'error': None,
+            },
+            'sink': {
+                'default_sink': 'alsa_output.usb-DualSense',
+                'is_dualsense': True, 'warning': None,
+                'restored': False, 'can_switch': False,
+            },
+            'bridge': {
+                'state': 'off', 'warning_kind': None,
+                'detail': None, 'mic': None,
+            },
+            'events': {'port': None, 'error': None},
+        }
+        data.update(updates)
+        return data
+
+    def _window(self, overview, **config):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        win.lbl_summary = FakeActionRow()
+        win.lbl_dev = FakeActionRow()
+        win.lbl_batt = FakeActionRow()
+        win.lbl_audio = FakeActionRow()
+        win.lbl_sink = FakeActionRow()
+        win.lbl_bridge = FakeActionRow()
+        win.lbl_mic = FakeActionRow()
+        win.btn_sink = FakeButton()
+        win.config = FakeConfig(haptics_enabled=True, **config)
+        win.engine = types.SimpleNamespace(
+            runtime_status=lambda: types.SimpleNamespace(
+                overview=lambda: overview))
+        return win
+
+    def test_apply_uses_overview_connection_and_matches_legacy_link_check(self):
+        win = self.app_mod.MainWindow.__new__(self.app_mod.MainWindow)
+        calls = []
+        disconnected = types.SimpleNamespace(
+            link=None, status={},
+            _apply_speaker=mock.Mock(side_effect=lambda: calls.append('off')))
+        win.engine = disconnected
+        win._apply()
+        self.assertEqual(calls, [])
+        disconnected._apply_speaker.assert_not_called()
+
+        dev = types.SimpleNamespace(
+            name='DualSense', path='/dev/hidraw1', bus='usb',
+            virtual=False, is_edge=False, product=0x0CE6)
+        connected = types.SimpleNamespace(
+            link=types.SimpleNamespace(dev=dev), status={},
+            _apply_speaker=mock.Mock(side_effect=lambda: calls.append('on')))
+        win.engine = connected
+        win._apply()
+        self.assertEqual(calls, ['on'])
+        connected._apply_speaker.assert_called_once()
+
+        projection_calls = []
+
+        class ProjectionEngine:
+            link = None
+
+            def runtime_status(self):
+                return types.SimpleNamespace(
+                    overview=lambda: {'device': {'connected': True}})
+
+            def _apply_speaker(self):
+                projection_calls.append(True)
+
+        win.engine = ProjectionEngine()
+        win._apply()
+        self.assertEqual(projection_calls, [True])
+
+    def test_bridge_subtitle_overview_states_and_legacy_mic_summary(self):
+        sub = self.app_mod._bridge_status_subtitle
+        self.assertEqual(sub({
+            'state': 'running', 'warning_kind': None, 'detail': None,
+            'mic': {'packets': 7, 'enabled': True}}),
+            '运行中（虚拟 USB） · mic 7 包 / 开')
+        self.assertEqual(sub({
+            'state': 'running', 'warning_kind': None, 'detail': None,
+            'mic': {'packets': 3, 'enabled': False}}),
+            '运行中（虚拟 USB） · mic 3 包 / 关')
+        self.assertEqual(sub({
+            'state': 'running', 'warning_kind': None, 'detail': None,
+            'mic': None}), '运行中（虚拟 USB）')
+        self.assertEqual(sub({
+            'state': 'error', 'warning_kind': 'error',
+            'detail': 'boom', 'mic': None}), '桥接错误: boom')
+        self.assertEqual(sub({
+            'state': 'off', 'warning_kind': 'error',
+            'detail': 'boom', 'mic': None}), '桥接错误: boom')
+        self.assertEqual(sub({
+            'state': 'weird', 'warning_kind': None,
+            'detail': None, 'mic': None}), '关闭')
+        self.assertEqual(sub({
+            'state': 'weird', 'warning_kind': 'cleanup',
+            'detail': 'x' * 200, 'mic': None}),
+            ('桥接清理失败: ' + 'x' * 31 + '…'))
+        self.assertLessEqual(len(sub({
+            'state': 'usb', 'warning_kind': 'cleanup',
+            'detail': 'x' * 200, 'mic': None})), 40)
+        self.assertEqual(sub({
+            'state': 'error', 'warning_kind': None,
+            'detail': None, 'mic': None}), '错误: ')
+        legacy = types.SimpleNamespace(
+            mic_summary=lambda: {'packets': 3, 'enabled': False})
+        self.assertEqual(
+            sub({'bridge': 'running'}, legacy),
+            '运行中（虚拟 USB） · mic 3 包 / 关')
+        self.assertEqual(sub({'bridge': 'weird'}), '关闭')
+
+    def test_update_status_uses_overview_bridge_running_error_off_and_mic(self):
+        overview = self._overview(
+            mic={
+                'active': True, 'level': 0.123, 'input_rms': 0.5,
+                'output_rms': 0.2, 'denoise': True, 'gate': True,
+                'gate_threshold_db': -35.0, 'strength': 0.7,
+                'rnnoise': False, 'rnnoise_available': False, 'error': None,
+            },
+            bridge={
+                'state': 'running', 'warning_kind': None,
+                'detail': None,
+                'mic': {'packets': 7, 'enabled': True,
+                        'stream_active': True},
+            })
+        win = self._window(overview, mic_rnnoise=True)
+        self.assertTrue(win._update_status())
+        self.assertEqual(win.lbl_bridge.subtitle,
+                         '运行中（虚拟 USB） · mic 7 包 / 开')
+        self.assertEqual(
+            win.lbl_mic.subtitle,
+            '运行 · 降噪: 开 · RNNoise: 不可用 · 门控: -35 dBFS · '
+            '电平: 0.123')
+        self.assertIn('DualSense · USB', win.lbl_summary.subtitle)
+        self.assertIn('电量 82%', win.lbl_summary.subtitle)
+        self.assertIn('音频与触觉已就绪', win.lbl_summary.subtitle)
+
+        error_overview = self._overview(
+            health='error', error='boom',
+            bridge={
+                'state': 'error', 'warning_kind': 'driver',
+                'detail': '恢复 playstation 驱动失败: 权限不足',
+                'mic': None})
+        win = self._window(error_overview)
+        self.assertTrue(win._update_status())
+        self.assertTrue(
+            win.lbl_bridge.subtitle.startswith('桥接驱动恢复失败: '))
+        self.assertLessEqual(len(win.lbl_bridge.subtitle), 40)
+        self.assertIn('有错误需要处理', win.lbl_summary.subtitle)
+        self.assertIn('错误: boom', win.lbl_audio.subtitle)
+
+        off_overview = self._overview(bridge={
+            'state': 'off', 'warning_kind': 'cleanup',
+            'detail': 'x' * 100, 'mic': None})
+        win = self._window(off_overview)
+        self.assertTrue(win._update_status())
+        self.assertTrue(win.lbl_bridge.subtitle.startswith('桥接清理失败: '))
+        self.assertLessEqual(len(win.lbl_bridge.subtitle), 40)
+
+        unknown_overview = self._overview(bridge={
+            'state': 'mystery', 'warning_kind': None,
+            'detail': None, 'mic': None})
+        win = self._window(unknown_overview)
+        self.assertTrue(win._update_status())
+        self.assertEqual(win.lbl_bridge.subtitle, '关闭')
+
+    def test_haptic_page_refresh_uses_projection_and_keeps_labels(self):
+        import ui.haptic_page as haptic_page_mod
+
+        page = haptic_page_mod.HapticPage.__new__(
+            haptic_page_mod.HapticPage)
+        page.window = types.SimpleNamespace(
+            get_visible=lambda: True, _stack=None)
+        page.config = FakeConfig(
+            haptic_preset='default', haptic_intensity=1.0,
+            haptic_low_boost=1.0, haptic_detail_boost=1.0)
+        page._active_layers = {}
+        page._sequence = []
+        page._sequence_name = None
+        for name in ('row_state', 'row_path', 'row_event', 'row_profile'):
+            setattr(page, name, FakeActionRow())
+        state = {
+            'enabled': False, 'connected': False, 'path_kind': None,
+            'state': 'disabled', 'port': None, 'error': None,
+            'sample_pos': 0, 'stale_blocks': 0, 'server': None,
+            'mixer': None,
+        }
+        page.engine = types.SimpleNamespace(
+            runtime_status=lambda: types.SimpleNamespace(
+                haptics=lambda: state))
+        page.refresh()
+        self.assertEqual(page.row_state.subtitle, '未连接手柄 · 总开关已关闭')
+        self.assertEqual(page.row_path.subtitle, '-')
+        self.assertEqual(page.row_event.subtitle, '事件服务不可用: 未启用')
+        self.assertIn('预设 default', page.row_profile.subtitle)
+
+        state = {
+            'enabled': True, 'connected': True,
+            'path_kind': 'virtual_usb', 'state': 'running',
+            'port': 27832, 'error': None, 'sample_pos': 480,
+            'stale_blocks': 0, 'server': None,
+            'mixer': {'events': 2, 'layers': 1, 'latency_p50_ms': 1.5},
+        }
+        page.refresh()
+        self.assertEqual(page.row_state.subtitle, '触觉管线运行中')
+        self.assertEqual(page.row_path.subtitle, '蓝牙桥接（虚拟 USB）')
+        self.assertEqual(
+            page.row_event.subtitle,
+            '端口 27832 · 事件 2 · 层 1 · 处理延迟 1.50 ms')
+
+        state = {
+            'enabled': True, 'connected': True, 'path_kind': 'bt',
+            'state': 'stopped', 'port': None, 'error': 'boom',
+            'sample_pos': 0, 'stale_blocks': 0, 'server': None,
+            'mixer': None,
+        }
+        page.refresh()
+        self.assertEqual(page.row_state.subtitle,
+                         '触觉管线未就绪/已停止')
+        self.assertEqual(page.row_path.subtitle, '蓝牙直连')
+        self.assertEqual(page.row_event.subtitle, '事件服务不可用: boom')
+
+    def test_debug_page_50ms_tick_uses_live_only_and_debug_on_telemetry(self):
+        import ui.debug_page as debug_page_mod
+
+        page = debug_page_mod.DebugPage.__new__(
+            debug_page_mod.DebugPage)
+        page.window = types.SimpleNamespace(
+            get_visible=lambda: True, _stack=None)
+        live_calls = []
+        debug_calls = []
+
+        class View:
+            def live(self):
+                live_calls.append(1)
+                return {
+                    'input': None,
+                    'counters': {'in_packets': 1},
+                    'rates': {'in_packets_per_s': 1},
+                    'capture': {'available': False},
+                    'time': 10.0,
+                    'device': {'connected': True, 'battery': 55},
+                }
+
+            def debug(self):
+                debug_calls.append(1)
+                return {
+                    'input': None,
+                    'counters': {'in_packets': 2},
+                    'rates': {'in_packets_per_s': 2},
+                    'capture': {'available': False},
+                    'time': 10.1,
+                    'device': {'connected': True, 'battery': 55,
+                               'name': 'DualSense'},
+                    'bridge': {'stream_mode': 'full'},
+                    'audio': {}, 'events': {}, 'haptics': {},
+                    'calibration': {},
+                }
+
+        page.engine = types.SimpleNamespace(runtime_status=lambda: View())
+        page._last_telem = time.monotonic()
+        page._export_msg = ''
+        page._update_live = mock.Mock()
+        page._update_telemetry = mock.Mock()
+        page._update_capture = mock.Mock()
+
+        self.assertTrue(page._tick())
+        self.assertEqual(len(live_calls), 1)
+        self.assertEqual(debug_calls, [])
+        self.assertEqual(page._update_live.call_count, 1)
+        self.assertEqual(page._update_capture.call_count, 1)
+        self.assertEqual(page._update_telemetry.call_count, 0)
+        self.assertEqual(page._last_snapshot['device']['battery'], 55)
+
+        page._last_telem = time.monotonic() - 1.0
+        self.assertTrue(page._tick())
+        self.assertEqual(len(live_calls), 2)
+        self.assertEqual(len(debug_calls), 1)
+        self.assertEqual(page._update_telemetry.call_count, 1)
+        telemetry_snap = page._update_telemetry.call_args[0][0]
+        self.assertEqual(telemetry_snap['bridge'],
+                         {'stream_mode': 'full'})
+        # _last_snapshot merges full telemetry fields with fresh live data.
+        self.assertEqual(page._last_snapshot['bridge'],
+                         {'stream_mode': 'full'})
+        self.assertEqual(page._last_snapshot['device']['battery'], 55)
+        self.assertIsNone(page._last_snapshot['input'])
+
+    def test_debug_page_live_battery_fallback_to_device(self):
+        from collections import deque
+        import ui.debug_page as debug_page_mod
+
+        page = debug_page_mod.DebugPage.__new__(
+            debug_page_mod.DebugPage)
+        page._last_snapshot = None
+        for name in ('row_conn', 'row_sticks', 'row_triggers', 'row_buttons',
+                     'row_dpad', 'row_touch', 'row_sensors', 'row_battery',
+                     'row_input_rate'):
+            setattr(page, name, FakeActionRow())
+        page._trails = {
+            'L': deque(maxlen=4), 'R': deque(maxlen=4)}
+        page.stick_areas = {
+            side: types.SimpleNamespace(queue_draw=lambda: None)
+            for side in ('L', 'R')}
+        page._last_snapshot = {
+            'input': {
+                'bus': 'usb',
+                'sticks': {'lx': 128, 'ly': 128, 'rx': 128, 'ry': 128},
+                'sticks_norm': {'lx': 0.0, 'ly': 0.0,
+                                'rx': 0.0, 'ry': 0.0},
+                'l2': 0, 'r2': 0, 'buttons': {}, 'dpad': 0,
+                'touchpad': [], 'gyro': (0, 0, 0), 'accel': (0, 0, 0),
+                'headphone': False, 'mic_detected': False, 'mute': False,
+                'battery': None,
+            },
+            'device': {'connected': True, 'battery': 55},
+            'counters': {'in_packets': 2},
+            'rates': {},
+        }
+        page._update_live(page._last_snapshot)
+        self.assertEqual(page.row_battery.subtitle, '55%')
+        self.assertEqual(page.row_conn.subtitle, '已连接 · usb · 包 #2')
+
+    def test_calibration_window_tick_and_auto_worker_use_lightweight_input(self):
+        import ui.calibration_window as cw
+        from ds5.calibrate import FinetuneModel
+
+        class FakeEngine:
+            def __init__(self):
+                self.debug_input_calls = 0
+                self.debug_snapshot_calls = 0
+
+            def debug_input(self):
+                self.debug_input_calls += 1
+                return {
+                    'input': {'sticks_norm': {'lx': 0.99, 'ly': 0.1}},
+                    'device': {'connected': True},
+                    'time': 5.0,
+                }
+
+            def debug_snapshot(self):
+                self.debug_snapshot_calls += 1
+                raise AssertionError('debug_snapshot must not be called')
+
+        page = cw.CalibrationWindow.__new__(cw.CalibrationWindow)
+        page._closed = False
+        page._device_connected = True
+        page._last_snap = None
+        page._buttons = {}
+        page._busy = False
+        page._auto_running = False
+        page._ft_writing = False
+        page._ft_pending = False
+        page.ft_model = None
+        page._info = None
+        page._range_tracker = None
+        page._battery_pct = None
+        page._ft_timer = None
+        page.drift = {'L': cw.DriftEstimator(), 'R': cw.DriftEstimator()}
+        page.reach = {'L': cw.ReachTracker(), 'R': cw.ReachTracker()}
+        page.still = {
+            'L': cw.CenterStillMonitor(), 'R': cw.CenterStillMonitor()}
+        for name in ('row_drift', 'row_reach', 'row_ready', 'row_still',
+                     'ft_battery', 'ft_status', 'ft_hint'):
+            setattr(page, name, FakeActionRow())
+        engine = FakeEngine()
+        page.engine = engine
+
+        self.assertTrue(page._tick())
+        self.assertEqual(engine.debug_input_calls, 1)
+        self.assertEqual(engine.debug_snapshot_calls, 0)
+        self.assertEqual(page._last_snap['time'], 5.0)
+
+        # Without debug_input there is no fallback to debug_snapshot.
+        snapshot_engine = types.SimpleNamespace(
+            link=None, status={},
+            debug_snapshot=mock.Mock(
+                side_effect=AssertionError('must not call debug_snapshot')))
+        page.engine = snapshot_engine
+        snap = page._read_input_snapshot()
+        self.assertIsNone(snap['input'])
+        self.assertFalse(snapshot_engine.debug_snapshot.called)
+
+        # Auto outer worker uses lightweight input and keeps sleep 0.06 order.
+        events = []
+        errors = {}
+
+        class FakeSession:
+            def write_finetune(self, values):
+                events.append(('write', list(values)))
+
+            def _sleep(self, delay):
+                events.append(('sleep', delay))
+
+        page.session = FakeSession()
+        page.ft_model = FinetuneModel([1000] * 12, is_edge=False)
+        page._ft_changed = mock.Mock()
+        page._refresh_buttons = mock.Mock()
+        page._auto_progress = None
+        page._ft_pending = False
+        page.engine = types.SimpleNamespace(
+            debug_input=lambda: (
+                events.append(('input', True)) or {
+                    'input': {'sticks_norm': {'lx': 0.99, 'ly': 0.1}},
+                    'device': {'connected': True},
+                    'time': 5.0,
+                }),
+            debug_snapshot=mock.Mock(
+                side_effect=AssertionError('must not call debug_snapshot')))
+
+        class SyncThread:
+            def __init__(self, target=None, daemon=None, name=None,
+                         **kwargs):
+                self.target = target
+
+            def start(self):
+                if self.target is not None:
+                    self.target()
+
+        self.glib.idle_calls.clear()
+        with mock.patch.object(cw.threading, 'Thread', SyncThread):
+            page._start_auto_outer('left', 0.9, 0.1)
+        for callback, args in list(self.glib.idle_calls):
+            callback(*args)
+        self.assertFalse(page._auto_running)
+        self.assertEqual(errors, {})
+        self.assertFalse(page.engine.debug_snapshot.called)
+        self.assertTrue(events)
+        self.assertEqual(events[1], ('sleep', 0.06))
+        self.assertEqual(events[2], ('input', True))
+        self.assertIn('write', events[0][0])
+
+
 class AsyncAndShutdownTests(FakeGILayer):
     def test_engine_start_runs_in_background_after_activate_and_uninstall(self):
         engine = mock.Mock()

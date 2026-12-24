@@ -411,6 +411,34 @@ class EngineMicWiringTests(unittest.TestCase):
             def set_mic_controls(self, *args):
                 self.backend.set_mic_controls(*args)
 
+            def observe(self, include_metrics=True):
+                backend = self.backend
+                return {
+                    'running': bool(self.running),
+                    'backend_present': backend is not None,
+                    'mic_status_available': bool(
+                        backend is not None
+                        and callable(getattr(backend, 'mic_status', None))),
+                    'error': None,
+                    'driver_state': None,
+                    'driver_error': None,
+                    'cleanup_errors': [],
+                    'metrics': {},
+                    'mic': self.mic_summary(),
+                }
+
+            def mic_status(self):
+                return self.backend.mic_status()
+
+            def mic_summary(self):
+                return {
+                    'packets': 0,
+                    'enabled': bool(
+                        getattr(self.backend, 'status', {}).get(
+                            'mic_enabled', False)),
+                    'stream_active': False,
+                }
+
         eng = self._engine({
             'mic_denoise': True,
             'mic_rnnoise': True,
@@ -451,6 +479,139 @@ class EngineMicWiringTests(unittest.TestCase):
         eng._sync_mic()
         self.assertFalse(eng.status['mic'])
         self.assertFalse(eng.status['mic_denoise'])
+
+    def test_virtual_bridge_mic_status_branches_use_observe_flags(self):
+        class FakeBridge:
+            def __init__(self, observation, status_fn=None):
+                self.running = True
+                self.observation = observation
+                self.status_fn = status_fn
+                self.status_calls = 0
+
+            def observe(self, include_metrics=True):
+                return dict(self.observation)
+
+            def mic_status(self):
+                self.status_calls += 1
+                if self.status_fn is None:
+                    raise AssertionError('mic_status must not be called')
+                return self.status_fn()
+
+        def obs(backend_present=True, mic_status_available=True):
+            return {
+                'running': True,
+                'backend_present': backend_present,
+                'mic_status_available': mic_status_available,
+                'error': None,
+                'metrics': {},
+                'mic': None,
+            }
+
+        eng = self._engine({'mic_denoise': True})
+        eng.link.dev.virtual = True
+
+        # No backend / no mic_status method: inactive without calling status.
+        for observation in (
+                obs(False, False),
+                obs(True, False)):
+            eng.status['mic_error'] = 'stale error'
+            bridge = FakeBridge(observation)
+            eng._bridge = bridge
+            eng._sync_mic()
+            self.assertFalse(eng.status['mic'])
+            self.assertIsNone(eng.status['mic_error'])
+            self.assertEqual(bridge.status_calls, 0)
+
+        # Backend present and mic_status() returns None -> invalid.
+        bridge = FakeBridge(obs(True, True), lambda: None)
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertFalse(eng.status['mic'])
+        self.assertEqual(eng.status['mic_error'], 'invalid mic status')
+        self.assertEqual(bridge.status_calls, 1)
+
+        bridge = FakeBridge(obs(True, True), lambda: ['not', 'dict'])
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertEqual(eng.status['mic_error'], 'invalid mic status')
+
+        def raises():
+            raise ValueError('boom')
+
+        bridge = FakeBridge(obs(True, True), raises)
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertFalse(eng.status['mic'])
+        self.assertEqual(eng.status['mic_error'], 'status failed: boom')
+
+        bridge = FakeBridge(
+            obs(True, True),
+            lambda: {'active': False, 'error': 'closed'})
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertFalse(eng.status['mic'])
+        self.assertEqual(eng.status['mic_error'], 'closed')
+
+        # Missing denoise_enabled is filled from config controls.
+        eng.config.set('mic_denoise', True, save=False)
+        eng.config.set('mic_denoise_strength', 0.6, save=False)
+        eng.config.set('mic_gate_threshold_db', -35.0, save=False)
+        eng.config.set('mic_rnnoise', True, save=False)
+        bridge = FakeBridge(
+            obs(True, True),
+            lambda: {'active': True, 'level': 0.2})
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertTrue(eng.status['mic'])
+        self.assertTrue(eng.status['mic_denoise'])
+        self.assertTrue(eng.status['mic_gate'])
+        self.assertAlmostEqual(eng.status['mic_gate_threshold_db'], -35.0)
+        self.assertAlmostEqual(eng.status['mic_strength'], 0.6)
+        self.assertTrue(eng.status['mic_rnnoise'])
+        self.assertFalse(eng.status['mic_rnnoise_available'])
+        self.assertFalse(hasattr(bridge, 'backend'))
+
+    def test_legacy_bridge_with_public_backend_mic_status_without_observe(self):
+        class FakeBackend:
+            def __init__(self):
+                self.controls = None
+                self.status = {'active': True, 'level': 0.25}
+
+            def set_mic_controls(self, denoise, strength, threshold, rnnoise):
+                self.controls = (denoise, strength, threshold, rnnoise)
+
+            def mic_status(self):
+                return dict(self.status)
+
+        class LegacyBridge:
+            def __init__(self):
+                self.running = True
+                self.error = None
+                self.backend = FakeBackend()
+
+            def set_mic_controls(self, *args):
+                self.backend.set_mic_controls(*args)
+
+        eng = self._engine({
+            'mic_denoise': True,
+            'mic_denoise_strength': 0.3,
+            'mic_gate_threshold_db': -55.0,
+            'mic_rnnoise': False,
+        })
+        eng.link.dev.virtual = True
+        bridge = LegacyBridge()
+        eng._bridge = bridge
+        eng._sync_mic()
+        self.assertEqual(_FakeMicBridge.instances, [])
+        self.assertIsNone(eng._mic)
+        self.assertEqual(bridge.backend.controls,
+                         (True, 0.3, -55.0, False))
+        self.assertTrue(eng.status['mic'])
+        self.assertAlmostEqual(eng.status['mic_level'], 0.25)
+
+        bridge.running = False
+        eng._sync_mic()
+        self.assertFalse(eng.status['mic'])
 
     def test_sync_mic_waits_for_card_and_source_before_start(self):
         eng = self._engine({'mic_denoise': True})

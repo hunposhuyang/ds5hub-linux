@@ -1,12 +1,18 @@
 """Engine integration tests for the haptic studio API, debug snapshot and calibration gate."""
 from __future__ import annotations
 
+import gc
+import json
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import weakref
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -18,6 +24,7 @@ from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine, HOP  # noqa: E402
 from ds5.event_server import EventInbox  # noqa: E402
 from ds5.haptic_mixer import HapticMixer  # noqa: E402
+from ds5.sample_clock import SampleClock  # noqa: E402
 
 
 class EngineStudioTests(unittest.TestCase):
@@ -208,6 +215,272 @@ class EngineStudioTests(unittest.TestCase):
         self.assertEqual(eng.haptic_status()['sample_pos'], 321 + HOP)
         self.assertEqual(eng.debug_snapshot()['events']['sample_pos'],
                          321 + HOP)
+
+    def test_runtime_status_views_never_call_legacy_methods(self):
+        eng = self._engine()
+        legacy = {}
+        for name in ('haptic_status', 'debug_snapshot', 'debug_input',
+                     'calibration_availability'):
+            fake = mock.Mock(side_effect=AssertionError(
+                f'legacy {name} called'))
+            setattr(eng, name, fake)
+            legacy[name] = fake
+        status = eng.runtime_status()
+        status.overview()
+        status.haptics()
+        status.debug()
+        status.live()
+        status.input()
+        status.calibration()
+        for fake in legacy.values():
+            fake.assert_not_called()
+
+    def test_runtime_status_dynamic_binding_fresh_object_no_cycle(self):
+        eng = self._engine({'haptics_enabled': True})
+        first = eng.runtime_status()
+        second = eng.runtime_status()
+        self.assertIsNot(first, second)
+        ref = weakref.ref(first)
+        del first
+        gc.collect()
+        self.assertIsNone(ref())
+        projection = second
+
+        # Direct status mutations are visible through an older projection.
+        eng.status['battery'] = 33
+        eng.status['error'] = 'direct error'
+        overview = projection.overview()
+        self.assertEqual(overview['device']['battery'], 33)
+        self.assertEqual(overview['health'], 'error')
+        self.assertEqual(overview['error'], 'direct error')
+        eng.status['error'] = None
+        self.assertEqual(projection.overview()['health'], 'disconnected')
+
+        # A restarted engine replaces the sample clock; projections follow.
+        eng._sample_clock.advance(100)
+        self.assertEqual(projection.haptics()['sample_pos'], 100)
+        self.assertEqual(projection.debug()['events']['sample_pos'], 100)
+        new_clock = SampleClock(48000)
+        new_clock.advance(7)
+        eng._sample_clock = new_clock
+        self.assertEqual(projection.haptics()['sample_pos'], 7)
+        self.assertEqual(projection.debug()['events']['sample_pos'], 7)
+
+        eng._stale_blocks = 5
+        self.assertEqual(projection.haptics()['stale_blocks'], 5)
+
+        dev = types.SimpleNamespace(
+            name='DualSense', path='/dev/hidraw2', bus='usb',
+            virtual=False, is_edge=False, product=0x0CE6,
+            uniq='aa:bb:cc:dd:ee:ff')
+        eng.link = types.SimpleNamespace(dev=dev)
+        overview = projection.overview()
+        self.assertTrue(overview['device']['connected'])
+        self.assertEqual(overview['device']['path'], '/dev/hidraw2')
+        self.assertEqual(overview['device']['kind'], 'usb')
+        self.assertNotIn('aa:bb:cc:dd:ee:ff', json.dumps(overview))
+        self.assertTrue(projection.calibration()['available'])
+
+        session = object()
+        eng._calibration_session = session
+        cal = projection.calibration()
+        self.assertTrue(cal['available'])
+        self.assertTrue(cal['session_active'])
+        eng._calibration_session = None
+        self.assertFalse(projection.calibration()['session_active'])
+
+    def test_debug_snapshot_types_json_and_deep_copy(self):
+        eng = self._engine()
+        parsed = {
+            'seq': 1,
+            'sticks': {'lx': 128, 'ly': 128, 'rx': 128, 'ry': 128},
+            'l2': 0, 'r2': 0, 'buttons': {}, 'dpad': 0,
+            'touchpad': [], 'gyro': (1, 2, 3), 'accel': (4, 5, 6),
+            'timestamp': 1, 'battery': 80, 'battery_raw': 5,
+            'headphone': False, 'mic_detected': True, 'mute': False,
+            'status2': 0,
+        }
+        eng._debug.record_input(bytes(64), parsed=parsed, bus='usb')
+        snap = eng.debug_snapshot()
+        self.assertIsInstance(snap['input']['gyro'], tuple)
+        self.assertIsInstance(snap['input']['accel'], tuple)
+        self.assertEqual(snap['input']['gyro'], (1, 2, 3))
+        json.dumps(snap)
+        self.assertEqual(set(snap), {
+            'input', 'output', 'counters', 'rates', 'capture', 'time',
+            'device', 'bridge', 'audio', 'events', 'haptics',
+            'calibration'})
+        snap['input']['sticks']['lx'] = 0
+        snap['counters']['in_packets'] = 999
+        self.assertEqual(eng.debug_snapshot()['input']['sticks']['lx'], 128)
+        self.assertEqual(eng.debug_snapshot()['counters']['in_packets'], 1)
+
+    def test_legacy_haptic_status_and_input_shapes_are_lightweight(self):
+        eng = self._engine()
+        eng._sample_clock.advance(77)
+        eng._stale_blocks = 4
+        hs = eng.haptic_status()
+        self.assertEqual(set(hs), {
+            'port', 'error', 'sample_pos', 'stale_blocks', 'server',
+            'mixer'})
+        self.assertEqual(hs['sample_pos'], 77)
+        self.assertEqual(hs['stale_blocks'], 4)
+        self.assertIsNone(hs['port'])
+        self.assertIsNone(hs['server'])
+        self.assertIsNone(hs['mixer'])
+
+        ip = eng.debug_input()
+        self.assertEqual(set(ip), {'input', 'device', 'time'})
+        self.assertEqual(ip['device'], {'connected': False})
+        self.assertIsNone(ip['input'])
+        self.assertIsInstance(ip['time'], float)
+
+        # The lightweight live/input paths never call the full snapshot.
+        with mock.patch.object(
+                eng._debug, 'snapshot',
+                side_effect=AssertionError('full snapshot called')):
+            self.assertIsNone(eng.debug_input()['input'])
+            live = eng.runtime_status().live()
+            self.assertIsNone(live['input'])
+            self.assertEqual(set(live['device']), {'connected', 'battery'})
+
+    def test_debug_snapshot_events_include_server_mixer_and_flattened_fields(
+            self):
+        eng = self._engine()
+        inbox = EventInbox()
+        mixer = HapticMixer(inbox)
+        server = types.SimpleNamespace(status=lambda: {
+            'running': True, 'port': 27832, 'clients': 1,
+            'error': None, 'extra_server': 'keep'})
+        eng._event_inbox = inbox
+        eng._haptic_mixer = mixer
+        eng._event_server = server
+        self.assertTrue(eng.studio_event('weapon.fire', 'pistol', 0.8, 0.1))
+        snap = eng.debug_snapshot()
+        events = snap['events']
+        self.assertEqual(events['server'], server.status())
+        self.assertIn('mixer', events)
+        mixer_status = mixer.status()
+        self.assertEqual(events['events'], mixer_status['events'])
+        self.assertEqual(events['layers'], mixer_status['layers'])
+        self.assertEqual(events['dropped'], mixer_status['dropped_events'])
+        self.assertAlmostEqual(events['duck'], mixer_status['duck'])
+        self.assertEqual(events['latency_p50_ms'],
+                         mixer_status['latency_p50_ms'])
+        self.assertEqual(events['latency_p95_ms'],
+                         mixer_status['latency_p95_ms'])
+        self.assertIn('sample_pos', events)
+        self.assertIn('stale_blocks', events)
+        self.assertTrue(json.dumps(snap))
+
+    def test_debug_snapshot_bridge_observation_and_fallback(self):
+        eng = self._engine()
+
+        class ObservedBridge:
+            def __init__(self, metrics):
+                self.metrics = metrics
+                self.calls = []
+
+            def observe(self, include_metrics=True):
+                self.calls.append(include_metrics)
+                return {
+                    'running': True,
+                    'error': None,
+                    'metrics': self.metrics if include_metrics else {},
+                    'mic': {'packets': 5, 'enabled': True,
+                            'stream_active': True},
+                }
+
+        bridge = ObservedBridge({'stream_mode': 'full'})
+        eng._bridge = bridge
+        snap = eng.debug_snapshot()
+        self.assertEqual(snap['bridge'], {'stream_mode': 'full'})
+        self.assertEqual(bridge.calls, [True])
+        overview = eng.runtime_status().overview()
+        self.assertEqual(overview['bridge']['mic'], {
+            'packets': 5, 'enabled': True, 'stream_active': True})
+        self.assertEqual(bridge.calls, [True, False])
+
+        empty = ObservedBridge({})
+        eng._bridge = empty
+        self.assertEqual(eng.debug_snapshot()['bridge'], {
+            'stream_mode': None, 'packets_full': 0,
+            'packets_haptics_only': 0, 'fallbacks': 0,
+            'stream_errors': 0})
+
+        class LegacyBridge:
+            running = False
+            error = None
+
+            def debug_metrics(self):
+                return {'legacy_partial': 7}
+
+        eng._bridge = LegacyBridge()
+        self.assertEqual(eng.debug_snapshot()['bridge'],
+                         {'legacy_partial': 7})
+
+    def test_calibration_projection_bridge_running_without_property_side_effect(
+            self):
+        from ds5.bridge import Bridge
+
+        eng = self._engine()
+        dev = types.SimpleNamespace(bus='usb', virtual=False)
+        eng.link = types.SimpleNamespace(dev=dev)
+        self.assertTrue(eng.calibration_availability()['available'])
+
+        bridge = Bridge()
+        backend = types.SimpleNamespace(
+            stop=threading.Event(), error='bt link lost')
+        backend.stop.set()
+        bridge.backend = backend
+        bridge._running = True
+        eng._bridge = bridge
+        result = eng.calibration_availability()
+        self.assertTrue(result['available'])
+        self.assertIsNone(result['reason'])
+        # Projection observation never triggers Bridge.running's side effect.
+        self.assertIsNone(bridge._error)
+
+        backend.stop.clear()
+        result = eng.calibration_availability()
+        self.assertFalse(result['available'])
+        self.assertEqual(result['reason'], 'bridge')
+        self.assertEqual(result['message'], '蓝牙桥接运行中，请先改用 USB 直连')
+        self.assertIsNone(bridge._error)
+
+    def test_diagnostics_bundle_roundtrip_with_real_engine(self):
+        eng = self._engine()
+        eng.status.update(battery=64, audio=True, haptics=True)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch('ds5.diagnostics.collect_diagnostics',
+                           side_effect=RuntimeError('skip diagnostics')):
+            path = os.path.join(tmp, 'bundle.zip')
+            out = eng.export_diagnostics_bundle(path)
+            self.assertEqual(out, path)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            with zipfile.ZipFile(path) as zf:
+                names = set(zf.namelist())
+                self.assertIn('summary.txt', names)
+                self.assertIn('debug_snapshot.json', names)
+                self.assertIn('config.json', names)
+                snap = json.loads(
+                    zf.read('debug_snapshot.json').decode('utf-8'))
+                self.assertEqual(set(snap), {
+                    'input', 'output', 'counters', 'rates', 'capture',
+                    'time', 'device', 'bridge', 'audio', 'events',
+                    'haptics', 'calibration'})
+                self.assertEqual(snap['device']['battery'], 64)
+                self.assertEqual(snap['haptics']['profile'],
+                                 ['default', 1.0, 1.0, 1.0])
+                self.assertEqual(snap['calibration']['reason'], 'no_device')
+                self.assertIsInstance(snap['input'], (dict, type(None)))
+                summary = zf.read('summary.txt').decode('utf-8')
+                self.assertIn('DS5Hub Linux debug summary', summary)
+                self.assertIn('battery: 64', summary)
+                self.assertIn('counters:', summary)
+                config = json.loads(
+                    zf.read('config.json').decode('utf-8'))
+                self.assertIsInstance(config, dict)
 
 
 

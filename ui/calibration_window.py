@@ -9,6 +9,7 @@ from datetime import datetime
 from gi.repository import Adw, GLib, Gtk
 
 from ds5 import calibrate
+from ds5.runtime_status import RuntimeStatus
 from ds5.calibrate import (
     CalibrationError, DriftEstimator, ReachTracker, CenterStillMonitor,
     FinetuneModel, FT_SUFFIXES, measure_sticks, model_max_ft, MIN_SAVE_BATTERY,
@@ -1241,7 +1242,7 @@ class CalibrationWindow:
                 session.write_finetune(values)
                 self._auto_progress = list(values)
                 session._sleep(0.06)
-                snap = self.engine.debug_snapshot()
+                snap = self._read_input_snapshot()
                 inp = snap.get('input') or {}
                 norm = inp.get('sticks_norm') or {}
                 if stick == 'left':
@@ -1497,12 +1498,29 @@ class CalibrationWindow:
         self._set_status('已清空非原始记录')
 
     # -- tick / cleanup ----------------------------------------------------
+    def _read_input_snapshot(self):
+        getter = getattr(self.engine, 'debug_input', None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                pass
+        status_getter = getattr(self.engine, 'runtime_status', None)
+        if callable(status_getter):
+            try:
+                status = status_getter()
+                input_fn = getattr(status, 'input', None)
+                if callable(input_fn):
+                    return input_fn()
+            except Exception:
+                pass
+        return RuntimeStatus.from_engine_like(self.engine).input()
+
     def _tick(self):
         if self._closed:
             return False
         try:
-            getter = getattr(self.engine, 'debug_input', None)
-            snap = getter() if callable(getter) else self.engine.debug_snapshot()
+            snap = self._read_input_snapshot()
             self._last_snap = snap
             connected = bool((snap.get('device') or {}).get('connected', True))
             if connected != self._device_connected:

@@ -12,6 +12,22 @@ from pathlib import Path
 
 from gi.repository import Adw, GLib, Gtk
 
+from ds5.runtime_status import RuntimeStatus
+
+
+def _runtime_status_for(engine):
+    getter = getattr(engine, 'runtime_status', None)
+    if callable(getter):
+        try:
+            status = getter()
+            if (status is not None
+                    and callable(getattr(status, 'live', None))
+                    and callable(getattr(status, 'debug', None))):
+                return status
+        except Exception:
+            pass
+    return RuntimeStatus.from_engine_like(engine)
+
 BUTTON_NAMES = (
     ('square', '□'), ('cross', '×'), ('circle', '○'), ('triangle', '△'),
     ('l1', 'L1'), ('r1', 'R1'), ('l2', 'L2'), ('r2', 'R2'),
@@ -238,14 +254,31 @@ class DebugPage:
         try:
             if not self._visible():
                 return True
-            snap = self.engine.debug_snapshot()
-            self._last_snapshot = snap
-            self._update_live(snap)
+            view = _runtime_status_for(self.engine)
+            live = view.live()
+            self._last_snapshot = live
+            self._update_live(live)
             now = time.monotonic()
             if now - self._last_telem >= self.TELEMETRY_EVERY:
                 self._last_telem = now
+                snap = view.debug()
+                merged = dict(snap)
+                merged['input'] = live.get('input')
+                merged['counters'] = live.get('counters')
+                merged['rates'] = live.get('rates')
+                merged['capture'] = live.get('capture')
+                merged['time'] = live.get('time')
+                dev = dict(snap.get('device') or {})
+                live_dev = live.get('device') or {}
+                if live_dev.get('battery') is not None \
+                        and dev.get('battery') is None:
+                    dev['battery'] = live_dev.get('battery')
+                if 'connected' in live_dev:
+                    dev['connected'] = live_dev.get('connected')
+                merged['device'] = dev
+                self._last_snapshot = merged
                 self._update_telemetry(snap)
-            self._update_capture(snap)
+            self._update_capture(live)
             if self._export_msg:
                 try:
                     self.row_export.set_subtitle(_clip(self._export_msg))

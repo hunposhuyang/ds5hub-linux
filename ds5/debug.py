@@ -299,30 +299,33 @@ class DebugState:
             cap['active'] = False
             cap['finished'] = now
 
+    def _capture_status_locked(self, now):
+        self._expire_capture_locked(now)
+        cap = self._capture
+        if cap is None:
+            return {
+                'available': False, 'recording': False, 'count': 0,
+                'bytes': 0, 'dropped': 0, 'duration': 0.0,
+                'elapsed': 0.0, 'remaining': 0.0, 'truncated': False,
+            }
+        elapsed = (cap['finished'] if not cap['active'] else now) - cap['started']
+        remaining = max(0.0, cap['duration'] - elapsed) if cap['active'] else 0.0
+        return {
+            'available': True,
+            'recording': bool(cap['active']),
+            'count': int(cap['count']),
+            'bytes': int(cap['bytes']),
+            'dropped': int(cap['dropped']),
+            'duration': float(cap['duration']),
+            'elapsed': max(0.0, float(elapsed)),
+            'remaining': float(remaining),
+            'truncated': bool(cap['truncated']),
+        }
+
     def capture_status(self):
         now = self._clock()
         with self._lock:
-            self._expire_capture_locked(now)
-            cap = self._capture
-            if cap is None:
-                return {
-                    'available': False, 'recording': False, 'count': 0,
-                    'bytes': 0, 'dropped': 0, 'duration': 0.0,
-                    'elapsed': 0.0, 'remaining': 0.0, 'truncated': False,
-                }
-            elapsed = (cap['finished'] if not cap['active'] else now) - cap['started']
-            remaining = max(0.0, cap['duration'] - elapsed) if cap['active'] else 0.0
-            return {
-                'available': True,
-                'recording': bool(cap['active']),
-                'count': int(cap['count']),
-                'bytes': int(cap['bytes']),
-                'dropped': int(cap['dropped']),
-                'duration': float(cap['duration']),
-                'elapsed': max(0.0, float(elapsed)),
-                'remaining': float(remaining),
-                'truncated': bool(cap['truncated']),
-            }
+            return self._capture_status_locked(now)
 
     def capture_payload(self):
         now = self._clock()
@@ -356,6 +359,23 @@ class DebugState:
                 'counters': dict(self._counters),
                 'rates': rates,
                 'capture': self.capture_status(),
+                'time': now,
+            }
+
+    def live_snapshot(self):
+        """Lightweight live snapshot for 20 Hz UI ticks.
+
+        Runs under the RLock and returns only input/counters/rates/capture/time;
+        it never decodes/validates output and never calls ``_json_safe``.
+        """
+        now = self._clock()
+        with self._lock:
+            rates = self._rates_locked(now)
+            return {
+                'input': dict(self._input) if self._input else None,
+                'counters': dict(self._counters),
+                'rates': rates,
+                'capture': self._capture_status_locked(now),
                 'time': now,
             }
 

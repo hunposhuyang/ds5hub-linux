@@ -4,6 +4,7 @@ import struct
 import sys
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from ds5 import bridge as bridge_mod  # noqa: E402
 from ds5 import hidproto  # noqa: E402
-from ds5.bridge import BridgeBackend, MIC_INPUT_GAIN  # noqa: E402
+from ds5.bridge import Bridge, BridgeBackend, MIC_INPUT_GAIN  # noqa: E402
 from ds5.btcodec import HapticDownsampler, SpeakerReservoir  # noqa: E402
 from ds5.btstream import (  # noqa: E402
     STREAM_MODE_FULL,
@@ -2070,6 +2071,334 @@ class BridgeStreamPowerSaveTests(unittest.TestCase):
                 haptic.feed(frame[:, 2], frame[:, 3]), [])
         finally:
             speaker.close()
+
+
+class BridgeObservationTests(unittest.TestCase):
+    def test_backend_mic_summary_is_scalar_lock_free_and_not_mic_status(self):
+        backend = BridgeBackend(FakeBt())
+        self.addCleanup(backend.close)
+        backend.mic_packets = 7
+        backend.mic_enabled = True
+        backend.mic_status = mock.Mock(
+            side_effect=AssertionError('mic_status must not be called'))
+        with mock.patch.object(
+                backend, 'mic_status',
+                side_effect=AssertionError('mic_status called')):
+            summary = backend.mic_summary()
+        self.assertEqual(summary, {
+            'packets': 7, 'enabled': True, 'stream_active': True})
+        summary['packets'] = 99
+        self.assertEqual(backend.mic_summary()['packets'], 7)
+
+        # No backend lock is acquired: another thread holding backend.lock
+        # cannot block the summary.
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with backend.lock:
+                acquired.set()
+                release.wait(2.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(acquired.wait(1.0))
+        try:
+            result = {}
+            worker = threading.Thread(
+                target=lambda: result.setdefault(
+                    'value', backend.mic_summary()),
+                daemon=True)
+            worker.start()
+            worker.join(0.5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result['value']['packets'], 7)
+        finally:
+            release.set()
+            holder.join(2.0)
+
+        backend.stop.set()
+        self.assertEqual(backend.mic_summary(), {
+            'packets': 7, 'enabled': True, 'stream_active': False})
+
+    def test_bridge_mic_summary_and_status_pass_through(self):
+        bridge = Bridge()
+        self.assertIsNone(bridge.mic_summary())
+        self.assertIsNone(bridge.mic_status())
+
+        shared = {'packets': 3, 'enabled': False, 'stream_active': False}
+        raw_status = {'active': True, 'level': 0.25}
+        backend = types.SimpleNamespace(
+            mic_summary=lambda: shared,
+            mic_status=lambda: raw_status)
+        bridge.backend = backend
+        summary = bridge.mic_summary()
+        self.assertEqual(summary, shared)
+        self.assertIsNot(summary, shared)
+        summary['packets'] = 100
+        self.assertEqual(shared['packets'], 3)
+        self.assertIs(bridge.mic_status(), raw_status)
+        self.assertEqual(bridge.mic_status(), raw_status)
+        observe = bridge.observe(include_metrics=False)
+        self.assertTrue(observe['backend_present'])
+        self.assertTrue(observe['mic_status_available'])
+
+        # A backend returning None is distinguishable from missing backend
+        # via observe's backend_present/mic_status_available fields.
+        bridge.backend = types.SimpleNamespace(
+            mic_summary=lambda: None, mic_status=lambda: None)
+        self.assertIsNone(bridge.mic_summary())
+        self.assertIsNone(bridge.mic_status())
+        observe = bridge.observe(include_metrics=False)
+        self.assertTrue(observe['backend_present'])
+        self.assertTrue(observe['mic_status_available'])
+        self.assertIsNone(observe['mic'])
+
+        bridge.backend = types.SimpleNamespace()
+        self.assertIsNone(bridge.mic_summary())
+        self.assertIsNone(bridge.mic_status())
+        observe = bridge.observe(include_metrics=False)
+        self.assertTrue(observe['backend_present'])
+        self.assertFalse(observe['mic_status_available'])
+
+        def bad_summary():
+            raise RuntimeError('summary failed')
+
+        def bad_status():
+            raise ValueError('status failed')
+
+        bridge.backend = types.SimpleNamespace(
+            mic_summary=bad_summary, mic_status=bad_status)
+        self.assertIsNone(bridge.mic_summary())
+        with self.assertRaises(ValueError):
+            bridge.mic_status()
+
+    def test_observe_fields_no_lock_no_side_effect_and_isolation(self):
+        bridge = Bridge()
+        backend = types.SimpleNamespace(
+            stop=threading.Event(),
+            error='backend boom',
+            feature_error='feature boom',
+            bt_write_error=None,
+            mic_status=lambda: {'active': True, 'level': 0.5},
+            mic_summary=lambda: {
+                'packets': 6, 'enabled': True, 'stream_active': True},
+        )
+        metrics_calls = []
+
+        def debug_metrics():
+            metrics_calls.append(True)
+            return {'stream_mode': 'full', 'packets_full': 2}
+
+        backend.debug_metrics = debug_metrics
+        bridge.backend = backend
+        bridge._running = True
+        bridge._error = 'stored boom'
+        bridge.driver_state = 'detached'
+        bridge.driver_error = 'driver boom'
+        bridge.cleanup_errors = ['cleanup boom']
+        bridge._backend_errors = ['history boom']
+
+        # Hold Bridge.lock in another thread: observe must not block.
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with bridge.lock:
+                acquired.set()
+                release.wait(2.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(acquired.wait(1.0))
+        try:
+            holder_result = {}
+            worker = threading.Thread(
+                target=lambda: holder_result.setdefault(
+                    'obs', bridge.observe(include_metrics=True)),
+                daemon=True)
+            worker.start()
+            worker.join(1.0)
+            self.assertFalse(worker.is_alive(),
+                             'Bridge.observe blocked on Bridge.lock')
+            obs = holder_result['obs']
+        finally:
+            release.set()
+            holder.join(2.0)
+
+        self.assertTrue(obs['running'])
+        self.assertTrue(obs['backend_present'])
+        self.assertTrue(obs['mic_status_available'])
+        self.assertEqual(obs['metrics'], {
+            'stream_mode': 'full', 'packets_full': 2})
+        self.assertEqual(obs['mic'], {
+            'packets': 6, 'enabled': True, 'stream_active': True})
+        self.assertEqual(obs['driver_state'], 'detached')
+        self.assertEqual(obs['driver_error'], 'driver boom')
+        self.assertEqual(obs['cleanup_errors'], ['cleanup boom'])
+        obs['cleanup_errors'].append('mutated')
+        self.assertEqual(bridge.cleanup_errors, ['cleanup boom'])
+        for token in ('stored boom', 'backend boom', 'feature boom',
+                      'driver boom', 'cleanup boom', 'history boom'):
+            self.assertIn(token, obs['error'])
+        self.assertEqual(len(metrics_calls), 1)
+
+        # include_metrics=False never calls debug_metrics.
+        obs = bridge.observe(include_metrics=False)
+        self.assertEqual(obs['metrics'], {})
+        self.assertEqual(len(metrics_calls), 1)
+        self.assertEqual(obs['mic']['packets'], 6)
+
+        # Metrics/error handling is isolated from mic summary.
+        backend.debug_metrics = mock.Mock(side_effect=RuntimeError('metrics'))
+        obs = bridge.observe(include_metrics=True)
+        self.assertEqual(obs['metrics'], {})
+        self.assertEqual(obs['mic']['packets'], 6)
+        backend.mic_summary = mock.Mock(side_effect=RuntimeError('mic'))
+        obs = bridge.observe(include_metrics=True)
+        self.assertIsNone(obs['mic'])
+        self.assertEqual(obs['metrics'], {})
+
+        # Dead backend/stop intermediate state: running is false and
+        # observe must not write the Bridge._error side-effect field.
+        bridge2 = Bridge()
+        stop = threading.Event()
+        stop.set()
+        backend2 = types.SimpleNamespace(
+            stop=stop, error='bt link lost',
+            mic_status=lambda: None,
+            mic_summary=lambda: {
+                'packets': 1, 'enabled': True, 'stream_active': False})
+        bridge2.backend = backend2
+        bridge2._running = True
+        bridge2._error = None
+        obs = bridge2.observe(include_metrics=False)
+        self.assertFalse(obs['running'])
+        self.assertTrue(obs['backend_present'])
+        self.assertTrue(obs['mic_status_available'])
+        self.assertIn('bt link lost', obs['error'])
+        self.assertIsNone(bridge2._error)
+        self.assertEqual(obs['mic']['stream_active'], False)
+
+        # No backend: pure running requires backend presence.
+        bridge3 = Bridge()
+        bridge3._running = True
+        bridge3._error = 'stored only'
+        obs = bridge3.observe(include_metrics=True)
+        self.assertFalse(obs['running'])
+        self.assertFalse(obs['backend_present'])
+        self.assertFalse(obs['mic_status_available'])
+        self.assertEqual(obs['metrics'], {})
+        self.assertIsNone(obs['mic'])
+        self.assertEqual(obs['error'], 'stored only')
+
+    def test_observe_isolates_hostile_backend_getters(self):
+        class HostileBackend:
+            @property
+            def stop(self):
+                raise RuntimeError('stop boom')
+
+            @property
+            def mic_status(self):
+                raise RuntimeError('mic_status boom')
+
+            @property
+            def error(self):
+                raise RuntimeError('error boom')
+
+            @property
+            def feature_error(self):
+                raise RuntimeError('feature_error boom')
+
+            @property
+            def bt_write_error(self):
+                raise RuntimeError('bt_write_error boom')
+
+            def debug_metrics(self):
+                raise RuntimeError('metrics boom')
+
+            def mic_summary(self):
+                raise RuntimeError('summary boom')
+
+        bridge = Bridge()
+        bridge.backend = HostileBackend()
+        bridge._running = True
+        bridge._error = 'stored bridge error'
+        bridge.driver_error = 'driver error'
+        bridge.cleanup_errors = ['cleanup error']
+        obs = bridge.observe(include_metrics=True)
+        self.assertEqual(set(obs), {
+            'running', 'backend_present', 'mic_status_available', 'error',
+            'driver_state', 'driver_error', 'cleanup_errors', 'metrics',
+            'mic'})
+        self.assertTrue(obs['running'])
+        self.assertTrue(obs['backend_present'])
+        self.assertFalse(obs['mic_status_available'])
+        self.assertEqual(obs['metrics'], {})
+        self.assertIsNone(obs['mic'])
+        for token in ('stored bridge error', 'driver error',
+                      'cleanup error'):
+            self.assertIn(token, obs['error'])
+        self.assertEqual(bridge._error, 'stored bridge error')
+
+        # A single hostile backend field must not discard sibling fields.
+        class PartialBackend:
+            @property
+            def stop(self):
+                return threading.Event()
+
+            @property
+            def error(self):
+                raise RuntimeError('error getter boom')
+
+            feature_error = 'feature error survives'
+            bt_write_error = None
+
+            def debug_metrics(self):
+                return {'stream_mode': 'full'}
+
+            def mic_summary(self):
+                return {
+                    'packets': 4, 'enabled': True, 'stream_active': True}
+
+            @property
+            def mic_status(self):
+                raise RuntimeError('mic status getter boom')
+
+        bridge2 = Bridge()
+        bridge2.backend = PartialBackend()
+        bridge2._running = True
+        obs = bridge2.observe(include_metrics=True)
+        self.assertTrue(obs['running'])
+        self.assertTrue(obs['backend_present'])
+        self.assertFalse(obs['mic_status_available'])
+        self.assertEqual(obs['metrics'], {'stream_mode': 'full'})
+        self.assertEqual(obs['mic'], {
+            'packets': 4, 'enabled': True, 'stream_active': True})
+        self.assertIn('feature error survives', obs['error'])
+
+        # A hostile backend property on Bridge itself degrades cleanly.
+        class HostileBridge(Bridge):
+            @property
+            def backend(self):
+                raise RuntimeError('backend property boom')
+
+            @backend.setter
+            def backend(self, value):
+                pass
+
+        hostile = HostileBridge()
+        hostile._running = True
+        obs = hostile.observe(include_metrics=True)
+        self.assertEqual(set(obs), {
+            'running', 'backend_present', 'mic_status_available', 'error',
+            'driver_state', 'driver_error', 'cleanup_errors', 'metrics',
+            'mic'})
+        self.assertFalse(obs['backend_present'])
+        self.assertFalse(obs['mic_status_available'])
+        self.assertFalse(obs['running'])
+        self.assertEqual(obs['metrics'], {})
+        self.assertIsNone(obs['mic'])
 
 
 if __name__ == '__main__':

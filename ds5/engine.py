@@ -10,6 +10,7 @@ import numpy as np
 from . import config as cfgmod
 from . import hidproto, triggers
 from .device import HidDevice, enumerate_devices, find_device
+from .runtime_status import RuntimeSources, RuntimeStatus
 from .sample_clock import SampleClock
 
 HOP = 480
@@ -34,6 +35,124 @@ def _thread_alive(thread):
         return thread.is_alive() is True
     except Exception:
         return False
+
+
+def _public_attr(obj, name, default=None):
+    """Read a public attribute, isolating property/getter failures."""
+    if obj is None:
+        return default
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
+def _bridge_public_error(bridge):
+    if bridge is None:
+        return None
+    try:
+        observed = _observe_public_bridge(bridge, include_metrics=False)
+        if isinstance(observed, dict):
+            return observed.get('error')
+    except Exception:
+        pass
+    error = _public_attr(bridge, 'error', None)
+    if not error:
+        backend = _public_attr(bridge, 'backend', None)
+        if backend is not None:
+            error = _public_attr(backend, 'error', None)
+    return error
+
+
+def _observe_public_bridge(bridge, include_metrics=False):
+    """Read-only bridge observation using public APIs only.
+
+    Implementations with a public ``observe()`` method are used directly.
+    Legacy test doubles without ``observe()`` fall back to public
+    attributes/methods, including a public ``backend`` attribute when
+    present; every fallback field is isolated with its own exception guard.
+    Private bridge internals are never touched.
+    """
+    if bridge is None:
+        return None
+    observe = _public_attr(bridge, 'observe', None)
+    if callable(observe):
+        try:
+            result = observe(include_metrics=include_metrics)
+        except TypeError:
+            try:
+                result = observe(include_metrics)
+            except TypeError:
+                result = observe()
+            except Exception:
+                raise
+        return result if isinstance(result, dict) else {}
+    try:
+        running = bool(_public_attr(bridge, 'running', False))
+    except Exception:
+        running = False
+    backend = _public_attr(bridge, 'backend', None)
+    error = _public_attr(bridge, 'error', None)
+    if not error and backend is not None:
+        try:
+            error = _public_attr(backend, 'error', None)
+        except Exception:
+            error = None
+    metrics = {}
+    if include_metrics:
+        getter = _public_attr(bridge, 'debug_metrics', None)
+        if callable(getter):
+            try:
+                value = getter()
+                if isinstance(value, dict):
+                    metrics = value
+            except Exception:
+                metrics = {}
+    mic = None
+    mic_summary_fn = _public_attr(bridge, 'mic_summary', None)
+    if not callable(mic_summary_fn) and backend is not None:
+        mic_summary_fn = _public_attr(backend, 'mic_summary', None)
+    if callable(mic_summary_fn):
+        try:
+            value = mic_summary_fn()
+            if isinstance(value, dict):
+                mic = dict(value)
+        except Exception:
+            mic = None
+    driver_state = _public_attr(bridge, 'driver_state', None)
+    driver_error = _public_attr(bridge, 'driver_error', None)
+    try:
+        cleanup_errors = list(
+            _public_attr(bridge, 'cleanup_errors', None) or [])
+    except Exception:
+        cleanup_errors = []
+    mic_fn = _public_attr(bridge, 'mic_status', None)
+    backend_mic_fn = (_public_attr(backend, 'mic_status', None)
+                      if backend is not None else None)
+    try:
+        backend_present = bool(
+            backend is not None
+            or callable(mic_fn)
+            or callable(_public_attr(bridge, 'mic_summary', None))
+            or _public_attr(bridge, 'backend_present', False))
+    except Exception:
+        backend_present = backend is not None
+    try:
+        mic_status_available = bool(
+            callable(mic_fn) or callable(backend_mic_fn))
+    except Exception:
+        mic_status_available = False
+    return {
+        'running': running,
+        'backend_present': backend_present,
+        'mic_status_available': mic_status_available,
+        'error': error,
+        'driver_state': driver_state,
+        'driver_error': driver_error,
+        'cleanup_errors': cleanup_errors,
+        'metrics': metrics,
+        'mic': mic,
+    }
 
 
 class PadLink:
@@ -365,113 +484,116 @@ class Engine:
         inbox.put(self.STUDIO_SESSION_ID, Control('clear'))
         return True
 
+    def runtime_status(self):
+        """Return a fresh read-only RuntimeStatus bound to raw leaf sources."""
+        def status_provider():
+            return self.status
+
+        def link_provider():
+            return self.link
+
+        def device_provider():
+            link = self.link
+            if link is None:
+                return None
+            return getattr(link, 'dev', None)
+
+        def config_get(key, default=None):
+            return self.config.get(key, default)
+
+        def profile_provider():
+            from . import haptic_profiles
+            return haptic_profiles.config_signature(self.config)
+
+        def bridge_ref():
+            with self._bridge_cond:
+                return self._bridge
+
+        def bridge_observe(include_metrics=True):
+            bridge = bridge_ref()
+            if bridge is None:
+                return None
+            return _observe_public_bridge(
+                bridge, include_metrics=include_metrics)
+
+        def bridge_mic_status():
+            bridge = bridge_ref()
+            if bridge is None:
+                return None
+            getter = getattr(bridge, 'mic_status', None)
+            if not callable(getter):
+                return None
+            return getter()
+
+        def bridge_running():
+            bridge = bridge_ref()
+            if bridge is None:
+                return False
+            observation = _observe_public_bridge(
+                bridge, include_metrics=False)
+            if isinstance(observation, dict):
+                return bool(observation.get('running', False))
+            return False
+
+        def event_server_status():
+            server = self._event_server
+            if server is None:
+                return None
+            return server.status()
+
+        def mixer_status():
+            mixer = self._haptic_mixer
+            if mixer is None:
+                return None
+            return mixer.status()
+
+        def input_snapshot():
+            return self._debug.input_snapshot()
+
+        def live_snapshot():
+            return self._debug.live_snapshot()
+
+        def state_snapshot():
+            return self._debug.snapshot()
+
+        sources = RuntimeSources(
+            status=status_provider,
+            link=link_provider,
+            device=device_provider,
+            config_get=config_get,
+            profile=profile_provider,
+            bridge_observe=bridge_observe,
+            bridge_mic_status=bridge_mic_status,
+            bridge_running=bridge_running,
+            event_server_status=event_server_status,
+            mixer_status=mixer_status,
+            input_snapshot=input_snapshot,
+            live_snapshot=live_snapshot,
+            state_snapshot=state_snapshot,
+            sample_pos=lambda: self._sample_clock.position,
+            stale_blocks=lambda: self._stale_blocks,
+            calibration_session=lambda: self._calibration_session,
+        )
+        return RuntimeStatus(sources)
+
     def haptic_status(self):
-        server = None
-        mixer = None
-        try:
-            if self._event_server is not None:
-                server = self._event_server.status()
-        except Exception:
-            server = None
-        try:
-            if self._haptic_mixer is not None:
-                mixer = self._haptic_mixer.status()
-        except Exception:
-            mixer = None
+        view = self.runtime_status().haptics()
         return {
-            'port': self.status.get('event_port'),
-            'error': self.status.get('event_error'),
-            'sample_pos': int(self._sample_clock.position),
-            'stale_blocks': int(self._stale_blocks),
-            'server': server,
-            'mixer': mixer,
+            'port': view['port'],
+            'error': view['error'],
+            'sample_pos': view['sample_pos'],
+            'stale_blocks': view['stale_blocks'],
+            'server': view['server'],
+            'mixer': view['mixer'],
         }
 
     # ---------- debug / telemetry ----------
     def debug_snapshot(self):
-        snap = self._debug.snapshot()
-        st = self.status
-        link = self.link
-        dev = getattr(link, 'dev', None) if link is not None else None
-        bridge = None
-        try:
-            with self._bridge_cond:
-                b = self._bridge
-            if b is not None and hasattr(b, 'debug_metrics'):
-                bridge = b.debug_metrics()
-        except Exception:
-            bridge = None
-        events = {
-            'port': st.get('event_port'),
-            'error': st.get('event_error'),
-            'sample_pos': int(self._sample_clock.position),
-            'stale_blocks': int(self._stale_blocks),
-        }
-        hs = self.haptic_status()
-        if hs.get('server') is not None:
-            events['server'] = hs['server']
-        if hs.get('mixer') is not None:
-            events['mixer'] = hs['mixer']
-            events.update({
-                'events': hs['mixer'].get('events', 0),
-                'layers': hs['mixer'].get('layers', 0),
-                'dropped': hs['mixer'].get('dropped_events', 0),
-                'duck': hs['mixer'].get('duck', 1.0),
-                'latency_p50_ms': hs['mixer'].get('latency_p50_ms'),
-                'latency_p95_ms': hs['mixer'].get('latency_p95_ms'),
-            })
-        if not bridge:
-            bridge = {
-                'stream_mode': None,
-                'packets_full': 0, 'packets_haptics_only': 0,
-                'fallbacks': 0, 'stream_errors': 0,
-            }
-        from . import haptic_profiles
-        snap.update({
-            'device': {
-                'connected': link is not None,
-                'name': getattr(dev, 'name', None) if dev else None,
-                'path': getattr(dev, 'path', None) if dev else None,
-                'bus': getattr(dev, 'bus', None) if dev else st.get('bus'),
-                'virtual': bool(getattr(dev, 'virtual', False)) if dev else bool(st.get('virtual')),
-                'is_edge': bool(getattr(dev, 'is_edge', False)) if dev else False,
-                'battery': st.get('battery'),
-                'bridge': st.get('bridge'),
-                'bridge_error': st.get('bridge_error'),
-                'error': st.get('error'),
-            },
-            'bridge': bridge,
-            'audio': {
-                'backend': st.get('audio_backend'),
-                'monitor': st.get('monitor'),
-                'monitor_error': st.get('monitor_error'),
-                'haptics': st.get('haptics'),
-                'mic': st.get('mic'),
-                'mic_level': st.get('mic_level'),
-                'mic_input_rms': st.get('mic_input_rms'),
-                'mic_output_rms': st.get('mic_output_rms'),
-                'default_sink': st.get('default_sink'),
-                'default_sink_is_dualsense': st.get('default_sink_is_dualsense'),
-                'sink_volume': st.get('sink_volume'),
-                'sink_muted': st.get('sink_muted'),
-            },
-            'events': events,
-            'haptics': {
-                'enabled': bool(self.config.get('haptics_enabled')),
-                'pipeline': bool(st.get('haptics')),
-                'profile': list(haptic_profiles.config_signature(self.config)),
-            },
-            'calibration': self.calibration_availability(),
-        })
-        return snap
+        return self.runtime_status().debug()
 
     def debug_input(self):
         """Lightweight input snapshot for 20 Hz live UIs (calibration window)."""
-        return {
-            'input': self._debug.input_snapshot(),
-            'device': {'connected': self.link is not None},
-            'time': time.monotonic(),
-        }
+        return self.runtime_status().input()
 
     def start_capture(self, duration=10.0):
         return self._debug.start_capture(duration)
@@ -497,27 +619,7 @@ class Engine:
 
     # ---------- calibration session ----------
     def calibration_availability(self):
-        link = self.link
-        if link is None:
-            return {'available': False, 'reason': 'no_device',
-                    'message': '未连接手柄', 'session_active': False}
-        dev = getattr(link, 'dev', None)
-        bus = getattr(dev, 'bus', None)
-        if bus != 'usb':
-            return {'available': False, 'reason': 'bluetooth',
-                    'message': '仅支持 USB 有线连接校准',
-                    'session_active': self._calibration_session is not None}
-        if getattr(dev, 'virtual', False):
-            return {'available': False, 'reason': 'virtual',
-                    'message': '当前是蓝牙桥接的虚拟 USB 设备，请用 USB 数据线直连手柄',
-                    'session_active': self._calibration_session is not None}
-        if self._bridge_running():
-            return {'available': False, 'reason': 'bridge',
-                    'message': '蓝牙桥接运行中，请先改用 USB 直连',
-                    'session_active': self._calibration_session is not None}
-        return {'available': True, 'reason': None,
-                'message': 'USB 直连',
-                'session_active': self._calibration_session is not None}
+        return self.runtime_status().calibration()
 
     def create_calibration_session(self):
         from . import calibrate
@@ -1152,7 +1254,16 @@ class Engine:
                        for d in enumerate_devices())
         with self._bridge_cond:
             b = self._bridge
-            bridge_running = bool(b is not None and b.running)
+        observation = {}
+        if b is not None:
+            try:
+                observed = _observe_public_bridge(
+                    b, include_metrics=False)
+                if isinstance(observed, dict):
+                    observation = observed
+            except Exception:
+                observation = {}
+        bridge_running = bool(observation.get('running', False))
         if bridge_running:
             if not want or usb_phys:
                 self._stop_bridge_owned(b)
@@ -1160,15 +1271,20 @@ class Engine:
                     self.status['bridge'] = 'usb' if usb_phys else 'off'
             return
         if b is not None:
-            err = getattr(b, 'error', None)
-            if not err:
-                err = getattr(getattr(b, 'backend', None), 'error', None)
+            err = observation.get('error', None)
             stop_err = None
             try:
                 b.stop()
             except Exception as exc:
                 stop_err = f'{type(exc).__name__}: {exc}'
-            after_err = getattr(b, 'error', None)
+            after_err = None
+            try:
+                after_observation = _observe_public_bridge(
+                    b, include_metrics=False)
+                if isinstance(after_observation, dict):
+                    after_err = after_observation.get('error', None)
+            except Exception:
+                after_err = getattr(b, 'error', None)
             with self._bridge_cond:
                 if stop_err:
                     self._merge_bridge_error(stop_err)
@@ -1218,23 +1334,26 @@ class Engine:
                         b.stop()
                     except Exception as exc:
                         stop_err = f'{type(exc).__name__}: {exc}'
+                    # Read public bridge state outside _bridge_cond so an
+                    # observe()/error property can never block or re-enter
+                    # the state lock.
+                    err = _bridge_public_error(b)
                     with self._bridge_cond:
                         if stop_err:
                             self._merge_bridge_error(stop_err)
                         if self._bridge is b:
                             self._bridge = None
-                        err = getattr(b, 'error', None)
                         self._merge_bridge_error(err)
                         self._retain_bridge_for_cleanup_locked(b)
                         self.status['bridge'] = 'off'
                     return
-                err = getattr(b, 'error', None)
+                err = _bridge_public_error(b)
                 stop_err = None
                 try:
                     b.stop()
                 except Exception as exc:
                     stop_err = f'{type(exc).__name__}: {exc}'
-                after_err = getattr(b, 'error', None)
+                after_err = _bridge_public_error(b)
                 with self._bridge_cond:
                     if self._bridge is b:
                         self._bridge = None
@@ -2069,16 +2188,37 @@ class Engine:
 
     def _sync_virtual_mic(self, denoise_on, strength, threshold, rnnoise_on,
                           apply_error=None):
-        bridge = self._bridge
-        if bridge is None or not getattr(bridge, 'running', False):
-            self._set_mic_inactive(None)
-            return
-        backend = getattr(bridge, 'backend', None)
-        if backend is None or not hasattr(backend, 'mic_status'):
+        with self._bridge_cond:
+            bridge = self._bridge
+        if bridge is None:
             self._set_mic_inactive(None)
             return
         try:
-            mic_status = backend.mic_status()
+            observation = _observe_public_bridge(
+                bridge, include_metrics=False)
+            if not isinstance(observation, dict):
+                observation = {}
+        except Exception:
+            observation = {}
+        if not observation.get('running', False):
+            self._set_mic_inactive(None)
+            return
+        if (not observation.get('backend_present', False)
+                or not observation.get('mic_status_available', False)):
+            self._set_mic_inactive(None)
+            return
+        try:
+            mic_getter = _public_attr(bridge, 'mic_status', None)
+            if not callable(mic_getter):
+                # Legacy test doubles without observe() may expose the status
+                # method only through their public backend attribute.  Real
+                # Bridge instances always provide mic_status() directly.
+                if not callable(_public_attr(bridge, 'observe', None)):
+                    backend = _public_attr(bridge, 'backend', None)
+                    mic_getter = _public_attr(backend, 'mic_status', None)
+            if not callable(mic_getter):
+                raise AttributeError('mic_status unavailable')
+            mic_status = mic_getter()
         except Exception as exc:
             mic_status = {'active': False, 'error': f'status failed: {exc}'}
         if not isinstance(mic_status, dict):
@@ -2122,8 +2262,18 @@ class Engine:
         link_dev = getattr(link, 'dev', None) if link is not None else None
         virtual = bool(getattr(link_dev, 'virtual', False))
         bridge_apply_error = None
-        bridge = self._bridge
-        if (bridge is not None and getattr(bridge, 'running', False)
+        with self._bridge_cond:
+            bridge = self._bridge
+        bridge_running = False
+        if bridge is not None:
+            try:
+                observation = _observe_public_bridge(
+                    bridge, include_metrics=False)
+                if isinstance(observation, dict):
+                    bridge_running = bool(observation.get('running', False))
+            except Exception:
+                bridge_running = False
+        if (bridge is not None and bridge_running
                 and hasattr(bridge, 'set_mic_controls')):
             controls = (denoise_on, strength, threshold, rnnoise_on)
             applied = getattr(self, '_applied_bridge_mic', None)

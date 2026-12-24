@@ -7,6 +7,20 @@ import time
 from gi.repository import Adw, Gtk
 
 from ds5.event_proto import LAYER_VARIANTS, TRANSIENT_VARIANTS
+from ds5.runtime_status import RuntimeStatus
+
+
+def _runtime_status_for(engine):
+    getter = getattr(engine, 'runtime_status', None)
+    if callable(getter):
+        try:
+            status = getter()
+            if status is not None and callable(
+                    getattr(status, 'haptics', None)):
+                return status
+        except Exception:
+            pass
+    return RuntimeStatus.from_engine_like(engine)
 
 EVENT_LABELS = {
     'weapon.fire': '武器开火',
@@ -408,31 +422,32 @@ class HapticPage:
                 return
             self._run_sequence_step()
             self._refresh_layers()
-            hs = {}
             try:
-                hs = self.engine.haptic_status()
+                hs = _runtime_status_for(self.engine).haptics()
             except Exception:
                 hs = {}
-            st = self.engine.status
             mixer = hs.get('mixer') or {}
-            enabled = bool(self.config.get('haptics_enabled'))
-            running = bool(st.get('haptics'))
-            if not enabled:
+            state_code = hs.get('state')
+            if state_code == 'disabled':
                 state = '总开关已关闭'
-            elif running:
+            elif state_code == 'running':
                 state = '触觉管线运行中'
             else:
                 state = '触觉管线未就绪/已停止'
-            if not self.engine.link:
+            if not hs.get('connected'):
                 state = '未连接手柄 · ' + state
             self.row_state.set_subtitle(self._clip(state))
-            path = st.get('bus') or '-'
-            if st.get('virtual'):
+            path_kind = hs.get('path_kind')
+            if path_kind == 'virtual_usb':
                 path = '蓝牙桥接（虚拟 USB）'
-            elif st.get('bus') == 'usb':
+            elif path_kind == 'usb':
                 path = 'USB 直连'
-            elif st.get('bus') == 'bt':
+            elif path_kind == 'bt':
                 path = '蓝牙直连'
+            elif path_kind:
+                path = str(path_kind)
+            else:
+                path = '-'
             self.row_path.set_subtitle(self._clip(path))
             port = hs.get('port')
             if port:

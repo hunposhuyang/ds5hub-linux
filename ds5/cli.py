@@ -23,11 +23,21 @@ def cmd_status(_args):
             time.sleep(0.1)
             if eng.link is not None:
                 break
-        print('device:', eng.status.get('device'), 'bus:', eng.status.get('bus'))
-        print('battery:', eng.status.get('battery'))
-        print('audio:', eng.status.get('audio'), 'haptics:', eng.status.get('haptics'), 'mic:', eng.status.get('mic'))
-        if eng.status.get('error'):
-            print('error:', eng.status['error'])
+        getter = getattr(eng, 'runtime_status', None)
+        if callable(getter):
+            overview = getter().overview()
+        else:
+            from .runtime_status import RuntimeStatus
+            overview = RuntimeStatus.from_engine_like(eng).overview()
+        device = overview.get('device') or {}
+        audio = overview.get('audio') or {}
+        mic = overview.get('mic') or {}
+        print('device:', device.get('path'), 'bus:', device.get('bus'))
+        print('battery:', device.get('battery'))
+        print('audio:', audio.get('available'), 'haptics:',
+              audio.get('haptics'), 'mic:', mic.get('active'))
+        if overview.get('error'):
+            print('error:', overview['error'])
     finally:
         eng.stop()
     return 0
