@@ -11,6 +11,12 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from ds5 import event_synth as event_synth_mod  # noqa: E402
+from ds5.haptic_catalog import (  # noqa: E402
+    DEFAULT_CATALOG,
+    EventSpec,
+    HapticCatalog,
+)
 from ds5.event_proto import (  # noqa: E402
     Event,
     Layer,
@@ -24,6 +30,10 @@ from ds5.event_synth import (  # noqa: E402
     MAX_LAYERS,
     MAX_LAYERS_PER_SESSION,
     MAX_VOICES,
+    RecipeCoverageError,
+    build_recipe_tables,
+    resolve_layer_recipe,
+    resolve_transient_recipe,
 )
 
 
@@ -963,6 +973,241 @@ class EventSynthTests(unittest.TestCase):
         np.testing.assert_array_equal(zl, np.zeros(HOP, dtype=np.float32))
         self.assertEqual(len(full._voices), MAX_VOICES)
         self.assertEqual(full.sample_pos, HOP)
+
+
+class RecipeCoverageAndResolverTests(unittest.TestCase):
+    @staticmethod
+    def _catalog():
+        return HapticCatalog((
+            EventSpec('transient', 't.one', ('a', 'default')),
+            EventSpec('layer', 'l.one', ('x', 'default'),
+                      intensity_default=0.4),
+        ))
+
+    @staticmethod
+    def _bases():
+        return ({
+            't.one': event_synth_mod._TRANSIENT_BASE['impact'],
+        }, {
+            'l.one': event_synth_mod._LAYER_BASE['ambience.weather'],
+        })
+
+    def test_identity_exports_and_default_tables(self):
+        import ds5.haptic_catalog as catalog
+        import ds5.event_proto as proto
+        self.assertIs(Event, catalog.Event)
+        self.assertIs(Event, proto.Event)
+        self.assertIs(Layer, catalog.Layer)
+        self.assertIs(Layer, proto.Layer)
+        self.assertFalse(hasattr(event_synth_mod, '_GENERIC_RECIPE'))
+        self.assertTrue(issubclass(RecipeCoverageError, ValueError))
+        for name in ('HapticSynth', 'RATE', 'HOP', 'MAX_VOICES', 'MAX_LAYERS',
+                     'MAX_LAYERS_PER_SESSION', 'Event', 'Layer',
+                     'TRANSIENT_VARIANTS', 'LAYER_VARIANTS',
+                     'RecipeCoverageError', 'build_recipe_tables',
+                     'resolve_transient_recipe', 'resolve_layer_recipe'):
+            self.assertIn(name, event_synth_mod.__all__)
+        transient, layer = build_recipe_tables(
+            DEFAULT_CATALOG,
+            event_synth_mod._TRANSIENT_BASE,
+            event_synth_mod._LAYER_BASE,
+            event_synth_mod._TRANSIENT_OVERRIDES,
+            event_synth_mod._LAYER_OVERRIDES)
+        self.assertEqual(transient, event_synth_mod._TRANSIENT_RECIPES)
+        self.assertEqual(layer, event_synth_mod._LAYER_RECIPES)
+        self.assertEqual(len(transient), 46)
+        self.assertEqual(len(layer), 5)
+
+    def test_build_recipe_tables_valid_custom_and_empty_override(self):
+        catalog = self._catalog()
+        tbase, lbase = self._bases()
+        t_recipe, l_recipe = build_recipe_tables(
+            catalog, tbase, lbase,
+            {('t.one', 'a'): {}}, {('l.one', 'x'): {}})
+        self.assertEqual(t_recipe[('t.one', 'a')], tbase['t.one'])
+        self.assertEqual(t_recipe[('t.one', 'default')], tbase['t.one'])
+        self.assertEqual(l_recipe[('l.one', 'x')], lbase['l.one'])
+        self.assertEqual(l_recipe[('l.one', 'default')], lbase['l.one'])
+
+        t_recipe, l_recipe = build_recipe_tables(
+            catalog, tbase, lbase,
+            {('t.one', 'a'): {'peak': 0.25}},
+            {('l.one', 'x'): {'corr': 0.5, 'mods': ()}})
+        self.assertEqual(t_recipe[('t.one', 'a')].peak, 0.25)
+        self.assertEqual(t_recipe[('t.one', 'default')].peak,
+                         tbase['t.one'].peak)
+        self.assertEqual(l_recipe[('l.one', 'x')].corr, 0.5)
+        self.assertEqual(l_recipe[('l.one', 'x')].mods, ())
+
+    def test_build_recipe_tables_aggregates_all_errors(self):
+        catalog = self._catalog()
+        tbase, lbase = self._bases()
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            build_recipe_tables(
+                catalog,
+                {'ghost': tbase['t.one']},  # missing t.one + extra ghost
+                {},  # missing l.one
+                {
+                    ('t.one', 'default'): {'peak': 0.1},
+                    ('t.one', 'b'): {'peak': 0.2},
+                    ('ghost', 'a'): {'peak': 0.3},
+                },
+                {
+                    ('l.one', 'x'): {'bogus': 1},
+                    ('l.one', 'default'): {'corr': 0.2},
+                })  # missing t.one/a and l.one/x
+        msg = str(ctx.exception)
+        for needle in (
+            'transient t.one/default: missing base recipe',
+            'transient ghost/default: unexpected base recipe',
+            'layer l.one/default: missing base recipe',
+            'transient t.one/a: missing explicit recipe override',
+            'transient t.one/default: default variant must use base recipe',
+            'transient t.one/b: override for unknown variant',
+            'transient ghost/a: override for unknown event',
+            'layer l.one/x: unknown recipe field',
+            'layer l.one/default: default variant must use base recipe',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, msg)
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            build_recipe_tables(
+                catalog, tbase, lbase, {('t.one', 'a'): {}}, {})
+        self.assertIn(
+            'layer l.one/x: missing explicit recipe override',
+            str(ctx.exception))
+
+    def test_build_recipe_tables_field_validation_matrix(self):
+        catalog = self._catalog()
+        tbase, lbase = self._bases()
+        bad_transient = (
+            ({'bogus': 1}, 'bogus'),
+            ({'dur': 'x'}, 'dur'),
+            ({'dur': 0}, 'dur'),
+            ({'dur': float('nan')}, 'dur'),
+            ({'modes': ((1, 2),)}, 'modes'),
+            ({'modes': ((1, 2, 0),)}, 'modes'),
+            ({'grain': 2}, 'grain'),
+            ({'width': 1}, 'width'),
+            ({'noise_lo': -1}, 'noise_lo'),
+        )
+        for over, field in bad_transient:
+            with self.subTest(field=field, over=over):
+                with self.assertRaises(RecipeCoverageError) as ctx:
+                    build_recipe_tables(
+                        catalog, tbase, lbase,
+                        {('t.one', 'a'): over}, {('l.one', 'x'): {}})
+                msg = str(ctx.exception)
+                self.assertIn('t.one/a', msg)
+                self.assertIn(field, msg)
+        for over in (['not', 'a', 'mapping'], {'modes': 'bad'},
+                     {'modes': [('x', 1, 2)]}):
+            with self.subTest(over=over):
+                with self.assertRaises(RecipeCoverageError) as ctx:
+                    build_recipe_tables(
+                        catalog, tbase, lbase,
+                        {('t.one', 'a'): over}, {('l.one', 'x'): {}})
+                self.assertIn('t.one/a', str(ctx.exception))
+        bad_layer = (
+            ({'bogus': 1}, 'bogus'),
+            ({'lo': 'x'}, 'lo'),
+            ({'amp': -1}, 'amp'),
+            ({'corr': 2}, 'corr'),
+            ({'mods': ((1, 2, 3),)}, 'mods'),
+            ({'mods': ((1, 2),)}, 'mods'),
+            (['bad'], 'l.one/x'),
+        )
+        for over, field in bad_layer:
+            with self.subTest(field=field, over=over):
+                with self.assertRaises(RecipeCoverageError) as ctx:
+                    build_recipe_tables(
+                        catalog, tbase, lbase,
+                        {('t.one', 'a'): {}}, {('l.one', 'x'): over})
+                msg = str(ctx.exception)
+                self.assertIn('l.one/x', msg)
+                self.assertIn(field, msg)
+        # Malformed override key shape is reported too.
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            build_recipe_tables(
+                catalog, tbase, lbase,
+                {('t.one', 'a'): {}, 'bad-key': {}},
+                {('l.one', 'x'): {}})
+        self.assertIn('bad-key', str(ctx.exception))
+
+    def test_resolver_injection_rules_and_missing_errors(self):
+        catalog = self._catalog()
+        default_recipe = event_synth_mod._TRANSIENT_BASE['impact']
+        a_recipe = event_synth_mod._TRANSIENT_BASE['weapon.fire']
+        recipes = {('t.one', 'default'): default_recipe}
+        self.assertIs(resolve_transient_recipe(
+            't.one', 'unknown', catalog, recipes), default_recipe)
+        self.assertIs(resolve_transient_recipe(
+            't.one', None, catalog, recipes), default_recipe)
+        self.assertIs(resolve_transient_recipe(
+            't.one', 'default', catalog, recipes), default_recipe)
+        self.assertIsNone(resolve_transient_recipe(
+            'missing', 'default', catalog, recipes))
+        self.assertIsNone(resolve_transient_recipe(
+            'l.one', 'x', catalog, recipes))
+        self.assertIsNone(resolve_transient_recipe(
+            123, 'default', catalog, recipes))
+        # Declared variant missing raises; never falls back to default/first.
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            resolve_transient_recipe('t.one', 'a', catalog, recipes)
+        self.assertIn('t.one/a', str(ctx.exception))
+        # Only first variant present is not a fallback for missing default.
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            resolve_transient_recipe(
+                't.one', 'unknown', catalog, {('t.one', 'a'): a_recipe})
+        self.assertIn('t.one/default', str(ctx.exception))
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            resolve_transient_recipe(
+                't.one', 'default', catalog, {('t.one', 'a'): a_recipe})
+        self.assertIn('t.one/default', str(ctx.exception))
+
+        layer_default = event_synth_mod._LAYER_BASE['ambience.weather']
+        lrecipes = {('l.one', 'default'): layer_default}
+        self.assertIs(resolve_layer_recipe(
+            'l.one', 'unknown', catalog, lrecipes), layer_default)
+        self.assertIsNone(resolve_layer_recipe(
+            'missing', 'default', catalog, lrecipes))
+        self.assertIsNone(resolve_layer_recipe(
+            't.one', 'a', catalog, lrecipes))
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            resolve_layer_recipe('l.one', 'x', catalog, lrecipes)
+        self.assertIn('l.one/x', str(ctx.exception))
+        with self.assertRaises(RecipeCoverageError) as ctx:
+            resolve_layer_recipe(
+                'l.one', 'unknown', catalog,
+                {('l.one', 'x'): layer_default})
+        self.assertIn('l.one/default', str(ctx.exception))
+
+    def test_resolver_none_uses_current_module_tables(self):
+        original_t = event_synth_mod._TRANSIENT_RECIPES
+        original_l = event_synth_mod._LAYER_RECIPES
+        try:
+            event_synth_mod._TRANSIENT_RECIPES = {}
+            event_synth_mod._LAYER_RECIPES = {}
+            with self.assertRaises(RecipeCoverageError) as ctx:
+                resolve_transient_recipe('impact', 'default')
+            self.assertIn('impact/default', str(ctx.exception))
+            with self.assertRaises(RecipeCoverageError) as ctx:
+                event_synth_mod._resolve_transient_recipe('impact', 'default')
+            self.assertIn('impact/default', str(ctx.exception))
+            with self.assertRaises(RecipeCoverageError) as ctx:
+                resolve_layer_recipe('ambience.weather', 'default')
+            self.assertIn('ambience.weather/default', str(ctx.exception))
+            with self.assertRaises(RecipeCoverageError) as ctx:
+                event_synth_mod._resolve_layer_recipe(
+                    'ambience.weather', 'default')
+            self.assertIn('ambience.weather/default', str(ctx.exception))
+        finally:
+            event_synth_mod._TRANSIENT_RECIPES = original_t
+            event_synth_mod._LAYER_RECIPES = original_l
+        self.assertIs(resolve_transient_recipe('impact', 'default'),
+                      original_t[('impact', 'default')])
+        self.assertIs(resolve_layer_recipe('ambience.weather', 'default'),
+                      original_l[('ambience.weather', 'default')])
 
 
 if __name__ == '__main__':

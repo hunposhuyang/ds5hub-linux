@@ -6,8 +6,15 @@ import time
 
 from gi.repository import Adw, Gtk
 
-from ds5.event_proto import LAYER_VARIANTS, TRANSIENT_VARIANTS
+from ds5.haptic_catalog import (
+    DEFAULT_CATALOG,
+    LAYER_KIND,
+    LAYER_VARIANTS,
+    TRANSIENT_KIND,
+    TRANSIENT_VARIANTS,
+)
 from ds5.runtime_status import RuntimeStatus
+from ui.haptic_metadata import DEMO_SEQUENCES, EVENT_LABELS, LAYER_LABELS
 
 
 def _runtime_status_for(engine):
@@ -22,61 +29,8 @@ def _runtime_status_for(engine):
             pass
     return RuntimeStatus.from_engine_like(engine)
 
-EVENT_LABELS = {
-    'weapon.fire': '武器开火',
-    'combat.parry': '格挡/弹反',
-    'combat.block': '防御',
-    'combat.clash': '兵刃相撞',
-    'combat.hit': '击中',
-    'motion.footstep': '脚步',
-    'motion.swing': '挥动',
-    'motion.land': '落地',
-    'motion.bow_release': '放箭',
-    'ui.tick': '界面提示',
-    'impact': '冲击',
-}
-
-LAYER_LABELS = {
-    'ambience.weather': '天气环境',
-    'motion.bow_draw': '拉弓蓄力',
-}
-
-# Relative-time demo scripts: (offset_s, kind, payload)
-DEMO_SEQUENCES = {
-    'fps': {
-        'label': 'FPS 爆发',
-        'actions': (
-            (0.00, 'event', ('weapon.fire', 'rifle', 0.9, 0.0)),
-            (0.14, 'event', ('weapon.fire', 'rifle', 0.8, 0.0)),
-            (0.28, 'event', ('weapon.fire', 'rifle', 0.85, 0.0)),
-            (0.42, 'event', ('weapon.fire', 'smg', 0.7, -0.2)),
-            (0.56, 'event', ('weapon.fire', 'smg', 0.7, 0.2)),
-            (0.78, 'event', ('combat.hit', 'heavy', 0.9, 0.0)),
-            (1.15, 'event', ('impact', 'explosion', 0.8, 0.0)),
-        ),
-    },
-    'rain': {
-        'label': '脚步与风雨',
-        'actions': (
-            (0.00, 'layer_on', ('demo-rain', 'ambience.weather', 'rain', 0.5, 0.0)),
-            (0.25, 'event', ('motion.footstep', 'grass', 0.7, -0.25)),
-            (0.70, 'event', ('motion.footstep', 'stone', 0.7, 0.25)),
-            (1.15, 'event', ('motion.footstep', 'wood', 0.75, -0.2)),
-            (1.60, 'event', ('motion.footstep', 'water', 0.7, 0.2)),
-            (2.20, 'layer_off', ('demo-rain',)),
-            (2.35, 'clear', ()),
-        ),
-    },
-    'melee': {
-        'label': '近战对决',
-        'actions': (
-            (0.00, 'event', ('motion.swing', 'blade', 0.7, -0.2)),
-            (0.22, 'event', ('combat.clash', 'steel', 0.85, 0.0)),
-            (0.55, 'event', ('combat.parry', 'perfect', 0.8, 0.0)),
-            (0.82, 'event', ('combat.hit', 'heavy', 0.9, 0.1)),
-        ),
-    },
-}
+# EVENT_LABELS / LAYER_LABELS / DEMO_SEQUENCES are imported from the GTK-free
+# metadata module and re-exported here for backwards compatibility.
 
 
 def _make_slider_row(title, subtitle, lo, hi, step, value, on_change):
@@ -167,7 +121,11 @@ class HapticPage:
         g3.add(_make_slider_row(
             '试听声像', '左 −1.0 至右 +1.0', -1.0, 1.0, 0.1,
             self._audition_pan, self._set_audition_pan))
-        for event, variants in TRANSIENT_VARIANTS.items():
+        for spec in DEFAULT_CATALOG.all_specs():
+            if spec.kind != TRANSIENT_KIND:
+                continue
+            event = spec.name
+            variants = spec.variants
             row = Adw.ActionRow(
                 title=EVENT_LABELS.get(event, event),
                 subtitle=f'{event} · 合成事件')
@@ -187,12 +145,17 @@ class HapticPage:
                 box.append(dropdown)
             button = Gtk.Button(label='试听')
             button.set_valign(Gtk.Align.CENTER)
-            button.connect('clicked', self._make_fire_handler(event, dropdown))
+            button.connect(
+                'clicked',
+                self._make_fire_handler(event, dropdown, variants))
             box.append(button)
             row.add_suffix(box)
             g3.add(row)
-        for event, variants in LAYER_VARIANTS.items():
-            for variant in variants:
+        for spec in DEFAULT_CATALOG.all_specs():
+            if spec.kind != LAYER_KIND:
+                continue
+            event = spec.name
+            for variant in spec.variants:
                 ident = f'layer-{event}-{variant}'
                 row = Adw.ActionRow(
                     title=f"{LAYER_LABELS.get(event, event)} · {variant}",
@@ -233,13 +196,19 @@ class HapticPage:
     def _set_audition_pan(self, value):
         self._audition_pan = max(-1.0, min(1.0, float(value)))
 
-    def _make_fire_handler(self, event, dropdown):
+    def _make_fire_handler(self, event, dropdown, variants=None):
+        if variants is None:
+            try:
+                variants = DEFAULT_CATALOG.variants(TRANSIENT_KIND, event)
+            except Exception:
+                variants = ('default',)
+        variants = tuple(variants)
+
         def handler(_button):
             variant = 'default'
             if dropdown is not None:
                 try:
                     idx = dropdown.get_selected()
-                    variants = TRANSIENT_VARIANTS.get(event, ('default',))
                     if 0 <= idx < len(variants):
                         variant = variants[idx]
                 except Exception:

@@ -21,15 +21,22 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .event_proto import (
+from .haptic_catalog import (
+    DEFAULT_CATALOG,
+    LAYER_KIND,
+    TRANSIENT_KIND,
+    CatalogError,
     Event,
     Layer,
+)
+from .event_proto import (
     TRANSIENT_VARIANTS,
     LAYER_VARIANTS,
     LEASE_MS,
@@ -148,12 +155,244 @@ class _LayerRecipe:
     corr: float = 0.94  # L/R correlation (slightly decorrelated, stable centre)
 
 
-_GENERIC_RECIPE = _Recipe(
-    dur=0.26,
-    modes=((84.0, 0.85, 0.085), (162.0, 0.52, 0.050), (245.0, 0.30, 0.028)),
-    noise_lo=150.0, noise_hi=290.0, noise_amp=0.55, noise_tau=0.045,
-    attack=0.002, peak=0.65,
-)
+class RecipeCoverageError(ValueError):
+    """Recipe tables do not exactly cover the declared haptic catalog."""
+
+
+_TRANSIENT_RECIPE_FIELDS = frozenset(f.name for f in fields(_Recipe))
+_LAYER_RECIPE_FIELDS = frozenset(f.name for f in fields(_LayerRecipe))
+
+
+def _finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+def _validate_sequence_of_numbers(value, arity, label):
+    if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+        return f'must be a sequence of {label} tuples'
+    for item in value:
+        if (isinstance(item, (str, bytes))
+                or not isinstance(item, (tuple, list))
+                or len(item) != arity):
+            return f'must be a sequence of {label} tuples'
+        if not all(_finite_number(part) for part in item):
+            return f'{label} entries must contain finite numbers'
+    return None
+
+
+def _validate_modes(value):
+    reason = _validate_sequence_of_numbers(value, 3, '(freq, amp, decay)')
+    if reason:
+        return reason
+    for freq, _amp, tau in value:
+        if float(freq) < 0.0:
+            return 'frequencies must be >= 0'
+        if float(tau) <= 0.0:
+            return 'decay constants must be > 0'
+    return None
+
+
+def _validate_mods(value):
+    reason = _validate_sequence_of_numbers(value, 2, '(rate, depth)')
+    if reason:
+        return reason
+    for rate, depth in value:
+        if float(rate) < 0.0:
+            return 'modulation rates must be >= 0'
+        if not 0.0 <= float(depth) <= 1.0:
+            return 'modulation depths must be within [0, 1]'
+    return None
+
+
+def _validate_transient_field(field, value):
+    if field == 'modes':
+        return _validate_modes(value)
+    if not _finite_number(value):
+        return 'must be a finite number'
+    number = float(value)
+    if field in ('dur', 'noise_tau'):
+        if number <= 0.0:
+            return 'must be > 0'
+    elif field in ('noise_lo', 'noise_hi', 'noise_amp', 'attack', 'peak',
+                   'grain_hz'):
+        if number < 0.0:
+            return 'must be >= 0'
+    elif field == 'grain':
+        if not 0.0 <= number <= 1.0:
+            return 'must be within [0, 1]'
+    elif field == 'width':
+        if not 0.0 <= number <= 0.25:
+            return 'must be within [0, 0.25]'
+    else:
+        return 'is not a valid transient recipe field'
+    return None
+
+
+def _validate_layer_field(field, value):
+    if field == 'mods':
+        return _validate_mods(value)
+    if not _finite_number(value):
+        return 'must be a finite number'
+    number = float(value)
+    if field in ('lo', 'hi', 'amp'):
+        if number < 0.0:
+            return 'must be >= 0'
+    elif field == 'corr':
+        if not 0.0 <= number <= 1.0:
+            return 'must be within [0, 1]'
+    else:
+        return 'is not a valid layer recipe field'
+    return None
+
+
+def _validate_base_table(kind, catalog, base, errors):
+    if not isinstance(base, Mapping):
+        errors.append(f'{kind} base recipe table must be a mapping')
+        return
+    try:
+        events = list(catalog.events(kind))
+    except Exception as exc:  # malformed injected catalog
+        errors.append(f'{kind} catalog events unavailable: {exc}')
+        return
+    expected = set(events)
+    for event in events:
+        if event not in base:
+            errors.append(
+                f'{kind} {event}/default: missing base recipe')
+    for event in base:
+        if event not in expected:
+            errors.append(
+                f'{kind} {event}/default: unexpected base recipe')
+
+
+def _validate_override_table(kind, catalog, overrides, allowed_fields,
+                             field_validator, errors):
+    if not isinstance(overrides, Mapping):
+        errors.append(f'{kind} override table must be a mapping')
+        return
+    try:
+        specs = {
+            spec.name: spec
+            for spec in catalog.all_specs()
+            if spec.kind == kind
+        }
+    except Exception as exc:
+        errors.append(f'{kind} catalog specs unavailable: {exc}')
+        return
+    for key, over in overrides.items():
+        if not (isinstance(key, tuple) and len(key) == 2):
+            errors.append(
+                f'{kind} override {key!r}: key must be (event, variant)')
+            continue
+        event, variant = key
+        event_text = event if isinstance(event, str) else repr(event)
+        variant_text = variant if isinstance(variant, str) else repr(variant)
+        spec = specs.get(event)
+        if spec is None:
+            errors.append(
+                f'{kind} {event_text}/{variant_text}: '
+                'override for unknown event')
+            continue
+        if variant == spec.default_variant:
+            errors.append(
+                f'{kind} {event_text}/{variant_text}: '
+                'default variant must use base recipe, not override')
+            continue
+        if variant not in spec.variants:
+            errors.append(
+                f'{kind} {event_text}/{variant_text}: '
+                'override for unknown variant')
+            continue
+        if not isinstance(over, Mapping):
+            errors.append(
+                f'{kind} {event_text}/{variant_text}: '
+                'override must be a mapping')
+            continue
+        for field, value in over.items():
+            if not isinstance(field, str) or field not in allowed_fields:
+                errors.append(
+                    f'{kind} {event_text}/{variant_text}: '
+                    f'unknown recipe field {field!r}')
+                continue
+            reason = field_validator(field, value)
+            if reason:
+                errors.append(
+                    f'{kind} {event_text}/{variant_text}: '
+                    f'field {field!r} {reason}')
+    for spec in specs.values():
+        for variant in spec.variants:
+            if variant == spec.default_variant:
+                continue
+            if (spec.name, variant) not in overrides:
+                errors.append(
+                    f'{kind} {spec.name}/{variant}: '
+                    'missing explicit recipe override')
+
+
+def build_recipe_tables(catalog, transient_base, layer_base,
+                        transient_overrides, layer_overrides):
+    """Validate recipe coverage and build ``(transient, layer)`` tables.
+
+    Coverage is exact: each base table must contain precisely the events of
+    its catalog kind, default variants come from base recipes only, and every
+    non-default catalog variant requires an explicit override key (an empty
+    mapping is allowed).  All validation problems are aggregated into one
+    :class:`RecipeCoverageError` whose message mentions each event/variant.
+    """
+    errors = []
+    _validate_base_table(TRANSIENT_KIND, catalog, transient_base, errors)
+    _validate_base_table(LAYER_KIND, catalog, layer_base, errors)
+    _validate_override_table(
+        TRANSIENT_KIND, catalog, transient_overrides,
+        _TRANSIENT_RECIPE_FIELDS, _validate_transient_field, errors)
+    _validate_override_table(
+        LAYER_KIND, catalog, layer_overrides,
+        _LAYER_RECIPE_FIELDS, _validate_layer_field, errors)
+    if errors:
+        raise RecipeCoverageError('; '.join(errors))
+
+    transient_recipes: Dict[Tuple[str, str], _Recipe] = {}
+    layer_recipes: Dict[Tuple[str, str], _LayerRecipe] = {}
+    merge_errors = []
+    for spec in catalog.all_specs():
+        if spec.kind == TRANSIENT_KIND:
+            base = transient_base[spec.name]
+            for variant in spec.variants:
+                over = (transient_overrides.get((spec.name, variant))
+                        if variant != spec.default_variant else None)
+                if over:
+                    try:
+                        transient_recipes[(spec.name, variant)] = replace(
+                            base, **over)
+                    except Exception as exc:
+                        merge_errors.append(
+                            f'{TRANSIENT_KIND} {spec.name}/{variant}: '
+                            f'cannot apply recipe override: {exc}')
+                    continue
+                transient_recipes[(spec.name, variant)] = base
+        elif spec.kind == LAYER_KIND:
+            base = layer_base[spec.name]
+            for variant in spec.variants:
+                over = (layer_overrides.get((spec.name, variant))
+                        if variant != spec.default_variant else None)
+                if over:
+                    try:
+                        layer_recipes[(spec.name, variant)] = replace(
+                            base, **over)
+                    except Exception as exc:
+                        merge_errors.append(
+                            f'{LAYER_KIND} {spec.name}/{variant}: '
+                            f'cannot apply recipe override: {exc}')
+                    continue
+                layer_recipes[(spec.name, variant)] = base
+    if merge_errors:
+        raise RecipeCoverageError('; '.join(merge_errors))
+    return transient_recipes, layer_recipes
 
 
 # Base recipe per event is the "default" variant.  Variant overrides below
@@ -447,22 +686,6 @@ _TRANSIENT_OVERRIDES: Dict[Tuple[str, str], dict] = {
 }
 
 
-def _build_transient_recipes() -> Dict[Tuple[str, str], _Recipe]:
-    out: Dict[Tuple[str, str], _Recipe] = {}
-    for event, variants in TRANSIENT_VARIANTS.items():
-        base = _TRANSIENT_BASE.get(event, _GENERIC_RECIPE)
-        for variant in variants:
-            over = _TRANSIENT_OVERRIDES.get((event, variant))
-            if over:
-                out[(event, variant)] = replace(base, **over)
-            else:
-                out[(event, variant)] = base
-    return out
-
-
-_TRANSIENT_RECIPES = _build_transient_recipes()
-
-
 _LAYER_BASE: Dict[str, _LayerRecipe] = {
     'ambience.weather': _LayerRecipe(
         lo=55.0, hi=250.0, amp=0.80,
@@ -494,47 +717,73 @@ _LAYER_OVERRIDES: Dict[Tuple[str, str], dict] = {
     ),
 }
 
-
-def _build_layer_recipes() -> Dict[Tuple[str, str], _LayerRecipe]:
-    out: Dict[Tuple[str, str], _LayerRecipe] = {}
-    for event, variants in LAYER_VARIANTS.items():
-        base = _LAYER_BASE.get(event)
-        if base is None:
-            continue
-        for variant in variants:
-            over = _LAYER_OVERRIDES.get((event, variant))
-            out[(event, variant)] = replace(base, **over) if over else base
-    return out
+_TRANSIENT_RECIPES, _LAYER_RECIPES = build_recipe_tables(
+    DEFAULT_CATALOG,
+    _TRANSIENT_BASE,
+    _LAYER_BASE,
+    _TRANSIENT_OVERRIDES,
+    _LAYER_OVERRIDES,
+)
 
 
-_LAYER_RECIPES = _build_layer_recipes()
+def _resolve_recipe(kind, event, variant, catalog, recipes, label):
+    if not isinstance(event, str):
+        return None
+    try:
+        spec = catalog.spec(kind, event)
+    except CatalogError:
+        return None
+    if isinstance(variant, str) and variant in spec.variants:
+        target = variant
+    else:
+        target = spec.default_variant
+    key = (event, target)
+    try:
+        recipe = recipes[key]
+    except (KeyError, TypeError):
+        recipe = None
+    if recipe is None:
+        detail = ''
+        if target != variant:
+            detail = f' (fallback for unknown variant {variant!r})'
+        raise RecipeCoverageError(
+            f'{label} {event}/{target}: missing recipe{detail}')
+    return recipe
+
+
+def resolve_transient_recipe(event, variant, catalog=DEFAULT_CATALOG,
+                             recipes=None) -> Optional[_Recipe]:
+    """Resolve a transient recipe from an injectable catalog/recipe table.
+
+    Unknown events are a no-op (``None``).  Unknown variants fall back to the
+    event's declared default variant; declared variants with no recipe raise
+    :class:`RecipeCoverageError` instead of silently falling back.
+    """
+    if recipes is None:
+        recipes = _TRANSIENT_RECIPES
+    return _resolve_recipe(TRANSIENT_KIND, event, variant, catalog, recipes,
+                           'transient')
+
+
+def resolve_layer_recipe(event, variant, catalog=DEFAULT_CATALOG,
+                         recipes=None) -> Optional[_LayerRecipe]:
+    """Layer counterpart of :func:`resolve_transient_recipe`."""
+    if recipes is None:
+        recipes = _LAYER_RECIPES
+    return _resolve_recipe(LAYER_KIND, event, variant, catalog, recipes,
+                           'layer')
 
 
 def _resolve_transient_recipe(event, variant) -> Optional[_Recipe]:
-    variants = TRANSIENT_VARIANTS.get(event)
-    if variants is None:
-        return None
-    key = (event, variant)
-    recipe = _TRANSIENT_RECIPES.get(key)
-    if recipe is not None:
-        return recipe
-    if (event, 'default') in _TRANSIENT_RECIPES:
-        return _TRANSIENT_RECIPES[(event, 'default')]
-    recipe = _TRANSIENT_RECIPES.get((event, variants[0])) if variants else None
-    return recipe if recipe is not None else _GENERIC_RECIPE
+    # Explicit current-global lookup keeps monkeypatching/tests truthful and
+    # avoids binding default arguments to an earlier dictionary object.
+    return resolve_transient_recipe(
+        event, variant, DEFAULT_CATALOG, _TRANSIENT_RECIPES)
 
 
 def _resolve_layer_recipe(event, variant) -> Optional[_LayerRecipe]:
-    variants = LAYER_VARIANTS.get(event)
-    if variants is None:
-        return None
-    recipe = _LAYER_RECIPES.get((event, variant))
-    if recipe is not None:
-        return recipe
-    recipe = _LAYER_RECIPES.get((event, 'default'))
-    if recipe is not None:
-        return recipe
-    return _LAYER_RECIPES.get((event, variants[0])) if variants else None
+    return resolve_layer_recipe(
+        event, variant, DEFAULT_CATALOG, _LAYER_RECIPES)
 
 
 # ---------------------------------------------------------------------------
@@ -1146,4 +1395,6 @@ class HapticSynth:
 __all__ = [
     'HapticSynth', 'RATE', 'HOP', 'MAX_VOICES', 'MAX_LAYERS', 'MAX_LAYERS_PER_SESSION',
     'Event', 'Layer', 'TRANSIENT_VARIANTS', 'LAYER_VARIANTS',
+    'RecipeCoverageError', 'build_recipe_tables',
+    'resolve_transient_recipe', 'resolve_layer_recipe',
 ]

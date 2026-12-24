@@ -78,6 +78,33 @@ class FakeSwitch:
             self.handlers.append(callback)
 
 
+class FakeDropDown:
+    instances = []
+
+    def __init__(self, strings):
+        self.strings = list(strings)
+        self.selected = 0
+        self.valign = None
+
+    @classmethod
+    def new_from_strings(cls, strings):
+        dropdown = cls(strings)
+        cls.instances.append(dropdown)
+        return dropdown
+
+    def set_valign(self, value):
+        self.valign = value
+
+    def get_selected(self):
+        return self.selected
+
+    def set_selected(self, index):
+        self.selected = int(index)
+
+    def get_strings(self):
+        return list(self.strings)
+
+
 class FakeButton:
     def __init__(self, label=None):
         self.label = label
@@ -263,6 +290,64 @@ class FakeBox:
         self.children.append(widget)
 
 
+class FakeGroup:
+    def __init__(self, title, desc=None):
+        self.title = title
+        self.desc = desc
+        self.children = []
+
+    def add(self, widget):
+        self.children.append(widget)
+
+
+class FakePage:
+    def __init__(self):
+        self.groups = []
+
+    def add(self, group):
+        self.groups.append(group)
+
+
+class FakeWindow:
+    def __init__(self, engine, config):
+        self.engine = engine
+        self.config = config
+        self._page_obj = FakePage()
+        self._switch_registry = {}
+        self._flush_callbacks = []
+        self.apply_calls = 0
+
+    def _page(self):
+        return self._page_obj
+
+    def _group(self, page, title, desc=None):
+        group = FakeGroup(title, desc)
+        page.add(group)
+        return group
+
+    def _apply(self):
+        self.apply_calls += 1
+
+
+class FakeStudioEngine:
+    def __init__(self):
+        self.calls = []
+
+    def studio_event(self, event, variant='default', intensity=1.0, pan=0.0):
+        self.calls.append(('event', event, variant, intensity, pan))
+        return True
+
+    def studio_layer(self, ident, event=None, variant='default',
+                     intensity=1.0, pan=0.0, on=True):
+        self.calls.append(
+            ('layer', ident, event, variant, intensity, pan, bool(on)))
+        return True
+
+    def studio_clear(self):
+        self.calls.append(('clear',))
+        return True
+
+
 class FakeMessageDialogButton:
     def __init__(self, label=None):
         self.label = label
@@ -418,6 +503,7 @@ class FakeGtk:
         self.MessageDialog = dialog_cls
         self.Switch = FakeSwitch
         self.Button = FakeButton
+        self.DropDown = FakeDropDown
         self.Scale = FakeScale
         self.Entry = FakeEntry
         self.Label = FakeLabel
@@ -480,7 +566,8 @@ class FakeGILayer(unittest.TestCase):
     def setUp(self):
         self._saved = {name: sys.modules.get(name)
                        for name in ('gi', 'gi.repository', 'ui.app',
-                                    'ui.tray')}
+                                    'ui.tray', 'ui.haptic_page',
+                                    'ui.haptic_metadata')}
         self.glib = FakeGlib()
         self.gtk = FakeGtk()
         adw = types.SimpleNamespace(
@@ -507,8 +594,10 @@ class FakeGILayer(unittest.TestCase):
         fake_gi = types.ModuleType('gi')
         fake_gi.require_version = lambda *args, **kwargs: None
         fake_gi.repository = fake_repo
-        for name in ('ui.app', 'ui.tray'):
+        for name in ('ui.app', 'ui.tray', 'ui.haptic_page',
+                     'ui.haptic_metadata'):
             sys.modules.pop(name, None)
+        FakeDropDown.instances = []
         sys.modules['gi'] = fake_gi
         sys.modules['gi.repository'] = fake_repo
         import ui.app as app_mod
@@ -1386,6 +1475,232 @@ class RuntimeStatusUiTests(FakeGILayer):
         page._update_live(page._last_snapshot)
         self.assertEqual(page.row_battery.subtitle, '55%')
         self.assertEqual(page.row_conn.subtitle, '已连接 · usb · 包 #2')
+
+class HapticPageBuildTests(FakeGILayer):
+    def _config(self):
+        return FakeConfig(
+            haptics_enabled=True, haptic_preset='default',
+            haptic_intensity=1.0, haptic_low_boost=1.0,
+            haptic_detail_boost=1.0)
+
+    def _build_page(self):
+        import ui.haptic_page as hp
+        engine = FakeStudioEngine()
+        window = FakeWindow(engine, self._config())
+        page = hp.HapticPage(window)
+        return hp, engine, window, page
+
+    @staticmethod
+    def _transient_rows(page):
+        g3 = page.page.groups[2]
+        return g3.children[2:2 + 11]
+
+    @staticmethod
+    def _layer_rows(page):
+        g3 = page.page.groups[2]
+        return g3.children[2 + 11:2 + 11 + 5]
+
+    @staticmethod
+    def _find_row(rows, title):
+        for row in rows:
+            if row.title == title:
+                return row
+        raise AssertionError(f'row not found: {title!r}')
+
+    def test_build_rows_dropdowns_layers_demo_and_reexports(self):
+        hp, engine, window, page = self._build_page()
+        import ui.haptic_metadata as metadata
+        import ds5.event_proto as proto
+        import ds5.haptic_catalog as cat
+
+        self.assertEqual(len(page.page.groups), 4)
+        self.assertEqual(
+            [g.title for g in page.page.groups],
+            ['触觉总开关与状态', '声音触觉体验',
+             '事件试听（合成示意，非真实录音）', '演示序列（合成示意）'])
+        # Re-exports for compatibility.
+        self.assertIs(hp.EVENT_LABELS, metadata.EVENT_LABELS)
+        self.assertIs(hp.LAYER_LABELS, metadata.LAYER_LABELS)
+        self.assertIs(hp.DEMO_SEQUENCES, metadata.DEMO_SEQUENCES)
+        self.assertEqual(hp.TRANSIENT_VARIANTS, proto.TRANSIENT_VARIANTS)
+        self.assertEqual(hp.LAYER_VARIANTS, proto.LAYER_VARIANTS)
+        self.assertEqual(list(hp.TRANSIENT_VARIANTS),
+                         list(cat.DEFAULT_CATALOG.events('transient')))
+        self.assertEqual(list(hp.LAYER_VARIANTS),
+                         list(cat.DEFAULT_CATALOG.events('layer')))
+        self.assertEqual(page._audition_intensity, 0.8)
+        self.assertEqual(page._audition_pan, 0.0)
+
+        transient_events = list(cat.DEFAULT_CATALOG.events('transient'))
+        rows = self._transient_rows(page)
+        self.assertEqual(len(rows), len(transient_events))
+        self.assertEqual([r.title for r in rows],
+                         [metadata.EVENT_LABELS[e] for e in transient_events])
+        for event, row in zip(transient_events, rows):
+            with self.subTest(event=event):
+                self.assertEqual(row.subtitle, f'{event} · 合成事件')
+                self.assertEqual(len(row.suffixes), 1)
+                box = row.suffixes[0]
+                self.assertIsInstance(box, FakeBox)
+                dropdown, button = box.children
+                self.assertIsInstance(dropdown, FakeDropDown)
+                self.assertEqual(
+                    dropdown.get_strings(),
+                    list(cat.DEFAULT_CATALOG.variants('transient', event)))
+                self.assertEqual(dropdown.valign, self.gtk.Align.CENTER)
+                self.assertIsInstance(button, FakeButton)
+                self.assertEqual(button.label, '试听')
+        self.assertEqual(
+            len(FakeDropDown.instances), len(transient_events))
+
+        layer_pairs = [
+            (event, variant)
+            for event in cat.DEFAULT_CATALOG.events('layer')
+            for variant in cat.DEFAULT_CATALOG.variants('layer', event)
+        ]
+        layer_rows = self._layer_rows(page)
+        self.assertEqual(len(layer_rows), len(layer_pairs))
+        self.assertEqual(
+            [r.title for r in layer_rows],
+            [f'{metadata.LAYER_LABELS[e]} · {v}' for e, v in layer_pairs])
+        for (event, variant), row in zip(layer_pairs, layer_rows):
+            with self.subTest(layer=f'{event}/{variant}'):
+                self.assertEqual(row.subtitle, f'{event} · 持续层（合成示意）')
+                self.assertEqual(len(row.suffixes), 1)
+                switch = row.suffixes[0]
+                self.assertIsInstance(switch, FakeSwitch)
+                self.assertFalse(switch.get_active())
+                self.assertIs(row.active_widget, switch)
+        self.assertEqual(
+            list(page._layer_switches),
+            [f'layer-{e}-{v}' for e, v in layer_pairs])
+
+        demo_row = page.page.groups[3].children[0]
+        demo_box = demo_row.suffixes[0]
+        labels = [b.label for b in demo_box.children]
+        self.assertEqual(labels,
+                         [spec['label']
+                          for spec in metadata.DEMO_SEQUENCES.values()]
+                         + ['停止全部'])
+        self.assertTrue(all(isinstance(b, FakeButton)
+                            for b in demo_box.children))
+        self.assertEqual(engine.calls, [])
+
+    def test_missing_labels_fall_back_to_raw_names(self):
+        hp, _engine, _window, _page = self._build_page()
+        with mock.patch.object(hp, 'EVENT_LABELS', {}), \
+                mock.patch.object(hp, 'LAYER_LABELS', {}):
+            _hp2, _engine2, _window2, page2 = self._build_page()
+        transient_titles = [r.title for r in self._transient_rows(page2)]
+        import ds5.haptic_catalog as cat
+        self.assertEqual(transient_titles,
+                         list(cat.DEFAULT_CATALOG.events('transient')))
+        self.assertEqual(
+            self._layer_rows(page2)[0].title,
+            'ambience.weather · wind')
+
+    def test_fire_handler_captures_variants_and_audition_defaults(self):
+        hp, engine, _window, page = self._build_page()
+        rows = self._transient_rows(page)
+        row = self._find_row(rows, hp.EVENT_LABELS['weapon.fire'])
+        dropdown, button = row.suffixes[0].children
+        # Default audition is 0.8/0.0 and default dropdown selection index 0.
+        button.click()
+        self.assertEqual(engine.calls[-1],
+                         ('event', 'weapon.fire', 'pistol', 0.8, 0.0))
+        self.assertEqual(page._last_event, 'weapon.fire/pistol')
+        self.assertEqual(page._event_hits, 1)
+
+        page._set_audition_intensity(0.6)
+        page._set_audition_pan(-0.3)
+        dropdown.set_selected(1)
+        button.click()
+        self.assertEqual(engine.calls[-1],
+                         ('event', 'weapon.fire', 'rifle', 0.6, -0.3))
+        # Handler uses the variants captured at build time, not the legacy
+        # module-level TRANSIENT_VARIANTS table.
+        with mock.patch.object(hp, 'TRANSIENT_VARIANTS',
+                               {'weapon.fire': ('default',)}):
+            dropdown.set_selected(1)
+            button.click()
+        self.assertEqual(engine.calls[-1],
+                         ('event', 'weapon.fire', 'rifle', 0.6, -0.3))
+        dropdown.set_selected(99)
+        button.click()
+        self.assertEqual(engine.calls[-1],
+                         ('event', 'weapon.fire', 'default', 0.6, -0.3))
+        dropdown.set_selected(-1)
+        button.click()
+        self.assertEqual(engine.calls[-1],
+                         ('event', 'weapon.fire', 'default', 0.6, -0.3))
+        # No dropdown (fallback) still fires the default variant.
+        handler = page._make_fire_handler('weapon.fire', None)
+        before = len(engine.calls)
+        handler(None)
+        self.assertEqual(engine.calls[before:],
+                         [('event', 'weapon.fire', 'default', 0.6, -0.3)])
+        # Unknown event in a direct handler falls back to default variant and
+        # the engine reports the failure path.
+        handler = page._make_fire_handler('no.such.event', dropdown)
+        handler(None)
+        self.assertEqual(engine.calls[-1],
+                         ('event', 'no.such.event', 'default', 0.6, -0.3))
+
+    def test_layer_switches_and_demo_buttons(self):
+        hp, engine, _window, page = self._build_page()
+        layer_rows = self._layer_rows(page)
+        rain_row = self._find_row(
+            layer_rows, f"{hp.LAYER_LABELS['ambience.weather']} · rain")
+        switch = rain_row.suffixes[0]
+        switch.set_active(True)
+        ident = 'layer-ambience.weather-rain'
+        self.assertEqual(
+            engine.calls[-1],
+            ('layer', ident, 'ambience.weather', 'rain', 0.5, 0.0, True))
+        self.assertIn(ident, page._active_layers)
+        switch.set_active(False)
+        self.assertEqual(
+            engine.calls[-1],
+            ('layer', ident, None, 'default', 1.0, 0.0, False))
+        self.assertNotIn(ident, page._active_layers)
+
+        # Demo buttons trigger the sequence; time is controlled for determinism.
+        engine.calls.clear()
+        demo_box = page.page.groups[3].children[0].suffixes[0]
+        buttons = {b.label: b for b in demo_box.children}
+        with mock.patch.object(hp.time, 'monotonic', return_value=100.0):
+            buttons['近战对决'].click()
+        self.assertEqual(page._sequence_name, 'melee')
+        self.assertEqual(engine.calls,
+                         [('clear',),
+                          ('event', 'motion.swing', 'blade', 0.7, -0.2)])
+        self.assertEqual(len(page._sequence), 3)
+        with mock.patch.object(hp.time, 'monotonic', return_value=200.0):
+            page._run_sequence_step()
+        self.assertIsNone(page._sequence_name)
+        self.assertEqual(engine.calls[1:], [
+            ('event', 'motion.swing', 'blade', 0.7, -0.2),
+            ('event', 'combat.clash', 'steel', 0.85, 0.0),
+            ('event', 'combat.parry', 'perfect', 0.8, 0.0),
+            ('event', 'combat.hit', 'heavy', 0.9, 0.1),
+        ])
+
+        # The rain demo turns a layer on at offset 0; stop-all clears it.
+        engine.calls.clear()
+        with mock.patch.object(hp.time, 'monotonic', return_value=300.0):
+            buttons['脚步与风雨'].click()
+        self.assertIn('demo-rain', page._active_layers)
+        self.assertIn(
+            ('layer', 'demo-rain', 'ambience.weather', 'rain',
+             0.5, 0.0, True), engine.calls)
+        self.assertEqual(page._sequence_name, 'rain')
+        buttons['停止全部'].click()
+        self.assertEqual(page._active_layers, {})
+        self.assertIsNone(page._sequence_name)
+        self.assertEqual(engine.calls[-1], ('clear',))
+        self.assertTrue(all(not sw.get_active()
+                            for sw in page._layer_switches.values()))
+
 
 class CalibrationWorkflowUiTests(FakeGILayer):
     """Thin UI adapter tests replacing the old white-box calibration test."""

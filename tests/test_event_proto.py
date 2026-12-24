@@ -1,6 +1,7 @@
 import unittest
 
 from ds5 import event_proto as proto
+from ds5 import haptic_catalog as catalog
 from ds5.event_proto import (
     Control, Event, Hello, Layer, Ping, ProtocolError, SessionClosed,
     decode_json_line, encode_json, make_error, make_pong, make_welcome,
@@ -52,6 +53,32 @@ class ConstantsAndRegistryTests(unittest.TestCase):
         self.assertIn('ice', proto.TRANSIENT_VARIANTS['motion.footstep'])
         self.assertIn('taut', proto.LAYER_VARIANTS['motion.bow_draw'])
         self.assertIn('rain', proto.LAYER_VARIANTS['ambience.weather'])
+
+    def test_registries_and_value_types_match_catalog(self):
+        self.assertIs(proto.Event, catalog.Event)
+        self.assertIs(proto.Layer, catalog.Layer)
+        self.assertEqual(proto.MAX_SEQ, (1 << 53) - 1)
+        self.assertEqual(proto.MAX_SEQ, catalog.MAX_SEQ)
+        self.assertEqual(proto.EVENT_INTENSITY_DEFAULT, 0.6)
+        self.assertEqual(proto.LAYER_INTENSITY_DEFAULT, 0.4)
+        self.assertEqual(proto.EVENT_INTENSITY_RANGE, (0.0, 1.0))
+        self.assertEqual(proto.EVENT_PAN_RANGE, (-1.0, 1.0))
+        self.assertEqual(proto.MAX_LAYER_ID_LEN, 32)
+        self.assertEqual(type(proto.TRANSIENT_VARIANTS), dict)
+        self.assertEqual(type(proto.LAYER_VARIANTS), dict)
+        self.assertEqual(list(proto.TRANSIENT_VARIANTS),
+                         list(catalog.DEFAULT_CATALOG.events('transient')))
+        self.assertEqual(list(proto.LAYER_VARIANTS),
+                         list(catalog.DEFAULT_CATALOG.events('layer')))
+        for names, kind in (
+            (proto.TRANSIENT_VARIANTS, 'transient'),
+            (proto.LAYER_VARIANTS, 'layer'),
+        ):
+            for event, variants in names.items():
+                self.assertEqual(
+                    variants,
+                    catalog.DEFAULT_CATALOG.variants(kind, event))
+                self.assertIsInstance(variants, tuple)
 
 
 class DecodeJsonLineTests(unittest.TestCase):
@@ -195,6 +222,48 @@ class EventCommandTests(unittest.TestCase):
                 parse_command({'type': 'event', 'event': 'impact', 'seq': seq})
             self.assertEqual(ctx.exception.code, 'bad_request')
 
+    def test_missing_vs_explicit_none_and_error_order(self):
+        # Omitted optional fields take legacy defaults.
+        self.assertEqual(parse_command({'type': 'event', 'event': 'impact'}),
+                         Event('impact', 'default', 0.6, 0.0, None))
+        cases = (
+            ({'type': 'event', 'event': 'impact', 'variant': None},
+             'unsupported_name', 'unknown event variant'),
+            ({'type': 'event', 'event': 'impact', 'intensity': None},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'pan': None},
+             'bad_request', 'pan must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'seq': None},
+             'bad_request', 'seq must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'intensity': 10 ** 400},
+             'bad_request', 'intensity must be a finite number'),
+        )
+        for payload, code, msg in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command(payload)
+                self.assertEqual((ctx.exception.code, ctx.exception.msg,
+                                  ctx.exception.fatal), (code, msg, False))
+        # Field validation order: event -> variant -> intensity -> pan -> seq.
+        for payload, code, msg in (
+            ({'type': 'event', 'event': 'nope', 'variant': 'bad',
+              'intensity': 'x', 'pan': 'y', 'seq': 'z'},
+             'unsupported_name', 'unknown event'),
+            ({'type': 'event', 'event': 'impact', 'variant': 'bad',
+              'intensity': 'x', 'pan': 'y', 'seq': 'z'},
+             'unsupported_name', 'unknown event variant'),
+            ({'type': 'event', 'event': 'impact', 'intensity': 'x',
+              'pan': 'y', 'seq': 'z'},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'pan': 'y', 'seq': 'z'},
+             'bad_request', 'pan must be a finite number'),
+        ):
+            with self.subTest(order=msg):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command(payload)
+                self.assertEqual((ctx.exception.code, ctx.exception.msg),
+                                 (code, msg))
+
 
 class LayerCommandTests(unittest.TestCase):
     def test_on_defaults(self):
@@ -273,6 +342,48 @@ class LayerCommandTests(unittest.TestCase):
                 parse_command({'type': 'layer', 'id': 'a',
                                'event': 'ambience.weather', field: value})
             self.assertEqual(ctx.exception.code, 'bad_request')
+
+    def test_off_explicit_none_and_error_order(self):
+        # Missing fields on off commands are accepted; explicit None is not.
+        on_false = parse_command({'type': 'layer', 'id': 'a', 'on': False})
+        self.assertEqual(on_false, Layer('a', False, None, 'default', 0.0, 0.0))
+        cases = (
+            ({'type': 'layer', 'id': 'a', 'on': False, 'event': None},
+             'unsupported_name', 'unknown layer event'),
+            ({'type': 'layer', 'id': 'a', 'on': False,
+              'event': 'ambience.weather', 'variant': None},
+             'unsupported_name', 'unknown layer variant'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'variant': None},
+             'unsupported_name', 'unknown layer variant'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'intensity': None},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'pan': None},
+             'bad_request', 'pan must be a finite number'),
+            ({'type': 'layer', 'id': 'a', 'on': False,
+              'event': 'nope', 'variant': 'bad', 'intensity': 'x'},
+             'unsupported_name', 'unknown layer event'),
+        )
+        for payload, code, msg in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command(payload)
+                self.assertEqual((ctx.exception.code, ctx.exception.msg,
+                                  ctx.exception.fatal), (code, msg, False))
+        with self.assertRaises(ProtocolError) as ctx:
+            parse_command({'type': 'layer', 'id': '', 'on': 'bad',
+                           'event': 'nope', 'intensity': 'x'})
+        self.assertEqual((ctx.exception.code, ctx.exception.msg),
+                         ('bad_request', 'invalid layer id'))
+        with self.assertRaises(ProtocolError) as ctx:
+            parse_command({'type': 'layer', 'id': 'a', 'on': 'bad',
+                           'event': 'nope', 'intensity': 'x'})
+        self.assertEqual((ctx.exception.code, ctx.exception.msg),
+                         ('bad_request', 'on must be a boolean'))
+        with self.assertRaises(ProtocolError) as ctx:
+            parse_command({'type': 'layer', 'id': 'a',
+                           'event': 'ambience.weather', 'pan': None})
+        self.assertEqual((ctx.exception.code, ctx.exception.msg),
+                         ('bad_request', 'pan must be a finite number'))
 
 
 class ControlPingAndCommandTests(unittest.TestCase):

@@ -2643,6 +2643,92 @@ class EventProtocolBoundaryTests(unittest.TestCase):
                                    'seq': seq})
                 self.assertEqual(ctx.exception.code, 'bad_request')
 
+    def test_wire_catalog_alignment_missing_vs_explicit_none_and_order(self):
+        from ds5 import haptic_catalog as cat
+        self.assertIs(Event, cat.Event)
+        self.assertIs(Layer, cat.Layer)
+        # Valid wire builders agree with parse_command for the full catalog.
+        for name, variants in TRANSIENT_VARIANTS.items():
+            for variant in variants:
+                with self.subTest(event=name, variant=variant):
+                    self.assertEqual(
+                        cat.build_wire_event(event=name, variant=variant),
+                        parse_command({'type': 'event', 'event': name,
+                                       'variant': variant}))
+        for name in ('ambience.weather', 'motion.bow_draw'):
+            for variant in cat.DEFAULT_CATALOG.variants('layer', name):
+                with self.subTest(layer=name, variant=variant):
+                    self.assertEqual(
+                        cat.build_wire_layer(
+                            'amb', event=name, variant=variant),
+                        parse_command({'type': 'layer', 'id': 'amb',
+                                       'event': name, 'variant': variant}))
+        # Omitted fields use defaults; explicit None is rejected.
+        self.assertEqual(
+            parse_command({'type': 'event', 'event': 'impact'}),
+            cat.build_wire_event(event='impact'))
+        self.assertEqual(
+            parse_command({'type': 'layer', 'id': 'a', 'on': False}),
+            cat.build_wire_layer('a', on=False))
+        cases = (
+            ({'type': 'event', 'event': 'impact', 'variant': None},
+             'unsupported_name', 'unknown event variant'),
+            ({'type': 'event', 'event': 'impact', 'intensity': None},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'pan': None},
+             'bad_request', 'pan must be a finite number'),
+            ({'type': 'event', 'event': 'impact', 'seq': None},
+             'bad_request', 'seq must be an integer in [0, 2**53-1]'),
+            ({'type': 'event', 'event': 'impact', 'intensity': 10 ** 400},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'event': None},
+             'unsupported_name', 'unknown layer event'),
+            ({'type': 'layer', 'id': 'a', 'on': False,
+              'event': 'ambience.weather', 'variant': None},
+             'unsupported_name', 'unknown layer variant'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'variant': None},
+             'unsupported_name', 'unknown layer variant'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'intensity': None},
+             'bad_request', 'intensity must be a finite number'),
+            ({'type': 'layer', 'id': 'a', 'on': False, 'pan': None},
+             'bad_request', 'pan must be a finite number'),
+        )
+        for payload, code, msg in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command(payload)
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.msg,
+                     ctx.exception.fatal), (code, msg, False))
+        # Validation ordering is unchanged across event/layer commands.
+        ordered = (
+            ({'type': 'event', 'event': 'nope', 'intensity': 'x'},
+             'unsupported_name', 'unknown event'),
+            ({'type': 'event', 'event': 'impact', 'variant': 'bad',
+              'intensity': 'x'}, 'unsupported_name',
+             'unknown event variant'),
+            ({'type': 'event', 'event': 'impact', 'intensity': 'x',
+              'pan': 'y'}, 'bad_request',
+             'intensity must be a finite number'),
+            ({'type': 'layer', 'id': '', 'on': 'bad', 'event': 'nope'},
+             'bad_request', 'invalid layer id'),
+            ({'type': 'layer', 'id': 'a', 'on': 'bad', 'event': 'nope'},
+             'bad_request', 'on must be a boolean'),
+            ({'type': 'layer', 'id': 'a', 'on': True, 'event': 'nope',
+              'variant': 'bad', 'intensity': 'x'}, 'unsupported_name',
+             'unknown layer event'),
+            ({'type': 'layer', 'id': 'a', 'on': True,
+              'event': 'ambience.weather', 'variant': 'bad',
+              'intensity': 'x'}, 'unsupported_name',
+             'unknown layer variant'),
+        )
+        for payload, code, msg in ordered:
+            with self.subTest(order=msg):
+                with self.assertRaises(ProtocolError) as ctx:
+                    parse_command(payload)
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.msg), (code, msg))
+
     def test_layer_control_and_ping_boundaries(self):
         layer = parse_command({'type': 'layer', 'id': 'a' * 32,
                                'event': 'ambience.weather'})

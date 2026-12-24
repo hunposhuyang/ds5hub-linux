@@ -22,6 +22,7 @@ if str(_ROOT) not in sys.path:
 
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine, HOP  # noqa: E402
+from ds5.event_proto import Control, Event, Layer  # noqa: E402
 from ds5.event_server import EventInbox  # noqa: E402
 from ds5.haptic_mixer import HapticMixer  # noqa: E402
 from ds5.sample_clock import SampleClock  # noqa: E402
@@ -75,8 +76,158 @@ class EngineStudioTests(unittest.TestCase):
         eng = self._engine()
         self.assertFalse(eng.studio_event('weapon.fire'))
         self.assertFalse(eng.studio_clear())
+        # No inbox returns False before validation/builder coercion, even for
+        # inputs that would otherwise overflow or be rejected.
+        self.assertFalse(eng.studio_event('no.event', 'bad', 10 ** 400))
+        self.assertFalse(eng.studio_event('impact', intensity=10 ** 400))
+        self.assertFalse(eng.studio_layer('', event='nope', on=True))
+        self.assertFalse(eng.studio_layer('x', event='nope', on=False))
         hs = eng.haptic_status()
         self.assertIsNone(hs['mixer'])
+
+    class _RecordingInbox:
+        def __init__(self, exc=None):
+            self.items = []
+            self.exc = exc
+
+        def put(self, session_id, command):
+            if self.exc is not None:
+                raise self.exc
+            self.items.append((session_id, command))
+            return True
+
+    def test_studio_event_full_matrix_session_zero(self):
+        eng = self._engine()
+        inbox = self._RecordingInbox()
+        eng._event_inbox = inbox
+        self.assertTrue(eng.studio_event('weapon.fire'))
+        self.assertEqual(inbox.items[-1],
+                         (0, Event('weapon.fire', 'default', 1.0, 0.0)))
+        cases = (
+            (('impact', 'blunt', True, False),
+             Event('impact', 'blunt', 1.0, 0.0)),
+            (('impact', 'blunt', '0.5', '-0.25'),
+             Event('impact', 'blunt', 0.5, -0.25)),
+            (('impact', 'blunt', 'nan', 'inf'),
+             Event('impact', 'blunt', 1.0, 1.0)),
+            (('impact', 'blunt', '1e400', '-1e400'),
+             Event('impact', 'blunt', 1.0, -1.0)),
+            (('impact', 'blunt', '-1e400', '-1e400'),
+             Event('impact', 'blunt', 0.0, -1.0)),
+            (('impact', 'blunt', float('-inf'), float('-inf')),
+             Event('impact', 'blunt', 0.0, -1.0)),
+            (('impact', None, -5, 5),
+             Event('impact', 'default', 0.0, 1.0)),
+        )
+        for args, expected in cases:
+            with self.subTest(args=args):
+                self.assertTrue(eng.studio_event(*args))
+                self.assertEqual(inbox.items[-1], (0, expected))
+        # Invalid names return False before numeric coercion.
+        before = len(inbox.items)
+        for args, kwargs in (
+            (('no.event',), {}),
+            (('impact', 'bad'), {}),
+            (('impact', 'bad'), {'intensity': 10 ** 400}),
+            (('no.event', 'bad'), {'intensity': 10 ** 400}),
+            (('impact',), {'intensity': None}),
+            (('impact',), {'intensity': 'bad'}),
+            (('impact',), {'pan': None}),
+            (('impact',), {'pan': object()}),
+            ((None,), {}),
+            ((5,), {}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                self.assertFalse(eng.studio_event(*args, **kwargs))
+        self.assertEqual(len(inbox.items), before)
+        # Valid event + float(10**400) OverflowError escapes the engine.
+        with self.assertRaises(OverflowError):
+            eng.studio_event('impact', intensity=10 ** 400)
+        with self.assertRaises(OverflowError):
+            eng.studio_event('impact', pan=10 ** 400)
+        self.assertEqual(len(inbox.items), before)
+
+    def test_studio_layer_full_matrix_session_zero(self):
+        eng = self._engine()
+        inbox = self._RecordingInbox()
+        eng._event_inbox = inbox
+        self.assertTrue(eng.studio_layer(
+            ' rain! ', event='ambience.weather', variant='rain',
+            intensity=True, pan='-inf'))
+        self.assertEqual(inbox.items[-1],
+                         (0, Layer('rain', True, 'ambience.weather', 'rain',
+                                   1.0, -1.0)))
+        self.assertTrue(eng.studio_layer(
+            'a' * 40, event='ambience.weather', variant='rain'))
+        self.assertEqual(inbox.items[-1][1].id, 'a' * 32)
+        self.assertTrue(eng.studio_layer(
+            ' 手柄 / rain! ', event='ambience.weather', variant='rain'))
+        self.assertEqual(inbox.items[-1][1].id, '手柄rain')
+        self.assertTrue(eng.studio_layer(
+            'x', event='ambience.weather', variant=None,
+            intensity='nan', pan='1e400'))
+        self.assertEqual(inbox.items[-1][1],
+                         Layer('x', True, 'ambience.weather', 'default',
+                               1.0, 1.0))
+        # on=False ignores invalid event/variant/numeric fields completely.
+        before = len(inbox.items)
+        self.assertTrue(eng.studio_layer(
+            ' off/id ', event='nope', variant='bad', intensity=10 ** 400,
+            pan=object(), on=False))
+        self.assertEqual(inbox.items[-1],
+                         (0, Layer('offid', False, None, 'default', 0.0, 0.0)))
+        before = len(inbox.items)
+        # Empty sanitized ids and invalid live fields return False.
+        for ident in ('', None, 0, '!!!', 5 * ' '):
+            with self.subTest(ident=ident):
+                self.assertFalse(eng.studio_layer(
+                    ident, event='ambience.weather', on=True))
+                self.assertFalse(eng.studio_layer(
+                    ident, event='nope', on=False))
+        for kwargs in (
+            {'event': 'nope'}, {'event': None}, {'event': 0},
+            {'event': 'ambience.weather', 'variant': 'bad'},
+            {'event': 'ambience.weather', 'intensity': None},
+            {'event': 'ambience.weather', 'intensity': 'bad'},
+            {'event': 'ambience.weather', 'pan': None},
+            {'event': 'ambience.weather', 'pan': object()},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assertFalse(eng.studio_layer('x', on=True, **kwargs))
+        self.assertEqual(len(inbox.items), before)
+        for event, variant in (('nope', 'bad'), ('ambience.weather', 'bad')):
+            with self.subTest(event=event, variant=variant):
+                self.assertFalse(eng.studio_layer(
+                    'x', event=event, variant=variant,
+                    intensity=10 ** 400, on=True))
+        with self.assertRaises(OverflowError):
+            eng.studio_layer('x', event='ambience.weather',
+                             intensity=10 ** 400)
+        with self.assertRaises(OverflowError):
+            eng.studio_layer('x', event='ambience.weather',
+                             pan=10 ** 400)
+        self.assertEqual(len(inbox.items), before)
+
+    def test_studio_inbox_put_exceptions_and_clear(self):
+        eng = self._engine()
+        for exc in (TypeError('put type'), ValueError('put value')):
+            with self.subTest(exc=type(exc).__name__):
+                eng._event_inbox = self._RecordingInbox(exc)
+                self.assertFalse(eng.studio_event('impact'))
+                self.assertFalse(eng.studio_layer(
+                    'x', event='ambience.weather', on=True))
+                self.assertFalse(eng.studio_layer('x', on=False))
+        for exc in (OverflowError('put overflow'), RuntimeError('other')):
+            with self.subTest(exc=type(exc).__name__):
+                eng._event_inbox = self._RecordingInbox(exc)
+                with self.assertRaises(type(exc)):
+                    eng.studio_event('impact')
+                with self.assertRaises(type(exc)):
+                    eng.studio_layer('x', event='ambience.weather', on=True)
+        inbox = self._RecordingInbox()
+        eng._event_inbox = inbox
+        self.assertTrue(eng.studio_clear())
+        self.assertEqual(inbox.items, [(0, Control('clear'))])
 
     def test_debug_snapshot_and_capture_helpers(self):
         eng = self._engine()
