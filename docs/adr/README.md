@@ -34,10 +34,13 @@
 | [0016](0016-event-due-sample-capability-inbox-clock.md) | 事件时间戳、能力协商、inbox 顺序与时钟原点 | Proposed |
 | [0017](0017-audio-capture-policy-pure-pipewire.md) | 低延迟采集策略与纯 PipeWire 监听 | Proposed |
 | [0018](0018-actuator-response-calibration.md) | 执行器响应校准模型与补偿位置 | Proposed |
+| [0019](0019-architecture-mainline-realtime-core-program-intent.md) | v0.5+ 架构主线：实时核心、统一执行计划与结构化意图 | Proposed |
 
-> 说明：0012–0018 保持 `Proposed`（沿用 0001–0011 惯例）；各 ADR 文末实现状态
-> 记录 0.4.0 离线范围与 hardware pending，原验收 checkbox 保持 `[ ]`。状态列
-> 表示设计决策状态，不表示真机验收完成。
+> 说明：0012–0019 保持 `Proposed`（沿用 0001–0011 惯例）；各 ADR 文末实现状态
+> 记录离线范围与 hardware pending，原验收 checkbox 保持 `[ ]`。状态列
+> 表示设计决策状态，不表示真机验收完成。0019 记录 v0.5+ 架构主线（实时基础层/
+> 统一执行层/结构化意图三层与三阶段）、hardware pending 与 issues #14–#24；
+> 它是规划决策，不表示阶段一/二/三已实现。
 
 ## 基线测量
 
@@ -71,3 +74,7 @@
 ## 关联路线图
 
 10 项官方级地基对齐任务见 [../roadmap-issues.md](../roadmap-issues.md)。
+v0.5+ 架构主线（ADR-0019）见
+[../roadmap-v0.5-architecture.md](../roadmap-v0.5-architecture.md)、
+[../prd/v0.5-architecture-mainline.md](../prd/v0.5-architecture-mainline.md)
+与 GitHub issues #14–#24（[#14 总跟踪](https://github.com/hunposhuyang/ds5hub-linux/issues/14)）。

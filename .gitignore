@@ -33,7 +33,10 @@ docs/*
 !docs/agents/**
 !docs/spikes/
 !docs/spikes/**
+!docs/prd/
+!docs/prd/**
 !docs/roadmap-issues.md
+!docs/roadmap-v0.5-architecture.md
 
 # Local tool state and secrets
 .mimosa/
