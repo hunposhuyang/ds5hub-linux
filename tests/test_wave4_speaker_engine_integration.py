@@ -633,6 +633,44 @@ class SpeakerTelemetryAndModeCacheTests(_Wave4SpeakerTestCase):
             snap['cue_drain_ms'], snap['write_ms'] + 1e-9)
         self.assertEqual(float(snap['cue_drain_ms'] > 0.0), 1.0)
 
+    def test_lowercase_bridge_stream_modes_are_normalized(self):
+        eng = self._engine({'connection': 'auto'})
+        bridge = _FakeBridge('haptics')
+        eng._bridge = bridge
+        eng.link = types.SimpleNamespace(
+            battery=None, dev=self._dev(virtual=True),
+            stop=threading.Event())
+        eng._out = _FakeOut()
+        eng.running.set()
+        try:
+            self._tick(eng)
+            self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
+
+            bridge.mode = 'full'
+            self._tick(eng)
+            self.assertEqual(eng._bt_stream_mode, 'FULL')
+
+            bridge.mode = 'idle'
+            self._tick(eng)
+            self.assertEqual(eng._bt_stream_mode, 'IDLE')
+
+            # Whitespace/case normalization still maps valid modes.
+            bridge.mode = '  Full  '
+            self._tick(eng)
+            self.assertEqual(eng._bt_stream_mode, 'FULL')
+            bridge.mode = ' HAPTICS '
+            self._tick(eng)
+            self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
+
+            # Unknown/empty/non-string modes retain the last valid mode
+            # instead of resetting to IDLE or crashing.
+            for raw in ('', '   ', 'unexpected', None, 1):
+                bridge.mode = raw
+                self._tick(eng)
+                self.assertEqual(eng._bt_stream_mode, 'HAPTICS', raw)
+        finally:
+            eng.running.clear()
+
     def test_stream_mode_cache_updates_retains_errors_and_link_none_idle(self):
         eng = self._engine({'connection': 'auto'})
         self.assertEqual(eng._bt_stream_mode, 'FULL')

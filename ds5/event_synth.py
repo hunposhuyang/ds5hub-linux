@@ -59,6 +59,9 @@ _PAN_SMOOTH_S = 0.030
 _TAIL_S = 0.020
 _INTENSITY_EXP = 1.3
 
+_PREWARM_LOCK = threading.Lock()
+_PREWARMED_RATES = set()
+
 
 # ---------------------------------------------------------------------------
 # Deterministic numeric helpers
@@ -817,6 +820,60 @@ def _transient_base(recipe: _Recipe, rate: int):
     return t, modal, win, wsum
 
 
+def prewarm(rate: int = RATE) -> bool:
+    """Eagerly load SciPy and warm the synth's render caches.
+
+    Intended for control/startup threads before the first event reaches the
+    real-time audio thread: the first ``scipy.signal`` import dominates event
+    latency, so paying it here keeps event triggers fast.  Returns ``True``
+    once SciPy is usable and caches for *rate* are warm; missing SciPy or any
+    warm-up error safely returns ``False`` so the lazy fallback path is
+    unaffected.  Repeated calls are idempotent and at most warm each rate once.
+    """
+    if isinstance(rate, bool):
+        return False
+    try:
+        r = int(rate)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if r <= 0:
+        return False
+    with _PREWARM_LOCK:
+        if r in _PREWARMED_RATES:
+            return True
+        try:
+            from scipy import signal
+        except Exception:
+            return False
+        try:
+            # Filter caches: both low-pass orders plus every band-pass pair
+            # used by the default transient and layer recipe tables.
+            lp = _lowpass_sos(r, _LOWPASS_HZ, _TRANSIENT_LOWPASS_ORDER)
+            _lowpass_sos(r, _LOWPASS_HZ, _LAYER_LOWPASS_ORDER)
+            signal.sosfilt(lp, np.zeros(2, dtype=np.float64))
+            warmed_bp = set()
+            for recipe in _TRANSIENT_RECIPES.values():
+                key = (r, recipe.noise_lo, recipe.noise_hi, 4)
+                if key not in warmed_bp:
+                    warmed_bp.add(key)
+                    _bandpass_sos(*key)
+            for recipe in _LAYER_RECIPES.values():
+                key = (r, recipe.lo, recipe.hi, 4)
+                if key not in warmed_bp:
+                    warmed_bp.add(key)
+                    _bandpass_sos(*key)
+            # Seed-independent modal/window tables for every default recipe.
+            warmed_recipes = set()
+            for recipe in _TRANSIENT_RECIPES.values():
+                if recipe not in warmed_recipes:
+                    warmed_recipes.add(recipe)
+                    _transient_base(recipe, r)
+        except Exception:
+            return False
+        _PREWARMED_RATES.add(r)
+        return True
+
+
 def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
                       rate: int) -> Tuple[np.ndarray, np.ndarray]:
     """Render one stereo transient voice (float32, pan applied, peak bounded)."""
@@ -1397,4 +1454,5 @@ __all__ = [
     'Event', 'Layer', 'TRANSIENT_VARIANTS', 'LAYER_VARIANTS',
     'RecipeCoverageError', 'build_recipe_tables',
     'resolve_transient_recipe', 'resolve_layer_recipe',
+    'prewarm',
 ]

@@ -1610,6 +1610,18 @@ class Engine:
         }
         return {key: status[key] for key in _SPEAKER_CUE_STATUS_FIELDS}
 
+    @staticmethod
+    def _normalize_bt_stream_mode(mode):
+        """Map a bridge-reported mode to an internal uppercase mode or None."""
+        if mode is None:
+            return None
+        try:
+            text = str(mode)
+        except Exception:
+            return None
+        normalized = text.strip().upper()
+        return normalized if normalized in _AUDIO_MODES else None
+
     def _refresh_bt_stream_mode(self):
         bridge = self._current_bridge()
         uses_bt = self._uses_bt_bridge_for(None)
@@ -1641,8 +1653,9 @@ class Engine:
             mode = metrics.get('stream_mode')
         if mode is None:
             mode = observation.get('stream_mode')
-        if isinstance(mode, str) and mode in _AUDIO_MODES:
-            self._bt_stream_mode = mode
+        normalized = self._normalize_bt_stream_mode(mode)
+        if normalized is not None:
+            self._bt_stream_mode = normalized
 
     # ---------- device identity / capabilities (ADR-0012) ----------
     def _capabilities_switch_on(self):
@@ -2899,6 +2912,14 @@ class Engine:
         }
 
     # ---------- event server ----------
+    def _prewarm_haptics(self):
+        """Best-effort warm-up of the event synth outside the audio thread."""
+        try:
+            from . import event_synth
+            return bool(event_synth.prewarm())
+        except Exception:
+            return False
+
     def _start_event_server(self):
         if self._event_server is not None:
             return
@@ -3497,6 +3518,7 @@ class Engine:
                 self._sample_clock = SampleClock(48000)
                 self._sync_haptic_bus(force=True)
                 self._capture_default_sink_baseline()
+                self._prewarm_haptics()
                 self._start_event_server()
                 self._run_thread = threading.Thread(
                     target=self._run, daemon=True, name='ds5-engine')
