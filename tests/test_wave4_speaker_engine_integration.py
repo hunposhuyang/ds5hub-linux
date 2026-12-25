@@ -18,6 +18,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from ds5 import engine as engine_mod  # noqa: E402
+from ds5.btstream import (  # noqa: E402
+    BtStreamPipeline,
+    STREAM_MODE_FULL,
+    STREAM_MODE_HAPTICS,
+    STREAM_MODE_IDLE,
+)
 from ds5.config import Config  # noqa: E402
 from ds5.engine import Engine, HOP  # noqa: E402
 from ds5.speaker_sync import (  # noqa: E402
@@ -132,6 +138,49 @@ class _FakeBridge:
             'metrics': metrics,
             'mic': None,
         }
+
+
+class _PipelineBridge:
+    """Bridge double exposing a real BtStreamPipeline's stream_mode."""
+
+    def __init__(self, pipeline):
+        self.pipeline = pipeline
+        self.observe_calls = 0
+
+    def observe(self, include_metrics=True):
+        self.observe_calls += 1
+        metrics = self.pipeline.metrics()
+        return {
+            'running': True,
+            'backend_present': True,
+            'mic_status_available': False,
+            'error': None,
+            'driver_state': None,
+            'driver_error': None,
+            'cleanup_errors': [],
+            'metrics': {'stream_mode': metrics['mode']},
+            'mic': None,
+        }
+
+
+class _NoopReservoir:
+    def feed(self, left, right):
+        return []
+
+    def reset(self):
+        return None
+
+
+class _NoopDownsampler:
+    def feed(self, left, right):
+        return []
+
+    def reset(self):
+        return None
+
+
+def _iso_s16_block(buf):
+    return np.rint(np.clip(buf, -1.0, 1.0) * 32767.0).astype(np.int16)
 
 
 class _Wave4SpeakerTestCase(unittest.TestCase):
@@ -985,6 +1034,573 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
         self.assertEqual(new_lane.status()['queued'], 0)
         self.assertEqual(new_lane.status()['playing'], 1)
         self.assertIsNotNone(new_out.buf)
+        eng.running.clear()
+
+
+class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
+    def _bt_engine(self, mode='IDLE', extra=None):
+        values = {
+            'connection': 'bt',
+            'speaker_cue_enabled': True,
+        }
+        if extra:
+            values.update(extra)
+        eng = self._engine(values)
+        dev = self._dev(virtual=True)
+        eng.link = types.SimpleNamespace(
+            battery=None, dev=dev, stop=threading.Event())
+        eng._bridge = _FakeBridge(mode)
+        eng._refresh_bt_stream_mode()
+        self.assertTrue(eng._audio_generation_state.uses_bt_bridge)
+        self.assertEqual(eng._bt_stream_mode, mode)
+        out = _FakeOut()
+        eng._out = out
+        return eng, out
+
+    @staticmethod
+    def _set_bridge_mode(eng, mode):
+        eng._bridge.mode = mode
+        eng._refresh_bt_stream_mode()
+
+    def test_bt_idle_new_cue_wakes_and_full_continues(self):
+        eng, out = self._bt_engine('IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        self.assertFalse(gen.cue_wake)
+        self.assertFalse(lane.has_work())
+        eng.schedule_speaker_cue(
+            np.full(1440, 0.5, np.float32),
+            np.full(1440, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        self.assertTrue(lane.has_work())
+        self.assertEqual(lane.status()['queued'], 1)
+        self.assertEqual(lane.status()['playing'], 0)
+
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 1]))), 0.2)
+        # Haptic channels are unchanged by the wake path.
+        np.testing.assert_allclose(out.buf[:, 2], 0.2, atol=1e-6)
+        np.testing.assert_allclose(out.buf[:, 3], 0.2, atol=1e-6)
+        self.assertTrue(gen.cue_wake)
+
+        # Bridge observes speaker_active and reports FULL: wake clears,
+        # playback continues through the normal FULL gate.
+        self._set_bridge_mode(eng, 'FULL')
+        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertFalse(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+        self.assertFalse(gen.cue_wake)
+
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        self.assertFalse(lane.has_work())
+        self.assertFalse(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        np.testing.assert_array_equal(
+            out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
+
+    def test_bt_idle_cue_completion_clears_wake_and_can_rearm(self):
+        eng, out = self._bt_engine('IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        eng.schedule_speaker_cue(
+            np.full(100, 0.5, np.float32),
+            np.full(100, -0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        self.assertTrue(lane.has_work())
+
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:100, 0]))), 0.0)
+        np.testing.assert_array_equal(
+            out.buf[100:, 0:2],
+            np.zeros((HOP - 100, 2), dtype=np.float32))
+        self.assertFalse(lane.has_work())
+        self.assertFalse(gen.cue_wake)
+
+        # Empty IDLE block stays paused/silent and does not wake.
+        eng._process_block(self._block(0.4))
+        self.assertFalse(gen.cue_wake)
+        np.testing.assert_array_equal(
+            out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
+
+        # A newly enqueued cue can arm wake again.
+        eng.schedule_speaker_cue(
+            np.full(480, 0.25, np.float32),
+            np.full(480, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.1)
+        self.assertFalse(gen.cue_wake)
+
+    def test_bt_haptics_new_cue_wakes_and_old_cue_still_pauses(self):
+        eng, out = self._bt_engine('HAPTICS', extra={
+            'speaker_sync_enabled': True,
+            'speaker_sync_target': 'haptic',
+            'speaker_cue_delay_ms': 5,
+        })
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        ring = gen.output_stage.delay_ring
+        eng.schedule_speaker_cue(
+            np.full(1440, 0.5, np.float32),
+            np.full(1440, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+        self.assertGreater(ring.status()['depth'], 0)
+        np.testing.assert_allclose(out.buf[:240, 2], 0.0, atol=1e-7)
+        np.testing.assert_allclose(out.buf[240:, 2], 0.2, atol=1e-6)
+        self.assertTrue(gen.cue_wake)
+
+        self._set_bridge_mode(eng, 'FULL')
+        self.assertFalse(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+        self.assertFalse(gen.cue_wake)
+
+        # FULL-active cue switching to HAPTICS still pauses and clears it.
+        self._set_bridge_mode(eng, 'HAPTICS')
+        self.assertFalse(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        np.testing.assert_array_equal(
+            out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
+
+    def test_full_active_cue_pauses_on_haptics_and_idle(self):
+        for mode in ('HAPTICS', 'IDLE'):
+            with self.subTest(mode=mode):
+                eng, out = self._bt_engine('FULL')
+                gen = eng._audio_generation_state
+                lane = gen.cue_lane
+                eng.schedule_speaker_cue(
+                    np.full(4800, 0.5, np.float32),
+                    np.full(4800, 0.5, np.float32))
+                self.assertFalse(gen.cue_wake)
+                eng._process_block(self._block(0.4))
+                self.assertEqual(lane.status()['playing'], 1)
+                self.assertFalse(gen.cue_wake)
+
+                self._set_bridge_mode(eng, mode)
+                self.assertEqual(eng._bt_stream_mode, mode)
+                self.assertFalse(gen.cue_wake)
+                eng._process_block(self._block(0.4))
+                self.assertEqual(lane.status()['playing'], 0)
+                self.assertEqual(lane.status()['queued'], 0)
+                self.assertEqual(lane.status()['total_frames'], 0)
+                self.assertFalse(gen.cue_wake)
+                np.testing.assert_array_equal(
+                    out.buf[:, 0:2],
+                    np.zeros((HOP, 2), dtype=np.float32))
+
+    def test_cue_wake_cleared_by_hold_disabled_and_sink_mute(self):
+        for trigger in ('hold', 'disabled', 'sink_mute'):
+            with self.subTest(trigger=trigger):
+                eng, out = self._bt_engine('IDLE')
+                gen = eng._audio_generation_state
+                lane = gen.cue_lane
+                eng.schedule_speaker_cue(
+                    np.full(4800, 0.5, np.float32),
+                    np.full(4800, 0.5, np.float32))
+                self.assertTrue(gen.cue_wake)
+                eng._process_block(self._block(0.4))
+                self.assertEqual(lane.status()['playing'], 1)
+                self.assertTrue(gen.cue_wake)
+
+                if trigger == 'hold':
+                    eng._calibration_hold = True
+                elif trigger == 'disabled':
+                    eng.config.data['haptics_enabled'] = False
+                else:
+                    eng._sink_mute = True
+                eng._process_block(self._block(0.4))
+                self.assertFalse(gen.cue_wake)
+                self.assertEqual(lane.status()['queued'], 0)
+                self.assertEqual(lane.status()['playing'], 0)
+                self.assertEqual(lane.status()['total_frames'], 0)
+                np.testing.assert_array_equal(
+                    out.buf, np.zeros((HOP, 4), dtype=np.float32))
+
+                if trigger == 'hold':
+                    eng._calibration_hold = False
+                elif trigger == 'disabled':
+                    eng.config.data['haptics_enabled'] = True
+                else:
+                    eng._sink_mute = False
+                eng.schedule_speaker_cue(
+                    np.full(960, 0.25, np.float32),
+                    np.full(960, 0.25, np.float32))
+                self.assertTrue(gen.cue_wake)
+                eng._process_block(self._block(0.4))
+                self.assertGreater(
+                    float(np.max(np.abs(out.buf[:, 0]))), 0.0)
+                self.assertEqual(lane.status()['playing'], 1)
+
+    def test_cue_wake_cleared_by_clear_and_cancel(self):
+        eng, out = self._bt_engine('IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        eng.schedule_speaker_cue(
+            np.full(4800, 0.5, np.float32),
+            np.full(4800, 0.5, np.float32))
+        self.assertTrue(gen.cue_wake)
+        eng.clear_speaker_cues()
+        self.assertFalse(gen.cue_wake)
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        eng._process_block(self._block(0.4))
+        np.testing.assert_array_equal(
+            out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
+        self.assertFalse(gen.cue_wake)
+
+        eng, out = self._bt_engine('IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        tok = eng.schedule_speaker_cue(
+            np.full(4800, 0.5, np.float32),
+            np.full(4800, 0.5, np.float32))
+        self.assertTrue(gen.cue_wake)
+        self.assertTrue(eng.cancel_speaker_cue(tok))
+        eng._process_block(self._block(0.4))
+        self.assertFalse(gen.cue_wake)
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        self.assertEqual(lane.status()['cancelled_queued'], 1)
+        np.testing.assert_array_equal(
+            out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
+        eng._process_block(self._block(0.4))
+        self.assertFalse(gen.cue_wake)
+
+    def _bt_pipeline_engine(self, pipeline):
+        eng = self._engine({
+            'connection': 'bt',
+            'speaker_cue_enabled': True,
+        })
+        dev = self._dev(virtual=True)
+        eng.link = types.SimpleNamespace(
+            battery=None, dev=dev, stop=threading.Event())
+        eng._bridge = _PipelineBridge(pipeline)
+        eng._refresh_bt_stream_mode()
+        self.assertTrue(eng._audio_generation_state.uses_bt_bridge)
+        out = _FakeOut()
+        eng._out = out
+        return eng, out
+
+    def _assert_full_cue_replaced_in_switch_window(self, mode):
+        eng, out = self._bt_engine('FULL')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        old_token = eng.schedule_speaker_cue(
+            np.full(4800, 0.75, np.float32),
+            np.full(4800, -0.75, np.float32))
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertFalse(gen.cue_wake)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.7)
+
+        # Switch mode and enqueue cue B before the next audio block: the
+        # still-untouched FULL cue A must not be resurrected by the new wake.
+        self._set_bridge_mode(eng, mode)
+        self.assertEqual(eng._bt_stream_mode, mode)
+        new_token = eng.schedule_speaker_cue(
+            np.full(4800, 0.25, np.float32),
+            np.full(4800, 0.125, np.float32))
+        self.assertGreater(new_token, old_token)
+        self.assertTrue(gen.cue_wake)
+        self.assertFalse(eng.cancel_speaker_cue(old_token))
+        status = lane.status()
+        self.assertEqual(status['queued'], 1)
+        self.assertEqual(status['playing'], 0)
+        self.assertEqual(status['total_frames'], 4800)
+
+        eng._process_block(self._block(0.4))
+        status = lane.status()
+        self.assertEqual(status['queued'], 0)
+        self.assertEqual(status['playing'], 1)
+        self.assertEqual(status['total_frames'], 4800)
+        self.assertTrue(gen.cue_wake)
+        # Output ch0/1 contain only cue B; old cue A is gone.
+        np.testing.assert_allclose(
+            out.buf[:, 0], 0.25, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(
+            out.buf[:, 1], 0.125, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(
+            out.buf[:, 2], 0.2, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(
+            out.buf[:, 3], 0.2, rtol=0, atol=1e-6)
+
+    def test_full_cue_not_resurrected_during_idle_switch_window(self):
+        self._assert_full_cue_replaced_in_switch_window('IDLE')
+
+    def test_full_cue_not_resurrected_during_haptics_switch_window(self):
+        self._assert_full_cue_replaced_in_switch_window('HAPTICS')
+
+    def test_block_start_mode_snapshot_governs_cue_on_mid_block_change(self):
+        for mode in ('IDLE', 'HAPTICS'):
+            with self.subTest(mode=mode):
+                eng, out = self._bt_engine('FULL')
+                gen = eng._audio_generation_state
+                lane = gen.cue_lane
+                eng.schedule_speaker_cue(
+                    np.full(4800, 0.5, np.float32),
+                    np.full(4800, 0.5, np.float32))
+                original_process = eng._engine.process
+
+                def process_and_retag(left, right):
+                    result = original_process(left, right)
+                    eng._bt_stream_mode = mode
+                    return result
+
+                eng._engine.process = process_and_retag
+                eng._process_block(self._block(0.4))
+                # The block started FULL, so stage and cue both use FULL;
+                # a mid-block mode refresh must not pause-clear the cue.
+                self.assertEqual(lane.status()['playing'], 1)
+                self.assertFalse(gen.cue_wake)
+                self.assertGreater(
+                    float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+
+                # The next block snapshots the new mode and clears the
+                # still-unwoken FULL cue as usual.
+                eng._engine.process = original_process
+                self.assertEqual(eng._bt_stream_mode, mode)
+                eng._process_block(self._block(0.4))
+                self.assertEqual(lane.status()['playing'], 0)
+                self.assertEqual(lane.status()['queued'], 0)
+                self.assertEqual(lane.status()['total_frames'], 0)
+                np.testing.assert_array_equal(
+                    out.buf[:, 0:2],
+                    np.zeros((HOP, 2), dtype=np.float32))
+
+    def test_bt_pipeline_observe_idle_to_full_from_cue_output(self):
+        pipeline = BtStreamPipeline(
+            reservoir=_NoopReservoir(), downsampler=_NoopDownsampler())
+        # Avoid BtStreamPipeline's legacy first-block FULL path: with an
+        # established IDLE state, only cue speaker activity opens FULL.
+        pipeline.restore(
+            activity_started=True, mode=STREAM_MODE_IDLE, generation=1)
+        eng, out = self._bt_pipeline_engine(pipeline)
+        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        eng.schedule_speaker_cue(
+            np.full(1440, 0.5, np.float32),
+            np.full(1440, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+
+        now = 10.0
+        pipeline.observe_parsed_block(
+            _iso_s16_block(out.buf), 1.0, now)
+        metrics = pipeline.metrics()
+        self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
+        self.assertGreater(metrics['speaker_active_until'], now)
+        self.assertGreater(metrics['generation'], 1)
+
+        eng._refresh_bt_stream_mode()
+        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertFalse(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+
+    def test_bt_pipeline_observe_haptics_to_full_from_cue_output(self):
+        pipeline = BtStreamPipeline(
+            reservoir=_NoopReservoir(), downsampler=_NoopDownsampler())
+        pipeline.restore(
+            activity_started=True, mode=STREAM_MODE_HAPTICS, generation=1)
+        eng, out = self._bt_pipeline_engine(pipeline)
+        self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        eng.schedule_speaker_cue(
+            np.full(1440, 0.5, np.float32),
+            np.full(1440, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+
+        now = 20.0
+        pipeline.observe_parsed_block(
+            _iso_s16_block(out.buf), 1.0, now)
+        metrics = pipeline.metrics()
+        self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
+        self.assertGreater(metrics['speaker_active_until'], now)
+        self.assertGreater(metrics['generation'], 1)
+
+        eng._refresh_bt_stream_mode()
+        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertFalse(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+
+    def test_schedule_prepare_runs_outside_audio_io_lock(self):
+        eng, _out = self._bt_engine('IDLE')
+        lane = eng._audio_generation_state.cue_lane
+        original = lane.prepare_enqueue
+        entered = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def blocking_prepare(*args, **kwargs):
+            entered.set()
+            release.wait(2.0)
+            return original(*args, **kwargs)
+
+        def run_schedule():
+            try:
+                result['token'] = eng.schedule_speaker_cue(
+                    np.full(100, 0.5, np.float32),
+                    np.full(100, 0.5, np.float32))
+            except BaseException as exc:  # pragma: no cover
+                result['error'] = exc
+
+        with mock.patch.object(
+                lane, 'prepare_enqueue', side_effect=blocking_prepare):
+            thread = threading.Thread(target=run_schedule)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(1.0))
+                acquired = eng._audio_io_lock.acquire(timeout=0.5)
+                try:
+                    self.assertTrue(acquired)
+                finally:
+                    if acquired:
+                        eng._audio_io_lock.release()
+            finally:
+                release.set()
+                thread.join(2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', result)
+        self.assertEqual(result.get('token'), 1)
+        self.assertEqual(lane.status()['queued'], 1)
+
+    def test_schedule_cue_stale_generation_rejected_without_commit(self):
+        eng, _out = self._bt_engine('IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        original = lane.prepare_enqueue
+
+        def racing_prepare(*args, **kwargs):
+            prepared = original(*args, **kwargs)
+            eng._invalidate_audio_generation(clear_objects=False)
+            return prepared
+
+        with mock.patch.object(
+                lane, 'prepare_enqueue', side_effect=racing_prepare):
+            with self.assertRaises(SpeakerSyncError) as caught:
+                eng.schedule_speaker_cue(
+                    np.full(100, 0.5, np.float32),
+                    np.full(100, 0.5, np.float32))
+        self.assertEqual(
+            caught.exception.code, 'speaker_cue_stale_generation')
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        self.assertFalse(lane.has_work())
+        self.assertFalse(gen.cue_wake)
+
+    def test_bt_idle_wake_keeps_previous_wake_work_when_scheduling_again(self):
+        eng, out = self._bt_engine('IDLE')
+        gen = eng._audio_generation_state
+        lane = gen.cue_lane
+        eng.schedule_speaker_cue(
+            np.full(4800, 0.25, np.float32),
+            np.full(4800, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+
+        eng.schedule_speaker_cue(
+            np.full(4800, 0.25, np.float32),
+            np.full(4800, 0.25, np.float32))
+        self.assertTrue(gen.cue_wake)
+        status = lane.status()
+        self.assertEqual(status['playing'], 1)
+        self.assertEqual(status['queued'], 1)
+        self.assertEqual(status['total_frames'], 9600)
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 2)
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['total_frames'], 9600)
+        # Both authorized wake cues are additive (clipped at 1.0).
+        np.testing.assert_allclose(
+            out.buf[:, 0], 0.5, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(
+            out.buf[:, 1], 0.5, rtol=0, atol=1e-6)
+
+    def test_reopen_and_teardown_clear_cue_wake(self):
+        eng = self._engine({
+            'connection': 'bt',
+            'speaker_cue_enabled': True,
+        })
+        eng.running.set()
+        dev = self._dev(virtual=True)
+        eng.link = types.SimpleNamespace(
+            battery=None, dev=dev, stop=threading.Event())
+        eng._bridge = _FakeBridge('IDLE')
+        eng._refresh_bt_stream_mode()
+        gen1 = eng._audio_generation_state
+        self.assertTrue(gen1.uses_bt_bridge)
+        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        eng.schedule_speaker_cue(
+            np.full(4800, 0.5, np.float32),
+            np.full(4800, 0.5, np.float32))
+        self.assertTrue(gen1.cue_wake)
+
+        out1, _backend = self._open_audio(eng, dev)
+        gen2 = eng._audio_generation_state
+        self.assertIsNot(gen1, gen2)
+        self.assertFalse(gen1.cue_wake)
+        self.assertFalse(gen2.cue_wake)
+        self.assertTrue(gen2.uses_bt_bridge)
+        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(gen1.cue_lane.status()['total_frames'], 0)
+
+        eng._out = out1
+        eng.schedule_speaker_cue(
+            np.full(4800, 0.5, np.float32),
+            np.full(4800, 0.5, np.float32))
+        self.assertTrue(gen2.cue_wake)
+        eng._teardown_pipeline()
+        self.assertFalse(gen2.cue_wake)
+        current = eng._audio_generation_state
+        self.assertFalse(current.cue_wake)
+        self.assertIsNone(current.cue_lane)
+        self.assertEqual(gen2.cue_lane.status()['total_frames'], 0)
         eng.running.clear()
 
 

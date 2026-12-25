@@ -391,6 +391,25 @@ class _Cue:
         self.cancel_fade_pos = 0
 
 
+class PreparedCue:
+    """Validated, copied cue samples ready for an atomic lane commit.
+
+    Built by :meth:`SpeakerCueLane.prepare_enqueue` outside any lane/engine
+    lock so validation, dtype conversion, finite checks and gain scaling
+    never block the audio thread.  :meth:`SpeakerCueLane.enqueue_prepared`
+    performs only bounded capacity bookkeeping under the lane lock.
+    """
+
+    __slots__ = ('left', 'right', 'start_sample', 'delay_frames', 'frames')
+
+    def __init__(self, left, right, start_sample, delay_frames):
+        self.left = left
+        self.right = right
+        self.start_sample = start_sample
+        self.delay_frames = delay_frames
+        self.frames = int(left.shape[0])
+
+
 def _validate_target(value, code='speaker_cue_invalid_target'):
     if not isinstance(value, str) or value not in _VALID_TARGETS:
         raise SpeakerSyncError(code)
@@ -593,9 +612,14 @@ class SpeakerCueLane:
         return value
 
     # -- control plane --------------------------------------------------
-    def enqueue(self, left, right, *, start_sample=None, gain=1.0,
-                delay_frames=0):
-        """Copy/validate a cue and stage it; returns a never-reused token."""
+    def prepare_enqueue(self, left, right, *, start_sample=None, gain=1.0,
+                        delay_frames=0):
+        """Validate/copy/scale a cue without taking the lane lock.
+
+        Returns a :class:`PreparedCue` for :meth:`enqueue_prepared`.  The
+        caller may perform this preparation outside engine/lane locks; only
+        the bounded commit touches lane state.
+        """
         gain_value = self._validate_gain(gain)
         start_value = self._validate_start_sample(start_sample)
         delay_value = self._validate_delay_frames(delay_frames)
@@ -618,6 +642,13 @@ class SpeakerCueLane:
             if not (np.isfinite(lf).all() and np.isfinite(rf).all()):
                 raise SpeakerSyncError('speaker_cue_non_finite')
 
+        return PreparedCue(lf, rf, start_value, delay_value)
+
+    def enqueue_prepared(self, prepared):
+        """Atomically commit a :class:`PreparedCue`; returns a new token."""
+        if not isinstance(prepared, PreparedCue):
+            raise TypeError('prepared must be a PreparedCue')
+        n = prepared.frames
         with self._lock:
             if self._total_frames_count + n > self._total_frames_capacity:
                 raise SpeakerSyncError('speaker_cue_memory_full')
@@ -625,12 +656,21 @@ class SpeakerCueLane:
                 raise SpeakerSyncError('speaker_cue_queue_full')
             token = self._next_token
             self._next_token += 1
-            cue = _Cue(token, lf, rf, start_value, delay_value)
+            cue = _Cue(token, prepared.left, prepared.right,
+                       prepared.start_sample, prepared.delay_frames)
             self._cues[token] = cue
             self._queued_count += 1
             self._total_frames_count += n
             self._pending_commands.append(('enqueue', cue))
             return token
+
+    def enqueue(self, left, right, *, start_sample=None, gain=1.0,
+                delay_frames=0):
+        """Copy/validate a cue and stage it; returns a never-reused token."""
+        return self.enqueue_prepared(
+            self.prepare_enqueue(
+                left, right, start_sample=start_sample, gain=gain,
+                delay_frames=delay_frames))
 
     def cancel(self, token):
         """Non-blocking cancel request; queued/playing semantics per ADR."""
@@ -765,6 +805,16 @@ class SpeakerCueLane:
                 'late_cues': int(self._late_cues),
                 'delay_clamped': bool(self._delay_clamped),
             }
+
+    def has_work(self):
+        """Return True while queued or playing cue work remains.
+
+        Read-only helper for Engine's Bluetooth cue-wake gating; it takes
+        the lane's short state lock and does not change the fixed 12-field
+        status schema.
+        """
+        with self._lock:
+            return bool(self._queued_count > 0 or self._playing_count > 0)
 
     # -- audio thread helpers ------------------------------------------
     def _remove_cue_locked(self, cue):

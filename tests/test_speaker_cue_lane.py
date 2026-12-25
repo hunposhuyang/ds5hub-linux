@@ -342,6 +342,123 @@ class SpeakerCueLaneValidationTests(unittest.TestCase):
                 lane.render_at(0, bad_n)
 
 
+class SpeakerCueLaneWorkStateTests(unittest.TestCase):
+    def test_has_work_tracks_enqueue_playing_finish_clear_and_cancel(self):
+        lane = make_lane()
+        self.assertEqual(tuple(lane.status().keys()), EXPECTED_STATUS_FIELDS)
+        self.assertEqual(len(lane.status()), 12)
+        self.assertFalse(lane.has_work())
+
+        # Queued cue counts as work; finishing it in one block clears it.
+        lane.enqueue(np.ones(10, np.float32), np.ones(10, np.float32))
+        self.assertTrue(lane.has_work())
+        render_copy(lane, 0, 480)
+        self.assertFalse(lane.has_work())
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 0)
+
+        # Playing cue counts until its last frame renders.
+        lane.enqueue(np.ones(4800, np.float32), np.ones(4800, np.float32))
+        self.assertTrue(lane.has_work())
+        render_copy(lane, 480, 480)
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertTrue(lane.has_work())
+        render_copy(lane, 960, 4800)
+        self.assertFalse(lane.has_work())
+        self.assertEqual(lane.status()['total_frames'], 0)
+        self.assertEqual(tuple(lane.status().keys()), EXPECTED_STATUS_FIELDS)
+
+        # clear_now drops both queued and playing work.
+        lane.enqueue(np.ones(4800, np.float32), np.ones(4800, np.float32))
+        render_copy(lane, 6000, 480)
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertTrue(lane.has_work())
+        lane.clear_now()
+        self.assertFalse(lane.has_work())
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['playing'], 0)
+        self.assertEqual(lane.status()['total_frames'], 0)
+        self.assertEqual(len(lane.status()), 12)
+
+        # Cancelling a queued cue keeps work until the cancel drains.
+        tok = lane.enqueue(
+            np.ones(4800, np.float32), np.ones(4800, np.float32),
+            start_sample=10000)
+        self.assertTrue(lane.cancel(tok))
+        self.assertTrue(lane.has_work())
+        render_copy(lane, 10000, 480)
+        self.assertFalse(lane.has_work())
+        status = lane.status()
+        self.assertEqual(status['cancelled_queued'], 1)
+        self.assertEqual(status['queued'], 0)
+        self.assertEqual(tuple(status.keys()), EXPECTED_STATUS_FIELDS)
+
+        # Cancelling a playing cue keeps work until its fade-out completes.
+        tok = lane.enqueue(np.ones(4800, np.float32), np.ones(4800, np.float32))
+        render_copy(lane, 20000, 480)
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertTrue(lane.has_work())
+        self.assertTrue(lane.cancel(tok))
+        self.assertTrue(lane.has_work())
+        render_copy(lane, 20480, DEFAULT_FADE_FRAMES)
+        self.assertFalse(lane.has_work())
+        status = lane.status()
+        self.assertEqual(status['cancelled_playing'], 1)
+        self.assertEqual(status['playing'], 0)
+        self.assertEqual(status['total_frames'], 0)
+        self.assertEqual(tuple(status.keys()), EXPECTED_STATUS_FIELDS)
+
+    def test_prepare_enqueue_has_no_side_effects_until_commit(self):
+        lane = make_lane()
+        prepared = lane.prepare_enqueue(
+            np.full(100, 0.5, np.float32),
+            np.full(100, -0.25, np.float32),
+            gain=2.0, delay_frames=10)
+        status = lane.status()
+        self.assertEqual(status['queued'], 0)
+        self.assertEqual(status['playing'], 0)
+        self.assertEqual(status['total_frames'], 0)
+        self.assertFalse(lane.has_work())
+
+        token = lane.enqueue_prepared(prepared)
+        self.assertEqual(token, 1)
+        self.assertEqual(lane.status()['queued'], 1)
+        self.assertTrue(lane.has_work())
+        out_l, out_r = render_copy(lane, 1000, 50)
+        np.testing.assert_allclose(out_l[:10], 0.0, atol=1e-7)
+        np.testing.assert_allclose(out_l[10:50], 1.0, atol=1e-6)
+        np.testing.assert_allclose(out_r[10:50], -0.5, atol=1e-6)
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertEqual(lane.status()['total_frames'], 100)
+
+        with self.assertRaises(SpeakerSyncError) as ctx:
+            lane.prepare_enqueue(
+                np.array([np.nan], np.float32), np.ones(1, np.float32))
+        self.assertEqual(ctx.exception.code, 'speaker_cue_non_finite')
+        self.assertEqual(lane.status()['queued'], 0)
+        self.assertEqual(lane.status()['total_frames'], 100)
+
+    def test_enqueue_prepared_capacity_rejections_consume_no_token(self):
+        lane = make_lane(
+            max_cue_frames=20, total_frames=20, queue_capacity=10)
+        first = lane.prepare_enqueue(
+            np.ones(10, np.float32), np.ones(10, np.float32))
+        second = lane.prepare_enqueue(
+            np.full(10, 2.0, np.float32), np.full(10, 2.0, np.float32))
+        extra = lane.prepare_enqueue(
+            np.ones(1, np.float32), np.ones(1, np.float32))
+        self.assertEqual(lane.enqueue_prepared(first), 1)
+        self.assertEqual(lane.enqueue_prepared(second), 2)
+        with self.assertRaises(SpeakerSyncError) as ctx:
+            lane.enqueue_prepared(extra)
+        self.assertEqual(ctx.exception.code, 'speaker_cue_memory_full')
+        self.assertEqual(lane.status()['queued'], 2)
+        self.assertEqual(lane.status()['total_frames'], 20)
+        lane.cancel(1)
+        render_copy(lane, 0, 480)
+        self.assertEqual(lane.enqueue_prepared(extra), 3)
+
+
 class SpeakerCueLaneRenderTests(unittest.TestCase):
     def test_default_disabled_returns_zero_without_processing(self):
         lane = SpeakerCueLane()
@@ -845,6 +962,29 @@ class SpeakerCueLanePauseAndConcurrencyTests(unittest.TestCase):
         third = lane.render_at(32, 16)
         np.testing.assert_allclose(held_slice, 0.5, atol=1e-7)
         np.testing.assert_allclose(third[0], 0.5, atol=1e-7)
+
+    def test_prepare_enqueue_does_not_take_lane_state_lock(self):
+        lane = make_lane()
+        lane._lock.acquire()
+        done = threading.Event()
+        result = {}
+
+        def run_prepare():
+            result['prepared'] = lane.prepare_enqueue(
+                np.ones(10, np.float32), np.ones(10, np.float32))
+            done.set()
+
+        thread = threading.Thread(target=run_prepare)
+        thread.start()
+        try:
+            self.assertTrue(done.wait(1.0))
+        finally:
+            lane._lock.release()
+        thread.join(2.0)
+        self.assertFalse(thread.is_alive())
+        token = lane.enqueue_prepared(result['prepared'])
+        self.assertEqual(token, 1)
+        self.assertEqual(lane.status()['queued'], 1)
 
     def test_render_has_no_numpy_buffer_allocation_in_steady_state(self):
         lane = make_lane()

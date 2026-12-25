@@ -158,13 +158,15 @@ class _AudioGeneration:
     """
 
     __slots__ = ('token', 'output_stage', 'cue_lane', 'sync_plan',
-                 'uses_bt_bridge', 'haptic_bus', 'waveform_player',
+                 'uses_bt_bridge', 'cue_wake', 'haptic_bus',
+                 'waveform_player',
                  'waveform_player_attached', 'waveform_library',
                  'waveform_library_error', 'waveform_library_message',
                  'waveform_library_key')
 
     def __init__(self, token, output_stage=None, cue_lane=None,
-                 sync_plan=None, uses_bt_bridge=False, haptic_bus=None,
+                 sync_plan=None, uses_bt_bridge=False, cue_wake=False,
+                 haptic_bus=None,
                  waveform_player=None, waveform_player_attached=False,
                  waveform_library=None, waveform_library_error=None,
                  waveform_library_message=None, waveform_library_key=None):
@@ -173,6 +175,10 @@ class _AudioGeneration:
         self.cue_lane = cue_lane
         self.sync_plan = sync_plan
         self.uses_bt_bridge = bool(uses_bt_bridge)
+        # Set when a new cue is enqueued while a BT bridge stream is not in
+        # FULL; lets the engine keep writing speaker audio long enough for
+        # BtStreamPipeline to observe speaker_active and enter FULL.
+        self.cue_wake = bool(cue_wake)
         self.haptic_bus = haptic_bus
         self.waveform_player = waveform_player
         self.waveform_player_attached = bool(waveform_player_attached)
@@ -1314,6 +1320,7 @@ class Engine:
     def _clear_generation_objects(self, gen):
         if gen is None:
             return
+        gen.cue_wake = False
         lane = getattr(gen, 'cue_lane', None)
         if lane is not None:
             clear_now = getattr(lane, 'clear_now', None)
@@ -1342,6 +1349,8 @@ class Engine:
     def _enqueue_retired_generation_locked(self, gen):
         if gen is None:
             return
+        # A retired generation must never keep a pending BT cue wake.
+        gen.cue_wake = False
         retired = getattr(self, '_retired_audio_generations', None)
         if retired is None:
             retired = []
@@ -1461,6 +1470,8 @@ class Engine:
             with self._audio_io_lock:
                 self._audio_generation += 1
                 old_gen = getattr(self, '_audio_generation_state', None)
+                if old_gen is not None:
+                    old_gen.cue_wake = False
                 self._audio_generation_state = _AudioGeneration(
                     self._audio_generation)
                 self._waveform_player = None
@@ -1491,10 +1502,16 @@ class Engine:
             gen = self._current_generation_locked()
             return gen.cue_lane, gen.sync_plan
 
-    def _ensure_cue_lane(self):
-        lane, plan = self._current_cue_lane()
+    def _current_cue_lane_state(self):
+        """Return ``(generation_token, lane, plan)`` atomically."""
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            return gen.token, gen.cue_lane, gen.sync_plan
+
+    def _ensure_cue_lane_state(self):
+        token, lane, plan = self._current_cue_lane_state()
         if lane is not None:
-            return lane, plan
+            return token, lane, plan
         if not self._config_bool('speaker_cue_enabled', False):
             raise self._speaker_sync_error('speaker_cue_disabled')
         if plan is None:
@@ -1514,6 +1531,11 @@ class Engine:
             if gen.sync_plan is None:
                 gen.sync_plan = plan
             plan = gen.sync_plan
+            token = gen.token
+        return token, lane, plan
+
+    def _ensure_cue_lane(self):
+        _token, lane, plan = self._ensure_cue_lane_state()
         return lane, plan
 
     @staticmethod
@@ -1541,16 +1563,100 @@ class Engine:
         except Exception:
             return min(frames, 9600)
 
+    @staticmethod
+    def _cue_lane_has_work(lane):
+        """Read-only check for queued/playing cue work on *lane*."""
+        if lane is None:
+            return False
+        probe = getattr(lane, 'has_work', None)
+        if callable(probe):
+            try:
+                return bool(probe())
+            except Exception:
+                return False
+        status_fn = getattr(lane, 'status', None)
+        if callable(status_fn):
+            try:
+                status = status_fn()
+            except Exception:
+                return False
+            if isinstance(status, dict):
+                return bool(status.get('queued', 0)
+                            or status.get('playing', 0))
+        return False
+
+    def _arm_cue_wake_locked(self, lane):
+        """Arm BT cue wake after a cue was accepted on a non-FULL stream.
+
+        Caller must hold ``_audio_io_lock``.  Arming only after enqueue means
+        the audio thread can never observe wake without queued work and
+        pause-clear the fresh cue.
+        """
+        gen = self._current_generation_locked()
+        if gen.cue_lane is not lane or not gen.uses_bt_bridge:
+            return False
+        mode = self._normalize_bt_stream_mode(self._bt_stream_mode)
+        if mode == 'FULL':
+            return False
+        gen.cue_wake = True
+        return True
+
+    def _resolve_cue_gate_locked(self, gen, lane, basic_playable,
+                                 uses_bt_bridge, bt_mode='FULL'):
+        """Resolve active/paused cue gating for one block.
+
+        Caller must hold ``_audio_io_lock`` (via ``_write_audio``).  ``bt_mode``
+        is the block-start stream-mode snapshot, so stage and cue decisions
+        for one block can never disagree if control updates the mode mid-block.
+        A cue newly enqueued while a BT bridge stream is IDLE/HAPTICS sets
+        ``cue_wake``; that wake keeps the lane active until the stream enters
+        FULL or the lane has no work left, while a FULL-active cue that never
+        set wake still pauses/clears on FULL->HAPTICS/IDLE.
+        """
+        mode_now = bt_mode if uses_bt_bridge else 'FULL'
+        wake = False
+        if (lane is not None and uses_bt_bridge
+                and mode_now != 'FULL'):
+            has_work = self._cue_lane_has_work(lane)
+            wake = bool(getattr(gen, 'cue_wake', False))
+            if not (basic_playable and has_work):
+                wake = False
+        if not wake and gen is not None:
+            gen.cue_wake = False
+        playable = basic_playable and (mode_now == 'FULL' or wake)
+        return ('active' if playable else 'paused'), wake
+
     def schedule_speaker_cue(self, left, right, *, start_sample=None,
                              gain=1.0):
         """Queue a speaker cue on the current audio generation (control thread)."""
         if not self._config_bool('speaker_cue_enabled', False):
             raise self._speaker_sync_error('speaker_cue_disabled')
-        lane, plan = self._ensure_cue_lane()
+        generation_token, lane, plan = self._ensure_cue_lane_state()
         delay_frames = self._speaker_delay_frames(plan)
-        return lane.enqueue(
+        # Validation/copy/gain scaling stays outside both engine and lane
+        # locks so large cues never block the audio thread.  SpeakerSyncError
+        # propagates directly without holding _audio_io_lock.
+        prepared = lane.prepare_enqueue(
             left, right, start_sample=start_sample, gain=gain,
             delay_frames=delay_frames)
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            if gen.token != generation_token or gen.cue_lane is not lane:
+                raise self._speaker_sync_error(
+                    'speaker_cue_stale_generation')
+            mode = (self._normalize_bt_stream_mode(self._bt_stream_mode)
+                    if gen.uses_bt_bridge else 'FULL')
+            # A FULL-active cue that never woke the stream must not be
+            # resurrected by a new cue scheduled after a FULL->HAPTICS/IDLE
+            # switch but before the next block's pause-clear.  Only clear when
+            # there is no active wake work already authorized on this window.
+            if (gen.uses_bt_bridge and mode != 'FULL'
+                    and not gen.cue_wake
+                    and self._cue_lane_has_work(lane)):
+                lane.clear_now()
+            token = lane.enqueue_prepared(prepared)
+            self._arm_cue_wake_locked(lane)
+            return token
 
     def cancel_speaker_cue(self, token):
         """Cancel a queued/playing cue by token; False when disabled/unknown."""
@@ -1563,9 +1669,12 @@ class Engine:
 
     def clear_speaker_cues(self):
         """Immediately clear all speaker cues on the current generation."""
-        lane, _plan = self._current_cue_lane()
-        if lane is not None:
-            lane.clear_now()
+        with self._audio_io_lock:
+            gen = self._current_generation_locked()
+            lane = gen.cue_lane
+            if lane is not None:
+                lane.clear_now()
+            gen.cue_wake = False
 
     def speaker_cue_status(self):
         """Return the fixed 12-field speaker cue status snapshot."""
@@ -1622,40 +1731,56 @@ class Engine:
         normalized = text.strip().upper()
         return normalized if normalized in _AUDIO_MODES else None
 
+    def _publish_bt_stream_mode_locked(self, mode):
+        """Publish ``_bt_stream_mode`` while holding ``_audio_io_lock``.
+
+        Entering FULL clears any pending BT cue wake on the current
+        generation; other mode transitions leave wake state alone so a cue
+        wake armed in IDLE/HAPTICS remains valid until FULL is observed or
+        the lane drains.
+        """
+        self._bt_stream_mode = mode
+        if mode == 'FULL':
+            self._current_generation_locked().cue_wake = False
+
     def _refresh_bt_stream_mode(self):
         bridge = self._current_bridge()
         uses_bt = self._uses_bt_bridge_for(None)
+        normalized = None
+        observed = False
+        if uses_bt and bridge is not None:
+            try:
+                observation = _observe_public_bridge(
+                    bridge, include_metrics=True)
+            except Exception:
+                observation = None
+            if isinstance(observation, dict):
+                observed = True
+                metrics = observation.get('metrics')
+                mode = None
+                if isinstance(metrics, dict):
+                    mode = metrics.get('stream_mode')
+                if mode is None:
+                    mode = observation.get('stream_mode')
+                normalized = self._normalize_bt_stream_mode(mode)
         try:
             with self._audio_io_lock:
                 gen = self._current_generation_locked()
                 gen.uses_bt_bridge = bool(uses_bt)
+                if not uses_bt:
+                    # Raw BT fallback / physical USB: never inherit bridge
+                    # stream modes (especially IDLE) from configuration alone.
+                    gen.cue_wake = False
+                    self._bt_stream_mode = 'FULL'
+                elif bridge is None:
+                    if self._bt_stream_mode not in _AUDIO_MODES:
+                        self._bt_stream_mode = 'IDLE'
+                elif observed and normalized is not None:
+                    self._bt_stream_mode = normalized
+                    if normalized == 'FULL':
+                        gen.cue_wake = False
         except Exception:
             pass
-        if not uses_bt:
-            # Raw BT fallback / physical USB: never inherit bridge stream
-            # modes (especially IDLE) from configuration alone.
-            self._bt_stream_mode = 'FULL'
-            return
-        if bridge is None:
-            if self._bt_stream_mode not in _AUDIO_MODES:
-                self._bt_stream_mode = 'IDLE'
-            return
-        try:
-            observation = _observe_public_bridge(
-                bridge, include_metrics=True)
-        except Exception:
-            return
-        if not isinstance(observation, dict):
-            return
-        metrics = observation.get('metrics')
-        mode = None
-        if isinstance(metrics, dict):
-            mode = metrics.get('stream_mode')
-        if mode is None:
-            mode = observation.get('stream_mode')
-        normalized = self._normalize_bt_stream_mode(mode)
-        if normalized is not None:
-            self._bt_stream_mode = normalized
 
     # ---------- device identity / capabilities (ADR-0012) ----------
     def _capabilities_switch_on(self):
@@ -3684,7 +3809,8 @@ class Engine:
                 if self._bridge is b:
                     self._bridge = None
                     if not self._has_bt_bridge_for_mode():
-                        self._bt_stream_mode = 'FULL'
+                        with self._audio_io_lock:
+                            self._publish_bt_stream_mode_locked('FULL')
                 self._retain_bridge_for_cleanup_locked(b)
             self.status['bridge'] = 'off'
 
@@ -3923,7 +4049,8 @@ class Engine:
                             or time.monotonic() < self._bridge_retry_at):
                         return
                     self._bridge = b
-                    self._bt_stream_mode = 'IDLE'
+                    with self._audio_io_lock:
+                        self._publish_bt_stream_mode_locked('IDLE')
                 started = b.start()
                 if started and self.running.is_set():
                     with self._bridge_cond:
@@ -4364,7 +4491,9 @@ class Engine:
                     built_stage, built_lane, plan, uses_bt, out,
                     built_bus, built_player, built_attached))
             published = True
-            self._bt_stream_mode = 'IDLE' if uses_bt else 'FULL'
+            with self._audio_io_lock:
+                self._publish_bt_stream_mode_locked(
+                    'IDLE' if uses_bt else 'FULL')
             if not self.running.is_set():
                 raise RuntimeError('engine stopped while opening audio')
             self._sink = getattr(out, 'sink', None)
@@ -4809,9 +4938,11 @@ class Engine:
         finally:
             self._release_process_lock_once(acquired)
         if self._has_bt_bridge_for_mode():
-            self._bt_stream_mode = 'IDLE'
+            with self._audio_io_lock:
+                self._publish_bt_stream_mode_locked('IDLE')
         else:
-            self._bt_stream_mode = 'FULL'
+            with self._audio_io_lock:
+                self._publish_bt_stream_mode_locked('FULL')
         for closer in (tap, out):
             if closer is not None:
                 try:
@@ -5505,6 +5636,11 @@ class Engine:
                     cue_lane = generation.cue_lane
                     sync_plan = generation.sync_plan
                     uses_bt_bridge = bool(generation.uses_bt_bridge)
+                    # Snapshot the stream mode together with the generation so
+                    # stage and cue gating for this whole block agree even if
+                    # a control thread refreshes the bridge mode mid-block.
+                    bt_mode = (self._bt_stream_mode
+                               if uses_bt_bridge else 'FULL')
                     generation_bus = generation.haptic_bus
                 clock_obj = (getattr(self, '_sample_clock', None)
                              if clock is _UNSET else clock)
@@ -5521,10 +5657,6 @@ class Engine:
                 mixer_ms = None
                 block_start = (int(clock_obj.position)
                                if clock_obj is not None else 0)
-                # Only an actual bridge stream has non-FULL stream modes;
-                # raw BT fallback / physical USB always process as FULL.
-                bt_mode = (self._bt_stream_mode
-                           if uses_bt_bridge else 'FULL')
                 if tel_enabled:
                     local = getattr(self, '_audio_local', None)
                     if local is not None:
@@ -5638,17 +5770,16 @@ class Engine:
                     if cue_lane is not None:
                         speaker_on = bool(self.config.get('speaker_enabled'))
                         cue_on = bool(self.config.get('speaker_cue_enabled'))
-                        playable = (
+                        basic_playable = (
                             not hold_disabled
                             and not self._sink_mute
                             and speaker_on
-                            and cue_on
-                            and (not uses_bt_bridge
-                                 or bt_mode == 'FULL'))
-                        cue_mode = 'active' if playable else 'paused'
+                            and cue_on)
                         self._write_audio(
                             wl, wr, token=explicit_token,
-                            start_sample=block_start, cue_mode=cue_mode)
+                            start_sample=block_start,
+                            cue_gate=(basic_playable, uses_bt_bridge,
+                                      bt_mode))
                     else:
                         self._write_audio(wl, wr, token=explicit_token)
                 except BaseException:
@@ -5712,7 +5843,7 @@ class Engine:
             dropped_events=0, inbox_due_rejected=0)
 
     def _write_audio(self, wl, wr, token=None, *, start_sample=None,
-                     cue_mode=None):
+                     cue_mode=None, cue_gate=None):
         local = getattr(self, '_audio_local', None)
         telemetry = getattr(self, '_telemetry', None)
         tel_enabled = bool(
@@ -5747,15 +5878,21 @@ class Engine:
                 if not self._sink_mute:
                     buf[:, 2] = np.clip(wl, -1, 1)
                     buf[:, 3] = np.clip(wr, -1, 1)
-                if cue_mode is not None:
+                if cue_mode is not None or cue_gate is not None:
                     valid_start = (
                         isinstance(start_sample, (int, np.integer))
                         and not isinstance(start_sample, (bool, np.bool_)))
+                    gen = self._current_generation_locked()
+                    lane = gen.cue_lane
+                    wake = False
+                    if cue_gate is not None:
+                        gate_playable, gate_uses_bt, gate_bt_mode = cue_gate
+                        cue_mode, wake = self._resolve_cue_gate_locked(
+                            gen, lane, bool(gate_playable),
+                            bool(gate_uses_bt), gate_bt_mode)
                     if cue_mode == 'active' and not valid_start:
                         raise self._speaker_sync_error(
                             'speaker_cue_invalid_render')
-                    gen = self._current_generation_locked()
-                    lane = gen.cue_lane
                     if cue_mode == 'active':
                         if lane is not None:
                             start_int = int(start_sample)
@@ -5815,6 +5952,9 @@ class Engine:
                                     lane.render_at(paused_start, n)
                                 except Exception:
                                     pass
+                    if wake and lane is not None:
+                        if not self._cue_lane_has_work(lane):
+                            gen.cue_wake = False
                 try:
                     out.write_floats(buf)
                 except Exception as exc:
@@ -5920,7 +6060,8 @@ class Engine:
                     self._shutdown_control_task_scheduler_locked()
             self._clear_device_snapshots()
             if self._has_bt_bridge_for_mode():
-                self._bt_stream_mode = 'IDLE'
+                with self._audio_io_lock:
+                    self._publish_bt_stream_mode_locked('IDLE')
             try:
                 self._reconcile_actuator_compensation()
             except Exception:
@@ -5951,10 +6092,9 @@ class Engine:
         if self.link is link:
             self.link = None
             self._clear_device_snapshots()
-            if self._has_bt_bridge_for_mode():
-                self._bt_stream_mode = 'IDLE'
-            else:
-                self._bt_stream_mode = 'FULL'
+            mode = ('IDLE' if self._has_bt_bridge_for_mode() else 'FULL')
+            with self._audio_io_lock:
+                self._publish_bt_stream_mode_locked(mode)
             try:
                 self._reconcile_actuator_compensation()
             except Exception:
@@ -6117,10 +6257,9 @@ class Engine:
             self._mark_compensation_inactive()
         finally:
             self._release_process_lock_once(acquired)
-        if self._has_bt_bridge_for_mode():
-            self._bt_stream_mode = 'IDLE'
-        else:
-            self._bt_stream_mode = 'FULL'
+        mode = ('IDLE' if self._has_bt_bridge_for_mode() else 'FULL')
+        with self._audio_io_lock:
+            self._publish_bt_stream_mode_locked(mode)
         if reset_needed:
             # Reset shared routing state outside _audio_io_lock; the epoch
             # bump cancels any in-flight observe from overwriting these
@@ -6196,10 +6335,9 @@ class Engine:
                         create=False)
             except Exception:
                 pass
-            if self._has_bt_bridge_for_mode():
-                self._bt_stream_mode = 'IDLE'
-            else:
-                self._bt_stream_mode = 'FULL'
+            mode = ('IDLE' if self._has_bt_bridge_for_mode() else 'FULL')
+            with self._audio_io_lock:
+                self._publish_bt_stream_mode_locked(mode)
             try:
                 self._reconcile_actuator_compensation()
             except Exception:
