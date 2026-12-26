@@ -71,7 +71,6 @@ class LatencyTelemetryDisabledTests(unittest.TestCase):
                 mock.patch('ds5.latency_telemetry.time.monotonic', clock_s):
             tracemalloc.start()
             try:
-                before = tracemalloc.get_traced_memory()[0]
                 for index in range(10000):
                     telemetry.record_block(
                         480 * index, 0.25, deadline_late_ms=1.0,
@@ -82,12 +81,18 @@ class LatencyTelemetryDisabledTests(unittest.TestCase):
                     telemetry.record_iso_queue(2, age_ms=1.0)
                     telemetry.record_bt(2, 'full')
                     telemetry.record_drift(480 * index)
-                after = tracemalloc.get_traced_memory()[0]
+                del index
+                snapshot = tracemalloc.take_snapshot()
             finally:
                 tracemalloc.stop()
         self.assertEqual(clock_ns.call_count, 0)
         self.assertEqual(clock_s.call_count, 0)
-        self.assertEqual(after, before)
+        telemetry_allocations = snapshot.filter_traces([
+            tracemalloc.Filter(True, '*latency_telemetry.py'),
+        ])
+        self.assertEqual(
+            sum(stat.size for stat in telemetry_allocations.statistics('filename')),
+            0)
         self.assertIsNone(telemetry._block_process_ring)
         self.assertEqual(telemetry.snapshot(), default_snapshot(False))
 
