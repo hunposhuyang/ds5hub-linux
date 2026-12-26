@@ -297,13 +297,16 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         tap = _FakeTap(channels=4)
         backend = _LegacyMonitorBackend(channels=4, tap=tap)
         eng._backend = backend
-        self.assertTrue(eng._try_open_monitor(force=True))
+        self.assertTrue(eng._monitor_session.ensure(force=True))
         self.assertEqual(backend.capability_calls, ['monitor'])
         self.assertEqual(backend.calls[0], ('open_monitor', 'ds-sink'))
-        self.assertIs(eng._tap, tap)
+        self.assertIs(eng._monitor_session.tap_snapshot(), tap)
         self.assertIs(tap.telemetry, eng._telemetry)
-        self.assertEqual(eng._tap_channels, 4)
-        self.assertEqual(eng._default_sink, 'builtin-sink')
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.mode, 'legacy')
+        self.assertEqual(snap.channels, 4)
+        self.assertEqual(snap.captured_default, 'builtin-sink')
+        self.assertEqual(snap.target, 'builtin-sink')
         self.assertTrue(eng.status['monitor'])
         self.assertIsNone(eng.status['monitor_error'])
         self.assertEqual(backend.sink_channels_calls, [])
@@ -313,12 +316,12 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         backend.default_sink_value = 'dualsense-sink'
         backend.sinks.append('dualsense-sink')
         backend.channels = 4
-        eng._tap_channels = 2
-        eng._default_sink = 'builtin-sink'
-        eng._monitor_target = 'old'
-        eng._refresh_tap_if_needed()
+        eng._monitor_session.refresh()
         self.assertIn('dualsense-sink', backend.sink_channels_calls)
         self.assertTrue(eng.status['monitor'])
+        self.assertEqual(
+            eng._monitor_session.status().captured_default,
+            'dualsense-sink')
 
     def test_legacy_backend_without_policy_methods_ignores_nonlegacy_config(
             self):
@@ -331,10 +334,10 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         tap = _FakeTap(channels=2)
         backend = _LegacyMonitorBackend(tap=tap)
         eng._backend = backend
-        self.assertTrue(eng._try_open_monitor(force=True))
+        self.assertTrue(eng._monitor_session.ensure(force=True))
         self.assertEqual(backend.capability_calls, ['monitor'])
         self.assertIn(('open_monitor', 'ds-sink'), backend.calls)
-        self.assertIs(eng._tap, tap)
+        self.assertIs(eng._monitor_session.tap_snapshot(), tap)
 
     def test_pure_pipewire_policy_4ch_dualsense_success(self):
         _FakePwMonitorTap.instances = []
@@ -354,7 +357,7 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', return_value=layout) as lay, \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng._try_open_monitor(force=True))
+            self.assertTrue(eng._monitor_session.ensure(force=True))
         self.assertEqual(backend.cap_calls, ['pipewire'])
         self.assertEqual(len(backend.open_calls), 1)
         call = backend.open_calls[0]
@@ -362,7 +365,7 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         self.assertEqual(call['default_sink'], '')
         self.assertEqual(call['sink'], target)
         lay.assert_called_with(target)
-        tap = eng._tap
+        tap = eng._monitor_session.tap_snapshot()
         self.assertIsInstance(tap, _FakePwMonitorTap)
         self.assertEqual(tap.source, target)
         self.assertEqual(tap.channels, 4)
@@ -370,10 +373,11 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         self.assertTrue(tap.pure_pipewire)
         self.assertEqual(tap.capture_mode, 'pipewire')
         self.assertEqual(tap.target, target)
-        self.assertEqual(eng._capture_mode, 'pipewire')
-        self.assertEqual(eng._monitor_target, target)
-        self.assertEqual(eng._default_sink, target)
-        self.assertEqual(eng._tap_channels, 4)
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.mode, 'pipewire')
+        self.assertEqual(snap.target, target)
+        self.assertEqual(snap.captured_default, '')
+        self.assertEqual(snap.channels, 4)
         self.assertTrue(eng.status['monitor'])
         self.assertIsNone(eng.status['monitor_error'])
         self.assertIs(tap.telemetry, eng._telemetry)
@@ -396,15 +400,15 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', return_value=layout), \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng._try_open_monitor(force=True))
-        tap = eng._tap
+            self.assertTrue(eng._monitor_session.ensure(force=True))
+        tap = eng._monitor_session.tap_snapshot()
         self.assertEqual(tap.source, target)
         self.assertEqual(tap.channels, 2)
         self.assertEqual(tap.capture_mode, 'pipewire')
         self.assertEqual(tap.target, target)
-        self.assertEqual(eng._monitor_target, target)
-        self.assertEqual(eng._default_sink, target)
-        self.assertEqual(eng._tap_channels, 2)
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.target, target)
+        self.assertEqual(snap.channels, 2)
 
     def test_pure_pipewire_rejects_dualsense_unknown_or_2ch_layout(self):
         target = 'alsa_output.usb-DualSense-00.analog-stereo'
@@ -430,12 +434,15 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
                                    return_value=layout), \
                         mock.patch('ds5.audio.MonitorTap',
                                    _FakePwMonitorTap):
-                    self.assertFalse(eng._try_open_monitor(force=True))
-                self.assertIsNone(eng._tap)
+                    self.assertFalse(
+                        eng._monitor_session.ensure(force=True))
+                self.assertIsNone(eng._monitor_session.tap_snapshot())
                 self.assertFalse(eng.status['monitor'])
                 self.assertIn('4 声道', eng.status['monitor_error'])
-                self.assertGreater(eng._monitor_retry_at, 0.0)
-                self.assertEqual(eng._tap_channels, 2)
+                snap = eng._monitor_session.status()
+                self.assertGreater(snap.retry_at, 0.0)
+                self.assertEqual(snap.channels, 2)
+                self.assertEqual(snap.target, '')
                 self.assertEqual(_FakePwMonitorTap.instances, [])
 
     def test_pipewire_capture_sink_and_engine_sink_priority(self):
@@ -460,10 +467,10 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', side_effect=layout_for), \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng._try_open_monitor(force=True))
+            self.assertTrue(eng._monitor_session.ensure(force=True))
         self.assertEqual(seen, ['capture-node'])
-        self.assertEqual(eng._monitor_target, 'capture-node')
-        self.assertEqual(eng._default_sink, 'capture-node')
+        self.assertEqual(
+            eng._monitor_session.status().target, 'capture-node')
 
         # Empty capture_sink falls back to Engine._sink, then pw default.
         eng2 = self._engine({'audio_capture_backend': 'pipewire'},
@@ -477,8 +484,9 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', side_effect=layout_for), \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng2._try_open_monitor(force=True))
-        self.assertEqual(eng2._monitor_target, 'engine-sink')
+            self.assertTrue(eng2._monitor_session.ensure(force=True))
+        self.assertEqual(
+            eng2._monitor_session.status().target, 'engine-sink')
 
         eng3 = self._engine({'audio_capture_backend': 'pipewire'},
                             running=True)
@@ -491,8 +499,9 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', side_effect=layout_for), \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng3._try_open_monitor(force=True))
-        self.assertEqual(eng3._monitor_target, 'pw-default')
+            self.assertTrue(eng3._monitor_session.ensure(force=True))
+        self.assertEqual(
+            eng3._monitor_session.status().target, 'pw-default')
 
     def test_refresh_pipewire_does_not_reopen_repeatedly_without_pulse_default(
             self):
@@ -514,13 +523,14 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', return_value=layout), \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng._try_open_monitor(force=True))
+            self.assertTrue(eng._monitor_session.ensure(force=True))
             for _ in range(3):
-                eng._refresh_tap_if_needed()
+                eng._monitor_session.refresh()
         self.assertEqual(len(backend.open_calls), 1)
         self.assertEqual(len(_FakePwMonitorTap.instances), 1)
-        self.assertEqual(eng._monitor_target, target)
-        self.assertEqual(eng._tap_channels, 2)
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.target, target)
+        self.assertEqual(snap.channels, 2)
 
     def test_refresh_pipewire_multichannel_non_dualsense_uses_plan_channels(
             self):
@@ -541,10 +551,11 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         with mock.patch('ds5.audio.pw_default_sink', return_value='pw-default'), \
                 mock.patch('ds5.audio.pw_sink_layout', return_value=layout), \
                 mock.patch('ds5.audio.MonitorTap', _FakePwMonitorTap):
-            self.assertTrue(eng._try_open_monitor(force=True))
-            self.assertEqual(eng._tap_channels, 2)
+            self.assertTrue(eng._monitor_session.ensure(force=True))
+            self.assertEqual(
+                eng._monitor_session.status().channels, 2)
             for _ in range(3):
-                eng._refresh_tap_if_needed()
+                eng._monitor_session.refresh()
         self.assertEqual(len(backend.open_calls), 1)
         self.assertEqual(len(_FakePwMonitorTap.instances), 1)
 
@@ -581,19 +592,20 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
                            return_value=target), \
                 mock.patch('ds5.audio.pw_sink_layout',
                            return_value=layout):
-            self.assertTrue(eng._try_open_monitor(force=True))
+            self.assertTrue(eng._monitor_session.ensure(force=True))
             self.assertEqual(seen_routing[-1],
                              ('auto', 'routing-default'))
-            self.assertEqual(eng._capture_mode, 'pipewire')
-            self.assertEqual(eng._monitor_target, target)
-            self.assertEqual(eng._default_sink, target)
-            self.assertEqual(eng._tap_channels, 2)
+            snap = eng._monitor_session.status()
+            self.assertEqual(snap.mode, 'pipewire')
+            self.assertEqual(snap.target, target)
+            self.assertEqual(snap.channels, 2)
             # Refresh uses the actual saved mode and does not reopen.
             for _ in range(3):
-                eng._refresh_tap_if_needed()
+                eng._monitor_session.refresh()
         self.assertEqual(len(backend.open_calls), 1)
-        self.assertEqual(eng._capture_mode, 'pipewire')
-        self.assertEqual(eng._monitor_target, target)
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.mode, 'pipewire')
+        self.assertEqual(snap.target, target)
 
     def test_pulse_refresh_uses_pulse_plan_not_backend_sink_channels(self):
         _FakePwMonitorTap.instances = []
@@ -619,15 +631,16 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
                     default_sink='routing-default')), \
                 mock.patch('ds5.audio.pulse_sink_channels',
                            return_value=4) as channels_fn:
-            self.assertTrue(eng._try_open_monitor(force=True))
+            self.assertTrue(eng._monitor_session.ensure(force=True))
             self.assertEqual(backend.open_calls[0]['default_sink'],
                              'routing-default')
-            self.assertEqual(eng._capture_mode, 'pulse')
-            self.assertEqual(eng._monitor_target, target)
-            self.assertEqual(eng._tap_channels, 4)
+            snap = eng._monitor_session.status()
+            self.assertEqual(snap.mode, 'pulse')
+            self.assertEqual(snap.target, target)
+            self.assertEqual(snap.channels, 4)
             channels_fn.reset_mock()
             for _ in range(3):
-                eng._refresh_tap_if_needed()
+                eng._monitor_session.refresh()
             self.assertEqual(backend.sink_channels_calls, [])
             self.assertGreaterEqual(channels_fn.call_count, 3)
         self.assertEqual(len(backend.open_calls), 1)
@@ -638,12 +651,13 @@ class MonitorPolicyEngineTests(_Wave3TestCase):
         eng._out = _FakeOut()
         backend = _PolicyBackend(monitor_cap=False, reason='pw unavailable')
         eng._backend = backend
-        self.assertFalse(eng._try_open_monitor(force=True))
+        self.assertFalse(eng._monitor_session.ensure(force=True))
         self.assertEqual(backend.cap_calls, ['pipewire'])
         self.assertFalse(eng.status['monitor'])
         self.assertEqual(eng.status['monitor_error'], 'pw unavailable')
-        self.assertGreater(eng._monitor_retry_at, 0.0)
-        self.assertEqual(eng._tap_channels, 2)
+        snap = eng._monitor_session.status()
+        self.assertGreater(snap.retry_at, 0.0)
+        self.assertEqual(snap.channels, 2)
         self.assertEqual(backend.open_calls, [])
 
 
@@ -835,11 +849,11 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         eng._apply_speaker()
         self.assertEqual(len(raw.sent), 1)
         self.assertEqual(raw.sent[0], fields)
-        self.assertEqual(eng._speaker_sig,
+        self.assertEqual(eng._control_session.speaker_sig,
                          tuple(sorted(fields.items())))
         eng._apply_speaker()
         self.assertEqual(len(raw.sent), 1)
-        self.assertIsNone(eng._usb_control_coordinator)
+        self.assertIsNone(eng._control_session.usb_coordinator)
         self.assertEqual(eng.control_status(), self._default_control())
 
         eng._close_link(raw)
@@ -849,7 +863,7 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         self.assertEqual(raw.sent[1]['left_effect'], off)
         self.assertEqual(raw.closed, 1)
         self.assertIsNone(eng.link)
-        self.assertIsNone(eng._usb_control_coordinator)
+        self.assertIsNone(eng._control_session.usb_coordinator)
 
     def _run_through_link(self, eng, dev, raw, setup):
         recorded = {}
@@ -875,9 +889,9 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         seen = {}
 
         def setup(dev_arg, recorded):
-            coordinator = eng._usb_control_coordinator
+            coordinator = eng._control_session.usb_coordinator
             recorded['coordinator'] = coordinator
-            recorded['claim_before'] = eng._usb_control_claim
+            recorded['claim_before'] = eng._control_session.speaker_claim
             self.assertIsInstance(coordinator,
                                   control_sink.ControlCoordinator)
             self.assertIs(type(coordinator.sink),
@@ -907,8 +921,8 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
             'left_effect' not in f and 'right_effect' not in f
             for f in raw.sent))
         self.assertEqual(coordinator.snapshot()['claims'], [])
-        self.assertIsNone(eng._usb_control_coordinator)
-        self.assertIsNone(eng._usb_control_claim)
+        self.assertIsNone(eng._control_session.usb_coordinator)
+        self.assertIsNone(eng._control_session.speaker_claim)
         self.assertEqual(raw.closed, 1)
         self.assertIsNone(eng.status['control_error'])
 
@@ -951,7 +965,7 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         eng.link = raw
         eng._apply_speaker()
         self.assertEqual(raw.sent, [])
-        self.assertIsNone(eng._speaker_sig)
+        self.assertIsNone(eng._control_session.speaker_sig)
 
     def test_enforce_speaker_write_failure_cleans_claim_without_fallback(self):
         eng = self._engine({'control_arbiter_mode': 'enforce'})
@@ -965,13 +979,13 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         eng._apply_speaker()
         self.assertEqual(raw.sent, [])
         self.assertEqual(len(sink.writes), 0)
-        self.assertIsNone(eng._speaker_claim)
-        self.assertIsNone(eng._speaker_sig)
+        self.assertIsNone(eng._control_session.speaker_claim)
+        self.assertIsNone(eng._control_session.speaker_sig)
         self.assertEqual(coordinator.snapshot()['claims'], [])
         # Next tick retries cleanly and succeeds.
         eng._apply_speaker()
         self.assertEqual(len(sink.writes), 1)
-        self.assertIsNotNone(eng._speaker_sig)
+        self.assertIsNotNone(eng._control_session.speaker_sig)
         self.assertEqual(raw.sent, [])
 
     def test_enforce_close_without_claims_does_not_write_or_trigger_off(self):
@@ -980,12 +994,12 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         eng.link = raw
         sink = control_sink.MemoryControlSink()
         coordinator = control_sink.ControlCoordinator(sink, mode='enforce')
-        eng._usb_control_coordinator = coordinator
+        eng._control_session.install_usb_coordinator(coordinator)
         eng._close_link(raw)
         self.assertEqual(raw.sent, [])
         self.assertEqual(sink.writes, [])
         self.assertEqual(raw.closed, 1)
-        self.assertIsNone(eng._usb_control_coordinator)
+        self.assertIsNone(eng._control_session.usb_coordinator)
         self.assertIsNone(eng.status['control_error'])
 
     def test_enforce_close_release_failure_is_recorded_without_raising(self):
@@ -995,12 +1009,12 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         sink = control_sink.MemoryControlSink(fail_releases=99)
         coordinator = control_sink.ControlCoordinator(sink, mode='enforce')
         claim = coordinator.claim(control_sink.SPEAKER_VOLUME)
-        eng._usb_control_coordinator = coordinator
+        eng._control_session.install_usb_coordinator(coordinator)
         self.assertTrue(claim.fields == frozenset({'speaker_volume'}))
         eng._close_link(raw)
         self.assertEqual(raw.closed, 1)
         self.assertEqual(raw.sent, [])
-        self.assertIsNone(eng._usb_control_coordinator)
+        self.assertIsNone(eng._control_session.usb_coordinator)
         self.assertIn('release failed',
                       eng.status['control_error'] or '')
 
@@ -1062,7 +1076,7 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         wrapper.send_output(**fields)
         self.assertEqual(raw.sent, [fields])
         bridge.note_app_control_write.assert_not_called()
-        observed = eng._usb_observed_app
+        observed = eng._control_session.observed_intent_snapshot()
         self.assertEqual(observed['fields'], sorted([
             'headphone_volume', 'speaker_volume',
             'audio_control', 'audio_control2']))
@@ -1246,7 +1260,7 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
         coordinator = control_sink.ControlCoordinator(sink, mode='enforce')
         claim = coordinator.claim(['speaker_volume'])
         coordinator.write(claim, {'speaker_volume': 9})
-        eng._usb_control_coordinator = coordinator
+        eng._control_session.install_usb_coordinator(coordinator)
         snap = eng.control_status()
         self.assertEqual(snap, coordinator.snapshot())
         self.assertEqual(snap['mode'], 'enforce')
@@ -1258,7 +1272,7 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
                          'enforce')
 
         # Bridge fallback when Engine has no USB coordinator.
-        eng._usb_control_coordinator = None
+        eng._control_session.install_usb_coordinator(None)
 
         class BridgeSnapshot:
             def control_snapshot(self):
@@ -1283,9 +1297,9 @@ class ControlOwnershipEngineTests(_Wave3TestCase):
             def snapshot(self):
                 raise RuntimeError('coordinator snapshot boom')
 
-        eng._usb_control_coordinator = BadCoordinator()
+        eng._control_session.install_usb_coordinator(BadCoordinator())
         self.assertEqual(eng.control_status(), self._default_control())
-        eng._usb_control_coordinator = None
+        eng._control_session.install_usb_coordinator(None)
 
         class BadBridge:
             def control_snapshot(self):
@@ -1302,9 +1316,19 @@ class HapticBusEngineTests(_Wave3TestCase):
     def _block(self, value=0.4):
         return np.full((HOP, 2), value, dtype=np.float32)
 
+    def _install_bus(self, eng, bus):
+        """Inject *bus* through the public config/factory reconciliation path."""
+        eng.config.data['waveform_bus_enabled'] = True
+        with mock.patch('ds5.haptic_bus.HapticBus', return_value=bus):
+            eng.sync_waveform_runtime(force=True)
+        runtime = eng.waveform_runtime
+        self.assertIsNotNone(runtime)
+        self.assertIs(runtime.bus, bus)
+        return runtime
+
     def test_default_disabled_does_not_create_bus_and_output_is_unchanged(self):
         eng = self._engine()
-        self.assertIsNone(eng._haptic_bus)
+        self.assertIsNone(eng.waveform_runtime)
         out = _FakeOut()
         eng._out = out
         with mock.patch('ds5.haptic_bus.HapticBus',
@@ -1315,7 +1339,7 @@ class HapticBusEngineTests(_Wave3TestCase):
             out.buf[:, 2], 0.2, rtol=0, atol=1e-6)
         np.testing.assert_allclose(
             out.buf[:, 3], 0.2, rtol=0, atol=1e-6)
-        self.assertEqual(eng._haptic_bus, None)
+        self.assertIsNone(eng.waveform_runtime)
 
     def test_enabled_bus_render_output_reaches_write_audio(self):
         class FakeBus:
@@ -1346,7 +1370,7 @@ class HapticBusEngineTests(_Wave3TestCase):
 
         eng = self._engine()
         bus = FakeBus()
-        eng._haptic_bus = bus
+        self._install_bus(eng, bus)
         out = _FakeOut()
         eng._out = out
         eng._process_block(self._block(0.8))
@@ -1381,7 +1405,7 @@ class HapticBusEngineTests(_Wave3TestCase):
 
         eng = self._engine()
         bus = FakeBus()
-        eng._haptic_bus = bus
+        self._install_bus(eng, bus)
         eng._out = _FakeOut()
         eng._sample_clock.advance(1234)
         eng._process_block(self._block(0.4))
@@ -1414,7 +1438,7 @@ class HapticBusEngineTests(_Wave3TestCase):
                 source = Source()
                 bus = HapticBus()
                 bus.add_source(source)
-                eng._haptic_bus = bus
+                runtime = self._install_bus(eng, bus)
                 out = _FakeOut()
                 eng._out = out
                 mixer = Mixer()
@@ -1426,7 +1450,7 @@ class HapticBusEngineTests(_Wave3TestCase):
                 eng._process_block(self._block(0.6))
                 self.assertEqual(source.calls, [])
                 self.assertTrue(bus.paused)
-                self.assertTrue(eng._haptic_bus_paused)
+                self.assertTrue(runtime.paused)
                 self.assertEqual(mixer.enabled_values, [False])
                 np.testing.assert_array_equal(
                     out.buf[:, 2:4],
@@ -1438,7 +1462,7 @@ class HapticBusEngineTests(_Wave3TestCase):
                 eng._process_block(self._block(0.6))
                 self.assertEqual(len(source.calls), 1)
                 self.assertFalse(bus.paused)
-                self.assertFalse(eng._haptic_bus_paused)
+                self.assertFalse(runtime.paused)
                 self.assertGreater(
                     float(np.max(np.abs(out.buf[:, 2]))), 0.0)
 
@@ -1456,7 +1480,7 @@ class HapticBusEngineTests(_Wave3TestCase):
         source = Source()
         bus = HapticBus()
         bus.add_source(source)
-        eng._haptic_bus = bus
+        self._install_bus(eng, bus)
         out = _FakeOut()
         eng._out = out
         eng._sink_mute = True
@@ -1517,7 +1541,9 @@ class HapticBusEngineTests(_Wave3TestCase):
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             try:
                 self.assertTrue(eng._open_audio(dev))
-                self.assertIsInstance(eng._haptic_bus, HapticBus)
+                runtime = eng.waveform_runtime
+                self.assertIsNotNone(runtime)
+                self.assertIsInstance(runtime.bus, HapticBus)
             finally:
                 eng.running.clear()
                 try:
@@ -1538,10 +1564,12 @@ class HapticBusEngineTests(_Wave3TestCase):
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             try:
                 self.assertTrue(eng2._open_audio(dev))
-                self.assertIsInstance(eng2._haptic_bus, HapticBus)
+                runtime2 = eng2.waveform_runtime
+                self.assertIsNotNone(runtime2)
+                self.assertIsInstance(runtime2.bus, HapticBus)
                 eng2.config.data['waveform_bus_enabled'] = False
                 self.assertTrue(eng2._open_audio(dev))
-                self.assertIsNone(eng2._haptic_bus)
+                self.assertIsNone(eng2.waveform_runtime)
             finally:
                 eng2.running.clear()
                 try:
@@ -1570,18 +1598,28 @@ class HapticBusEngineTests(_Wave3TestCase):
                 'waveform_bus_enabled': True,
                 'mic_denoise': False,
             })
+            captured = {}
+
+            def capture_runtime():
+                captured['runtime'] = eng.waveform_runtime
+
             with mock.patch.dict(os.environ,
                                  {'XDG_RUNTIME_DIR': tmp}, clear=False), \
-                    mock.patch.object(eng, '_capture_default_sink_baseline'), \
+                    mock.patch.object(eng, '_capture_default_sink_baseline',
+                                      capture_runtime), \
                     mock.patch.object(eng, '_start_event_server'), \
                     mock.patch.object(engine_mod.threading, 'Thread',
                                       FailingThread):
                 self.assertFalse(eng.start())
-                self.assertIsInstance(eng._haptic_bus, HapticBus)
+                runtime = captured.get('runtime')
+                self.assertIsNotNone(runtime)
+                self.assertIsInstance(runtime.bus, HapticBus)
+                # Failed start tears down the retired generation runtime.
+                self.assertTrue(runtime.released)
+                self.assertIsNone(eng.waveform_runtime)
                 eng.config.data['waveform_bus_enabled'] = False
                 self.assertFalse(eng.start())
-                self.assertIsNone(eng._haptic_bus)
-
+                self.assertIsNone(eng.waveform_runtime)
 
 if __name__ == '__main__':
     unittest.main()

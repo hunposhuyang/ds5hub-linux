@@ -296,6 +296,42 @@ class BtStreamPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipeline.restore(mode='bogus')
 
+    def test_explicit_read_only_mode_seam_tracks_transitions(self):
+        pipeline = BtStreamPipeline(
+            reservoir=FakeReservoir(), downsampler=FakeDownsampler())
+        self.assertEqual(pipeline.mode, STREAM_MODE_IDLE)
+        self.assertEqual(pipeline.mode_snapshot(), STREAM_MODE_IDLE)
+
+        before = pipeline.snapshot()
+        self.assertEqual(pipeline.mode_snapshot(), STREAM_MODE_IDLE)
+        self.assertEqual(pipeline.mode, STREAM_MODE_IDLE)
+        self.assertEqual(pipeline.snapshot(), before)
+
+        # First observed block enters FULL (legacy first-block path).
+        pipeline.observe_block(frames(speaker=8000, haptic=4000), 1.0, 1000.0)
+        self.assertEqual(pipeline.mode, STREAM_MODE_FULL)
+        self.assertEqual(pipeline.mode_snapshot(), STREAM_MODE_FULL)
+
+        # Speaker window expires while haptics remain active -> HAPTICS.
+        pipeline.observe_block(frames(haptic=4000), 1.0, 1002.1)
+        self.assertEqual(pipeline.mode_snapshot(), STREAM_MODE_HAPTICS)
+
+        # Silence expires audio activity -> IDLE.
+        pipeline.observe_block(frames(), 1.0, 1002.5)
+        self.assertEqual(pipeline.mode_snapshot(), STREAM_MODE_IDLE)
+
+        # Restore updates the seam without touching queues/counters.
+        pipeline.restore(
+            activity_started=True, mode=STREAM_MODE_FULL, generation=7,
+            opus_pending=[b'o'], haptic_pending=[b'h'])
+        snapshot = pipeline.snapshot()
+        self.assertEqual(pipeline.mode, STREAM_MODE_FULL)
+        self.assertEqual(pipeline.mode_snapshot(), STREAM_MODE_FULL)
+        self.assertEqual(pipeline.snapshot(), snapshot)
+        self.assertEqual(snapshot['generation'], 7)
+        self.assertEqual(snapshot['opus_pending'], [b'o'])
+        self.assertEqual(snapshot['haptic_pending'], [b'h'])
+
     def test_backend_debug_metrics_keeps_legacy_keys_from_pipeline(self):
         clock = FakeClock(1000.0)
         writer = FakeWriter()

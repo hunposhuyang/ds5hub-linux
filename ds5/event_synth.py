@@ -14,8 +14,10 @@ stereo 48 kHz haptic signal tuned to the DualSense grip actuators:
 
 The implementation is intentionally self-contained (NumPy + SciPy only) and
 keeps the per-block cost in the low microseconds-to-milliseconds range by
-pre-rendering transients at trigger time (cached modal/window tables) and
-streaming layers with cached SOS filters.
+pre-rendering transients at trigger time (prepared modal/window tables) and
+streaming layers with prepared SOS filters.  Preparation is explicit through
+:mod:`ds5.synth_preparation`; a synth constructed with a prepared product
+never imports SciPy or builds filter/recipe tables on the audio hot path.
 """
 from __future__ import annotations
 
@@ -23,11 +25,11 @@ import math
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
-from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from . import synth_preparation
 from .haptic_catalog import (
     DEFAULT_CATALOG,
     LAYER_KIND,
@@ -58,9 +60,6 @@ _AMP_SMOOTH_S = 0.030
 _PAN_SMOOTH_S = 0.030
 _TAIL_S = 0.020
 _INTENSITY_EXP = 1.3
-
-_PREWARM_LOCK = threading.Lock()
-_PREWARMED_RATES = set()
 
 
 # ---------------------------------------------------------------------------
@@ -110,22 +109,39 @@ def _smooth_attack(t, attack):
     return 0.5 - 0.5 * np.cos(np.pi * u)
 
 
-@lru_cache(maxsize=64)
-def _bandpass_sos(rate: int, lo: float, hi: float, order: int = 4):
-    from scipy import signal
-    nyq = float(rate) / 2.0
-    lo = max(10.0, min(float(lo), nyq * 0.80))
-    hi = max(lo + 10.0, min(float(hi), nyq * 0.92))
-    return signal.butter(int(order), [lo, hi], btype='bandpass', fs=float(rate),
-                         output='sos')
+def _prepared_for(rate: int, prepared=None):
+    """Return a matching prepared product (lookup only; never builds here)."""
+    requested = int(rate)
+    if prepared is not None:
+        prep_rate = getattr(prepared, 'rate', None)
+        if isinstance(prep_rate, bool) or prep_rate is None:
+            raise ValueError('prepared rate must match synth rate')
+        try:
+            prep_rate_int = int(prep_rate)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError('prepared rate must match synth rate') from None
+        if prep_rate_int != requested:
+            raise ValueError('prepared rate must match synth rate')
+        return prepared
+    prep = synth_preparation.prepare(requested, strict=True)
+    if prep is None:
+        raise RuntimeError(
+            f'haptic synth preparation unavailable for rate {requested}')
+    return prep
 
 
-@lru_cache(maxsize=32)
-def _lowpass_sos(rate: int, hz: float = _LOWPASS_HZ, order: int = _LAYER_LOWPASS_ORDER):
-    from scipy import signal
-    nyq = float(rate) / 2.0
-    hz = max(20.0, min(float(hz), nyq * 0.90))
-    return signal.butter(int(order), hz, btype='low', fs=float(rate), output='sos')
+def _bandpass_sos(rate: int, lo: float, hi: float, order: int = 4,
+                  prepared=None):
+    """Look up a prepared band-pass SOS (no SciPy import or filter build)."""
+    prep = _prepared_for(rate, prepared)
+    return prep.bandpass_sos(lo, hi, order)
+
+
+def _lowpass_sos(rate: int, hz: float = _LOWPASS_HZ,
+                 order: int = _LAYER_LOWPASS_ORDER, prepared=None):
+    """Look up a prepared low-pass SOS (no SciPy import or filter build)."""
+    prep = _prepared_for(rate, prepared)
+    return prep.lowpass_sos(hz, order)
 
 
 # ---------------------------------------------------------------------------
@@ -793,91 +809,34 @@ def _resolve_layer_recipe(event, variant) -> Optional[_LayerRecipe]:
 # Rendering helpers
 
 
-@lru_cache(maxsize=96)
-def _transient_base(recipe: _Recipe, rate: int):
-    """Seed-independent modal waveform and edge window, cached per recipe."""
-    n = max(1, int(round(float(recipe.dur) * rate)))
-    t = np.arange(n, dtype=np.float64) / float(rate)
-    modal = np.zeros(n, dtype=np.float64)
-    for freq, amp, tau in recipe.modes:
-        f = min(max(float(freq), 20.0), rate * 0.45)
-        tau = max(float(tau), 1e-4)
-        modal += float(amp) * np.exp(-t / tau) * np.sin(2.0 * np.pi * f * t)
-    attack = _smooth_attack(t, float(recipe.attack))
-    dur = max(float(recipe.dur), 1.0 / rate)
-    tail = min(_TAIL_S, dur * 0.25)
-    if tail > 0.0:
-        tail_env = _smooth_attack(np.maximum(0.0, dur - t), tail)
-    else:
-        tail_env = np.ones(n, dtype=np.float64)
-    win = attack * tail_env
-    wsum = float(np.sum(win))
-    if wsum <= 1e-12:
-        win = np.ones(n, dtype=np.float64)
-        wsum = float(n)
-    modal.setflags(write=False)
-    win.setflags(write=False)
-    return t, modal, win, wsum
+def _transient_base(recipe: _Recipe, rate: int, prepared=None):
+    """Prepared lookup compatibility shim (modal/window build is in prepare)."""
+    prep = _prepared_for(rate, prepared)
+    return prep.transient_base(recipe)
+
+
+def prepare(rate: int = RATE, **kwargs):
+    """Explicit preparation entry forwarding to :mod:`ds5.synth_preparation`."""
+    return synth_preparation.prepare(rate, **kwargs)
 
 
 def prewarm(rate: int = RATE) -> bool:
-    """Eagerly load SciPy and warm the synth's render caches.
+    """Compatibility thin wrapper around :func:`prepare`.
 
-    Intended for control/startup threads before the first event reaches the
-    real-time audio thread: the first ``scipy.signal`` import dominates event
-    latency, so paying it here keeps event triggers fast.  Returns ``True``
-    once SciPy is usable and caches for *rate* are warm; missing SciPy or any
-    warm-up error safely returns ``False`` so the lazy fallback path is
-    unaffected.  Repeated calls are idempotent and at most warm each rate once.
+    Returns ``True`` when a reusable prepared product is available for
+    *rate*; invalid rates or missing/failed SciPy preparation safely return
+    ``False``.  No module-global warm-rate table is kept: reuse comes from
+    the immutable prepared product cache in :mod:`ds5.synth_preparation`.
     """
-    if isinstance(rate, bool):
-        return False
-    try:
-        r = int(rate)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if r <= 0:
-        return False
-    with _PREWARM_LOCK:
-        if r in _PREWARMED_RATES:
-            return True
-        try:
-            from scipy import signal
-        except Exception:
-            return False
-        try:
-            # Filter caches: both low-pass orders plus every band-pass pair
-            # used by the default transient and layer recipe tables.
-            lp = _lowpass_sos(r, _LOWPASS_HZ, _TRANSIENT_LOWPASS_ORDER)
-            _lowpass_sos(r, _LOWPASS_HZ, _LAYER_LOWPASS_ORDER)
-            signal.sosfilt(lp, np.zeros(2, dtype=np.float64))
-            warmed_bp = set()
-            for recipe in _TRANSIENT_RECIPES.values():
-                key = (r, recipe.noise_lo, recipe.noise_hi, 4)
-                if key not in warmed_bp:
-                    warmed_bp.add(key)
-                    _bandpass_sos(*key)
-            for recipe in _LAYER_RECIPES.values():
-                key = (r, recipe.lo, recipe.hi, 4)
-                if key not in warmed_bp:
-                    warmed_bp.add(key)
-                    _bandpass_sos(*key)
-            # Seed-independent modal/window tables for every default recipe.
-            warmed_recipes = set()
-            for recipe in _TRANSIENT_RECIPES.values():
-                if recipe not in warmed_recipes:
-                    warmed_recipes.add(recipe)
-                    _transient_base(recipe, r)
-        except Exception:
-            return False
-        _PREWARMED_RATES.add(r)
-        return True
+    return prepare(rate) is not None
 
 
 def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
-                      rate: int) -> Tuple[np.ndarray, np.ndarray]:
+                      rate: int, prepared=None) -> Tuple[np.ndarray, np.ndarray]:
     """Render one stereo transient voice (float32, pan applied, peak bounded)."""
-    t, modal, win, wsum = _transient_base(recipe, int(rate))
+    rate = int(rate)
+    prep = _prepared_for(rate, prepared)
+    t, modal, win, wsum = prep.transient_base(recipe)
     n = t.shape[0]
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
 
@@ -891,9 +850,9 @@ def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
     stack = np.empty((2, n), dtype=np.float64)
     stack[0] = common * a + private * b
     stack[1] = common * a - private * b
-    bp = _bandpass_sos(int(rate), recipe.noise_lo, recipe.noise_hi, 4)
-    from scipy import signal
-    noise = signal.sosfilt(bp, stack, axis=1)
+    bp = _bandpass_sos(rate, recipe.noise_lo, recipe.noise_hi, 4,
+                       prepared=prep)
+    noise = prep.sosfilt(bp, stack, axis=1)
 
     noise_env = np.exp(-t / max(float(recipe.noise_tau), 1e-4))
     if recipe.grain > 0.0 and recipe.grain_hz > 0.0:
@@ -907,9 +866,9 @@ def _render_transient(recipe: _Recipe, intensity: float, pan: float, seed: int,
     both[1] = modal + noise[1] * noise_scale
 
     # Final band limit, comfortably below the audible range.
-    lp = _lowpass_sos(int(rate), _LOWPASS_HZ, _TRANSIENT_LOWPASS_ORDER)
-    from scipy import signal
-    out = signal.sosfilt(lp, both, axis=1)
+    lp = _lowpass_sos(rate, _LOWPASS_HZ, _TRANSIENT_LOWPASS_ORDER,
+                      prepared=prep)
+    out = prep.sosfilt(lp, both, axis=1)
 
     # Windowed DC removal: exact zero mean and zero endpoints.
     left = out[0]
@@ -959,10 +918,11 @@ class _Voice:
         self.wl: Optional[np.ndarray] = None
         self.wr: Optional[np.ndarray] = None
 
-    def ensure_rendered(self, rate):
+    def ensure_rendered(self, rate, prepared=None):
         if self.wl is None or self.wr is None:
             self.wl, self.wr = _render_transient(self.recipe, self.intensity,
-                                                 self.pan, self.seed, rate)
+                                                 self.pan, self.seed, rate,
+                                                 prepared=prepared)
 
 
 class _LayerState:
@@ -974,7 +934,7 @@ class _LayerState:
     )
 
     def __init__(self, key, session_id, ident, event, variant, recipe,
-                 intensity, pan, seed, expire_at, rate):
+                 intensity, pan, seed, expire_at, rate, prepared=None):
         self.key = key
         self.session_id = int(session_id)
         self.ident = ident
@@ -993,19 +953,24 @@ class _LayerState:
         self.age = 0
         self.phase_seed = ((int(seed) * 40503) & 0xFFFF) / 65536.0 * 2.0 * math.pi
         self.rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
-        self.sos_bp = _bandpass_sos(int(rate), recipe.lo, recipe.hi, 4)
-        self.sos_lp = _lowpass_sos(int(rate), _LOWPASS_HZ, _LAYER_LOWPASS_ORDER)
+        prep = _prepared_for(int(rate), prepared)
+        self.sos_bp = _bandpass_sos(int(rate), recipe.lo, recipe.hi, 4,
+                                    prepared=prep)
+        self.sos_lp = _lowpass_sos(int(rate), _LOWPASS_HZ, _LAYER_LOWPASS_ORDER,
+                                   prepared=prep)
         self.zi_bp_l = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
         self.zi_bp_r = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
         self.zi_lp_l = np.zeros((self.sos_lp.shape[0], 2), dtype=np.float64)
         self.zi_lp_r = np.zeros((self.sos_lp.shape[0], 2), dtype=np.float64)
 
-    def set_recipe(self, recipe, rate):
+    def set_recipe(self, recipe, rate, prepared=None):
         changed = (recipe != self.recipe)
         self.recipe = recipe
         self.target_amp = float(recipe.amp) * _intensity_gain(self.intensity)
         if changed:
-            self.sos_bp = _bandpass_sos(int(rate), recipe.lo, recipe.hi, 4)
+            prep = _prepared_for(int(rate), prepared)
+            self.sos_bp = _bandpass_sos(int(rate), recipe.lo, recipe.hi, 4,
+                                        prepared=prep)
             self.zi_bp_l = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
             self.zi_bp_r = np.zeros((self.sos_bp.shape[0], 2), dtype=np.float64)
 
@@ -1017,14 +982,26 @@ class _LayerState:
 class HapticSynth:
     """Deterministic stereo haptic event/layer synthesizer."""
 
-    def __init__(self, rate: int = 48000):
+    def __init__(self, rate: int = 48000, prepared=None):
         try:
             r = int(rate)
         except (TypeError, ValueError):
             raise ValueError('rate must be a positive integer') from None
         if r <= 0:
             raise ValueError('rate must be a positive integer')
+        if prepared is not None:
+            prep_rate = getattr(prepared, 'rate', None)
+            if isinstance(prep_rate, bool) or prep_rate is None:
+                raise ValueError('prepared rate must match synth rate')
+            try:
+                prep_rate_int = int(prep_rate)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(
+                    'prepared rate must match synth rate') from None
+            if prep_rate_int != r:
+                raise ValueError('prepared rate must match synth rate')
         self.rate = r
+        self._prepared = prepared
         self._sample_pos = 0
         self._voices: List[_Voice] = []
         self._layers: Dict[Tuple[int, object], _LayerState] = {}
@@ -1032,6 +1009,23 @@ class HapticSynth:
         self._voice_seed_counter = 0
         self._layer_seed_counter = 0
         self._lock = threading.RLock()
+
+    @property
+    def prepared(self):
+        return self._prepared
+
+    def _ensure_prepared(self):
+        prep = self._prepared
+        if prep is not None:
+            return prep
+        prep = synth_preparation.prepare(self.rate, strict=True)
+        if prep is None:
+            raise RuntimeError(
+                f'haptic synth preparation unavailable for rate {self.rate}')
+        if int(prep.rate) != self.rate:
+            raise ValueError('prepared rate must match synth rate')
+        self._prepared = prep
+        return prep
 
     # -- introspection ---------------------------------------------------
     @property
@@ -1095,7 +1089,11 @@ class HapticSynth:
                 return
             if not isinstance(variant, str):
                 variant = 'default'
-            recipe = _resolve_transient_recipe(event, variant)
+            prep = self._prepared
+            if prep is not None:
+                recipe = prep.resolve_transient(event, variant)
+            else:
+                recipe = _resolve_transient_recipe(event, variant)
             if recipe is None:
                 return
             gain = _intensity_gain(intensity)
@@ -1112,9 +1110,11 @@ class HapticSynth:
             self._voice_seed_counter += 1
             seed = (0x9E3779B1 * self._voice_seed_counter + 0x51ED270B) & 0xFFFFFFFF
             start_pos = self._sample_pos if at_sample is None else at_sample
+            if prep is None:
+                prep = self._ensure_prepared()
             voice = _Voice(session_id, start_pos, recipe, intensity, pan,
                            seed, self.rate)
-            voice.ensure_rendered(self.rate)  # trigger-time pre-render
+            voice.ensure_rendered(self.rate, prep)  # trigger-time pre-render
             self._voices.append(voice)
 
     def handle_layer(self, session_id: int, cmd: Layer, lease_ms: int = LEASE_MS) -> None:
@@ -1138,7 +1138,11 @@ class HapticSynth:
                 return
             if not isinstance(variant, str):
                 variant = 'default'
-            recipe = _resolve_layer_recipe(event, variant)
+            prep = self._prepared
+            if prep is not None:
+                recipe = prep.resolve_layer(event, variant)
+            else:
+                recipe = _resolve_layer_recipe(event, variant)
             if recipe is None:
                 return
             try:
@@ -1166,7 +1170,9 @@ class HapticSynth:
                 if not same_recipe:
                     existing.event = event
                     existing.variant = variant
-                    existing.set_recipe(recipe, self.rate)
+                    if prep is None:
+                        prep = self._ensure_prepared()
+                    existing.set_recipe(recipe, self.rate, prepared=prep)
                     existing.age = 0
                 return
 
@@ -1194,8 +1200,11 @@ class HapticSynth:
                 return
             self._layer_seed_counter += 1
             seed = (0x85EBCA6B * self._layer_seed_counter + 0x27D4EB2F) & 0xFFFFFFFF
+            if prep is None:
+                prep = self._ensure_prepared()
             layer = _LayerState(key, session_id, ident, event, variant, recipe,
-                                intensity, pan, seed, expire_at, self.rate)
+                                intensity, pan, seed, expire_at, self.rate,
+                                prepared=prep)
             self._layers[key] = layer
 
     def clear_session(self, session_id: int) -> None:
@@ -1242,10 +1251,14 @@ class HapticSynth:
         return evicted
 
     # -- rendering -------------------------------------------------------
-    def _render_layer_chunk(self, layer: _LayerState, n: int) -> Tuple[np.ndarray, np.ndarray]:
+    def _render_layer_chunk(self, layer: _LayerState, n: int,
+                            prepared=None) -> Tuple[np.ndarray, np.ndarray]:
         if n <= 0:
             z = np.zeros(0, dtype=np.float64)
             return z, z.copy()
+        prep = prepared if prepared is not None else self._prepared
+        if prep is None:
+            prep = self._ensure_prepared()
         rate = float(self.rate)
 
         # Fade envelope: linear per sample toward 1 (on) or 0 (released).
@@ -1306,9 +1319,8 @@ class HapticSynth:
         side = math.sqrt(max(0.0, 1.0 - rho * rho))
         nl = a
         nr = rho * a + side * b
-        from scipy import signal
-        yl, layer.zi_bp_l = signal.sosfilt(layer.sos_bp, nl, zi=layer.zi_bp_l)
-        yr, layer.zi_bp_r = signal.sosfilt(layer.sos_bp, nr, zi=layer.zi_bp_r)
+        yl, layer.zi_bp_l = prep.sosfilt(layer.sos_bp, nl, zi=layer.zi_bp_l)
+        yr, layer.zi_bp_r = prep.sosfilt(layer.sos_bp, nr, zi=layer.zi_bp_r)
 
         # Slow modulation (wind swell / rain grain / bow tension flutter).
         t = (layer.age + np.arange(n, dtype=np.float64)) / rate
@@ -1325,8 +1337,10 @@ class HapticSynth:
         env = fade * amp_vals * mod
         raw_l = yl * env * gl
         raw_r = yr * env * gr
-        out_l, layer.zi_lp_l = signal.sosfilt(layer.sos_lp, raw_l, zi=layer.zi_lp_l)
-        out_r, layer.zi_lp_r = signal.sosfilt(layer.sos_lp, raw_r, zi=layer.zi_lp_r)
+        out_l, layer.zi_lp_l = prep.sosfilt(layer.sos_lp, raw_l,
+                                            zi=layer.zi_lp_l)
+        out_r, layer.zi_lp_r = prep.sosfilt(layer.sos_lp, raw_r,
+                                            zi=layer.zi_lp_r)
         return out_l, out_r
 
     def _process_chunk(self, n: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -1336,10 +1350,11 @@ class HapticSynth:
         any_audio = False
 
         # Voices (pre-rendered lazily on first overlap).
+        prep = self._prepared
         for voice in self._voices:
             if voice.end_pos <= pos or voice.start_pos >= pos + n:
                 continue
-            voice.ensure_rendered(self.rate)
+            voice.ensure_rendered(self.rate, prep)
             dst = max(0, voice.start_pos - pos)
             src = max(0, pos - voice.start_pos)
             length = min(n - dst, voice.wl.shape[0] - src)
@@ -1356,7 +1371,7 @@ class HapticSynth:
             if not layer.on and layer.gain <= 0.0:
                 # Fully faded (or never rendered while closing): drop it.
                 continue
-            el, er = self._render_layer_chunk(layer, n)
+            el, er = self._render_layer_chunk(layer, n, prepared=prep)
             left += el
             right += er
             any_audio = True
@@ -1454,5 +1469,5 @@ __all__ = [
     'Event', 'Layer', 'TRANSIENT_VARIANTS', 'LAYER_VARIANTS',
     'RecipeCoverageError', 'build_recipe_tables',
     'resolve_transient_recipe', 'resolve_layer_recipe',
-    'prewarm',
+    'prepare', 'prewarm',
 ]

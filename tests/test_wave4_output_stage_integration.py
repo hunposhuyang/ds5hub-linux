@@ -186,7 +186,8 @@ class _StatefulSpyMixer(_SpyMixer):
 class _BlockingBus:
     """Deterministic bus whose pause() stalls the hold/disabled branch.
 
-    The engine calls bus.pause() immediately before _apply_mixer(enabled=False)
+    RenderSession calls bus.pause() immediately before
+    apply_mixer(enabled=False)
     in the hold branch, so blocking there gives a control thread a window to
     publish a new generation (and swap the shared mixer) while the old block
     is still inside the branch.
@@ -316,11 +317,21 @@ class _Wave4OutputTestCase(unittest.TestCase):
         path.write_text(json.dumps(values or {}), encoding='utf-8')
         return Config(str(path))
 
-    def _engine(self, values=None, *, manage_bridge=False, **kwargs):
+    def _engine(self, values=None, *, manage_bridge=False,
+                compensation_dependencies=None, **kwargs):
         eng = Engine(self._config(values), manage_bridge=manage_bridge,
+                     compensation_dependencies=compensation_dependencies,
                      **kwargs)
         eng._engine = _FakeDsp()
         return eng
+
+    @staticmethod
+    def _cleanup_snapshot(eng):
+        return eng._render_session.pending_cleanup_snapshot()
+
+    @staticmethod
+    def _stage(eng):
+        return eng.compensation_controller.current_stage()
 
     def _dev(self, *, virtual=False):
         return types.SimpleNamespace(
@@ -374,11 +385,11 @@ class _Wave4OutputTestCase(unittest.TestCase):
                 if transport == 'bt_bridge_virtual_usb' else transport),
             firmware='c' * 64, left=left, right=right)
         store = self._store(key, doc)
-        eng._actuator_profile_store = store
+        eng.compensation_controller.set_store(store)
         eng._device_identity = self._identity(key, transport=transport)
         eng._firmware_snapshot = self._firmware(
             'c' * 64, source=source)
-        eng._reconcile_actuator_compensation()
+        eng.compensation_controller.reconcile()
         return store
 
     def _tick(self, eng):
@@ -399,42 +410,45 @@ class _Wave4OutputTestCase(unittest.TestCase):
 
 class DefaultDisabledTests(_Wave4OutputTestCase):
     def test_default_disabled_constructs_nothing_and_output_matches_legacy(self):
-        with mock.patch('ds5.actuator_compensation.ActuatorCompensator',
-                        side_effect=AssertionError('construct')), \
-                mock.patch('ds5.haptic_output_stage.HapticOutputStage',
-                           side_effect=AssertionError('construct')), \
-                mock.patch('ds5.speaker_sync.HapticDelayRing',
-                           side_effect=AssertionError('construct')), \
-                mock.patch('ds5.speaker_sync.SpeakerCueLane',
-                           side_effect=AssertionError('construct')), \
-                mock.patch.object(ap, 'ProfileStore',
-                                  side_effect=AssertionError('io')), \
-                mock.patch.object(ap, 'select_profile',
-                                  side_effect=AssertionError('select')):
-            eng = self._engine()
-            out = _FakeOut()
-            eng._out = out
-            block = np.full((HOP, 2), 0.4, dtype=np.float32)
-            eng._process_block(block)
-            self.assertIsNone(eng._audio_generation_state.output_stage)
-            self.assertIsNone(eng._audio_generation_state.cue_lane)
-            self.assertIsNotNone(out.buf)
-            np.testing.assert_allclose(
-                out.buf[:, 2], 0.2, rtol=0, atol=1e-6)
-            np.testing.assert_allclose(
-                out.buf[:, 3], 0.2, rtol=0, atol=1e-6)
-            np.testing.assert_array_equal(
-                out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
-            self.assertEqual(eng._sample_clock.position, HOP)
-            status = eng.actuator_compensation_status()
-            self.assertEqual(set(status), {
-                'enabled', 'active', 'profile_id', 'reason',
-                'research_pending', 'delay_samples', 'errors', 'error'})
-            self.assertFalse(status['enabled'])
-            self.assertFalse(status['active'])
-            self.assertEqual(status['reason'], 'disabled')
-            self.assertIsNone(status['profile_id'])
-            self.assertEqual(status['errors'], 0)
+        class ExplodingDependency:
+            def __getattr__(self, name):
+                raise AssertionError(f'unexpected access: {name}')
+
+        def exploding_factory(*args, **kwargs):
+            raise AssertionError('unexpected construction')
+
+        eng = self._engine(compensation_dependencies={
+            'profiles': ExplodingDependency(),
+            'compensation': ExplodingDependency(),
+            'profile_store_factory': exploding_factory,
+            'compensator_factory': exploding_factory,
+            'stage_factory': exploding_factory,
+        })
+        out = _FakeOut()
+        eng._out = out
+        block = np.full((HOP, 2), 0.4, dtype=np.float32)
+        eng._process_block(block)
+        self.assertIsNone(self._stage(eng))
+        lane, plan = eng._speaker_stream.current_lane()
+        self.assertIsNone(lane)
+        self.assertIsNone(plan)
+        self.assertIsNotNone(out.buf)
+        np.testing.assert_allclose(
+            out.buf[:, 2], 0.2, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(
+            out.buf[:, 3], 0.2, rtol=0, atol=1e-6)
+        np.testing.assert_array_equal(
+            out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
+        self.assertEqual(eng._sample_clock.position, HOP)
+        status = eng.actuator_compensation_status()
+        self.assertEqual(set(status), {
+            'enabled', 'active', 'profile_id', 'reason',
+            'research_pending', 'delay_samples', 'errors', 'error'})
+        self.assertFalse(status['enabled'])
+        self.assertFalse(status['active'])
+        self.assertEqual(status['reason'], 'disabled')
+        self.assertIsNone(status['profile_id'])
+        self.assertEqual(status['errors'], 0)
 
     def test_default_write_audio_direct_matches_old_output(self):
         eng = self._engine()
@@ -456,9 +470,9 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng = self._engine({'haptic_compensation_enabled': True})
         eng._device_identity = None
         self._install(eng, left={'polarity': -1})
-        gen = eng._audio_generation_state
-        self.assertIsInstance(gen.output_stage, HapticOutputStage)
-        self.assertIsNotNone(gen.output_stage.compensator)
+        stage = self._stage(eng)
+        self.assertIsInstance(stage, HapticOutputStage)
+        self.assertIsNotNone(stage.compensator)
         status = eng.actuator_compensation_status()
         self.assertTrue(status['enabled'])
         self.assertTrue(status['active'])
@@ -484,10 +498,13 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
                         np.full(len(wr), 0.4, dtype=np.float32))
 
         bus = FakeBus()
-        eng._haptic_bus = bus
+        eng.config.data['waveform_bus_enabled'] = True
+        with mock.patch('ds5.haptic_bus.HapticBus', return_value=bus):
+            eng.sync_waveform_runtime(force=True)
+        self.assertIs(eng.waveform_runtime.bus, bus)
         out = _FakeOut()
         eng._out = out
-        stage = gen.output_stage
+        stage = self._stage(eng)
         with mock.patch.object(stage, 'process',
                                wraps=stage.process) as stage_process:
             eng._process_block(
@@ -512,9 +529,9 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng._firmware_snapshot = self._firmware()
         empty_store = ap.ProfileStore(
             str(Path(self._tmp.name) / 'empty-store'))
-        eng._actuator_profile_store = empty_store
-        eng._reconcile_actuator_compensation()
-        self.assertIsNone(eng._audio_generation_state.output_stage)
+        eng.compensation_controller.set_store(empty_store)
+        eng.compensation_controller.reconcile()
+        self.assertIsNone(self._stage(eng))
         status = eng.actuator_compensation_status()
         self.assertFalse(status['active'])
         self.assertEqual(status['reason'], 'no_matching_profile')
@@ -527,22 +544,26 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         np.testing.assert_array_equal(
             out.buf[:, 3], np.full(HOP, 0.2, dtype=np.float32))
 
+        def no_store(*args, **kwargs):
+            raise AssertionError('no io')
+
         eng2 = self._engine({
             'haptic_compensation_enabled': True,
             'haptic_compensation_profile': 'none',
+        }, compensation_dependencies={
+            'profile_store_factory': no_store,
         })
-        with mock.patch.object(ap, 'ProfileStore',
-                               side_effect=AssertionError('no io')):
-            eng2._reconcile_actuator_compensation()
+        eng2.compensation_controller.set_store(None)
+        eng2.compensation_controller.reconcile()
         status2 = eng2.actuator_compensation_status()
         self.assertFalse(status2['active'])
         self.assertEqual(status2['reason'], 'profile_disabled')
-        self.assertIsNone(eng2._audio_generation_state.output_stage)
+        self.assertIsNone(self._stage(eng2))
 
     def test_nan_input_bypasses_block_counts_errors_and_clears_state(self):
         eng = self._engine({'haptic_compensation_enabled': True})
         self._install(eng, left={'delay_samples': 4})
-        comp = eng._audio_generation_state.output_stage.compensator
+        comp = self._stage(eng).compensator
         out = _FakeOut()
         eng._out = out
         eng._engine = _FakeDsp(value=float('nan'))
@@ -601,12 +622,11 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
             'speaker_sync_target': 'haptic',
             'speaker_cue_delay_ms': 5,
         })
-        gen = eng._audio_generation_state
-        self.assertIsNotNone(gen.output_stage)
-        self.assertIsNotNone(gen.output_stage.delay_ring)
-        self.assertIsNone(gen.output_stage.compensator)
-        stage = gen.output_stage
-        ring = gen.output_stage.delay_ring
+        stage = self._stage(eng)
+        self.assertIsNotNone(stage)
+        self.assertIsNotNone(stage.delay_ring)
+        self.assertIsNone(stage.compensator)
+        ring = stage.delay_ring
         out = _FakeOut()
         eng._out = out
         eng._process_block(np.full((HOP, 2), 0.4, dtype=np.float32))
@@ -621,14 +641,14 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
             key, transport='usb', firmware='c' * 64,
             left={'polarity': -1})
         store = self._store(key, doc)
-        eng._actuator_profile_store = store
+        eng.compensation_controller.set_store(store)
         eng._device_identity = self._identity(key)
         eng._firmware_snapshot = self._firmware('c' * 64)
         self._tick(eng)
-        gen2 = eng._audio_generation_state
-        self.assertIs(gen2.output_stage, stage)
-        self.assertIs(gen2.output_stage.delay_ring, ring)
-        self.assertIsNotNone(gen2.output_stage.compensator)
+        stage2 = self._stage(eng)
+        self.assertIs(stage2, stage)
+        self.assertIs(stage2.delay_ring, ring)
+        self.assertIsNotNone(stage2.compensator)
         self.assertEqual(
             eng.actuator_compensation_status()['profile_id'], 'p1')
         # Active ring state was preserved across the compensator swap.
@@ -645,7 +665,7 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng._out = out
         block = np.full((HOP, 2), 0.4, dtype=np.float32)
         eng._process_block(block)
-        stage = eng._audio_generation_state.output_stage
+        stage = self._stage(eng)
         comp = stage.compensator
         self.assertTrue(np.any(comp._delay_hist[0] != 0.0))
 
@@ -668,13 +688,13 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng.running.set()
         eng._teardown_pipeline()
         self.assertFalse(np.any(comp._delay_hist[0] != 0.0))
-        self.assertIsNone(eng._audio_generation_state.output_stage)
+        self.assertIsNone(self._stage(eng))
         self.assertFalse(eng.actuator_compensation_status()['active'])
 
         new_out, _backend = self._open_audio(eng, self._dev(virtual=False))
-        gen = eng._audio_generation_state
-        self.assertIsNotNone(gen.output_stage)
-        self.assertIsNot(gen.output_stage.compensator, comp)
+        new_stage = self._stage(eng)
+        self.assertIsNotNone(new_stage)
+        self.assertIsNot(new_stage.compensator, comp)
         eng._out = new_out
         eng._process_block(block)
         self.assertTrue(np.all(np.isfinite(new_out.buf)))
@@ -683,13 +703,13 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
     def test_reopen_publishes_fresh_generation_without_duplicate_objects(self):
         eng = self._engine({'haptic_compensation_enabled': True})
         self._install(eng)
-        gen1_stage = eng._audio_generation_state.output_stage
+        gen1_stage = self._stage(eng)
         eng.running.set()
         dev = self._dev(virtual=False)
         out1, backend = self._open_audio(eng, dev)
-        gen1 = eng._audio_generation_state
-        self.assertEqual(gen1.token, eng._audio_generation)
-        self.assertIsNot(gen1.output_stage, gen1_stage)
+        token1 = eng.compensation_controller.current_token()
+        stage1 = self._stage(eng)
+        self.assertIsNot(stage1, gen1_stage)
         out2 = _FakeOut()
         backend.out = out2
         with mock.patch('ds5.audio.list_dualsense_cards',
@@ -698,13 +718,13 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
                            return_value=backend), \
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             self.assertTrue(eng._open_audio(dev))
-        gen2 = eng._audio_generation_state
-        self.assertEqual(gen2.token, gen1.token + 1)
-        self.assertIsNot(gen2.output_stage, gen1.output_stage)
-        self.assertIsNotNone(gen2.output_stage)
+        token2 = eng.compensation_controller.current_token()
+        self.assertEqual(token2, token1 + 1)
+        stage2 = self._stage(eng)
+        self.assertIsNot(stage2, stage1)
+        self.assertIsNotNone(stage2)
         # Only one stage object is attached to the current generation.
-        self.assertEqual(
-            sum(1 for _ in [gen2.output_stage]), 1)
+        self.assertEqual(sum(1 for _ in [stage2]), 1)
         eng.running.clear()
 
     def test_stale_generation_block_does_not_advance_new_generation(self):
@@ -713,8 +733,8 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         self._open_audio(eng, dev)
-        old_gen = eng._audio_generation
-        old_stage = eng._audio_generation_state.output_stage
+        old_gen = eng.compensation_controller.current_token()
+        old_stage = self._stage(eng)
         old_comp = old_stage.compensator
         out2 = _FakeOut()
         backend = _FakeBackend(out2)
@@ -724,7 +744,7 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
                            return_value=backend), \
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             self.assertTrue(eng._open_audio(dev))
-        new_stage = eng._audio_generation_state.output_stage
+        new_stage = self._stage(eng)
         new_comp = new_stage.compensator
         old_before = old_comp.status()['applied_blocks']
         new_before = new_comp.status()['applied_blocks']
@@ -740,6 +760,93 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng.running.clear()
 
 
+class CompensationDependencyInjectionTests(_Wave4OutputTestCase):
+    def test_injected_stage_factory_used_for_late_reconcile_without_stage(
+            self):
+        stage_calls = []
+        comp_calls = []
+
+        class FakeStage:
+            def __init__(self, compensator=None, delay_ring=None):
+                self.compensator = compensator
+                self.delay_ring = delay_ring
+                self.replace_calls = []
+
+            def replace_compensator(self, comp):
+                self.replace_calls.append(comp)
+                self.compensator = comp
+
+            def status(self):
+                comp = self.compensator
+                if comp is None:
+                    return {
+                        'compensation_active': False,
+                        'profile_id': None,
+                        'compensation_errors': 0,
+                    }
+                return {
+                    'compensation_active': True,
+                    'profile_id': getattr(comp, 'profile_id', None),
+                    'compensation_errors': 0,
+                }
+
+        class FakeCompensator:
+            def __init__(self, profile_id='p1'):
+                self.profile_id = profile_id
+                self.reset_calls = 0
+
+            def reset(self):
+                self.reset_calls += 1
+
+            def status(self):
+                return {
+                    'active': True,
+                    'profile_id': self.profile_id,
+                    'delay_samples': 0,
+                    'errors': 0,
+                }
+
+        def fake_stage_factory(*, compensator=None, delay_ring=None):
+            stage = FakeStage(compensator, delay_ring)
+            stage_calls.append(stage)
+            return stage
+
+        def fake_comp_factory(profile):
+            comp_calls.append(profile)
+            return FakeCompensator(profile.get('profile_id', 'p1'))
+
+        key = 'a' * 32
+        doc = _profile_doc(key, transport='usb', firmware='c' * 64)
+        store = self._store(key, doc)
+        eng = self._engine(
+            {'haptic_compensation_enabled': True},
+            compensation_dependencies={
+                'profiles': ap,
+                'store': store,
+                'compensator_factory': fake_comp_factory,
+                'stage_factory': fake_stage_factory,
+            })
+        # Initial generation has no stage (no matching profile yet).
+        self.assertIsNone(self._stage(eng))
+        eng._device_identity = self._identity(key)
+        eng._firmware_snapshot = self._firmware('c' * 64)
+        with mock.patch(
+                'ds5.haptic_output_stage.HapticOutputStage',
+                side_effect=AssertionError(
+                    'must use injected stage_factory')):
+            self.assertTrue(eng.compensation_controller.reconcile())
+        self.assertEqual(len(comp_calls), 1)
+        self.assertEqual(len(stage_calls), 1)
+        stage = self._stage(eng)
+        self.assertIs(stage, stage_calls[0])
+        self.assertIsInstance(stage, FakeStage)
+        self.assertIsInstance(stage.compensator, FakeCompensator)
+        self.assertEqual(stage.compensator.profile_id, 'p1')
+        status = eng.actuator_compensation_status()
+        self.assertTrue(status['active'])
+        self.assertEqual(status['profile_id'], 'p1')
+
+
 class StaleBlockIsolationTests(_Wave4OutputTestCase):
     def test_inflight_old_generation_block_does_not_touch_shared_clock_or_mixer(
             self):
@@ -752,7 +859,7 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         out1, backend = self._open_audio(eng, dev)
-        old_gen = eng._audio_generation
+        old_gen = eng.compensation_controller.current_token()
         blocking = _BlockingDsp()
         eng._engine = blocking
         mixer = _SpyMixer()
@@ -782,8 +889,8 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
                            return_value=backend), \
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             self.assertTrue(eng._open_audio(dev))
-        new_gen = eng._audio_generation_state
-        self.assertNotEqual(new_gen.token, old_gen)
+        new_token = eng.compensation_controller.current_token()
+        self.assertNotEqual(new_token, old_gen)
         self.assertEqual(clock.position, pos_before)
         self.assertEqual(mixer.process_calls, 0)
 
@@ -801,7 +908,7 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
         eng._engine = _FakeDsp()
         eng._process_block(
             np.full((HOP, 2), 0.4, dtype=np.float32),
-            token=new_gen.token)
+            token=new_token)
         self.assertEqual(clock.position, pos_before + HOP)
         self.assertEqual(mixer.process_calls, 1)
         self.assertIsNotNone(out2.buf)
@@ -822,16 +929,19 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
         })
         eng.running.set()
         eng._out = _FakeOut()
-        old_gen = eng._audio_generation
-        state = eng._audio_generation_state
+        old_gen = eng.compensation_controller.current_token()
         # Arm the calibration hold so the old block takes the disabled
         # branch, and park it at bus.pause() (right before the mixer call).
         eng._calibration_hold = True
         mixer = _StatefulSpyMixer()
         eng._haptic_mixer = mixer
         bus = _BlockingBus()
-        eng._haptic_bus = bus
-        state.haptic_bus = bus
+        eng.config.data['waveform_bus_enabled'] = True
+        with mock.patch('ds5.haptic_bus.HapticBus', return_value=bus):
+            eng.sync_waveform_runtime(force=True)
+        runtime = eng.waveform_runtime
+        self.assertIsNotNone(runtime)
+        self.assertIs(runtime.bus, bus)
         result = {}
 
         def old_worker():
@@ -859,7 +969,7 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
             new_out = _FakeOut()
             eng._out = new_out
             token2, _old, _clock, _mixer = eng._publish_audio_generation(
-                None, None, None, False, new_out, None)
+                None, None, None, False, new_out)
             published['token'] = token2
             published['out'] = new_out
 
@@ -880,7 +990,7 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
             'timeline': 4, 'duck': 0.5})
 
         # Release the old block: it is stale by now, so it must return stale
-        # at the re-validation immediately before _apply_mixer(enabled=False)
+        # at the re-validation immediately before apply_mixer(enabled=False)
         # and NEVER wipe the new session's mixer.
         bus.release.set()
         worker.join(2.0)
@@ -923,10 +1033,13 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         out, backend = self._open_audio(eng, dev)
-        old_gen = eng._audio_generation
-        state = eng._audio_generation_state
-        lane = state.cue_lane
-        ring = state.output_stage.delay_ring
+        old_gen = eng.compensation_controller.current_token()
+        stage = self._stage(eng)
+        self.assertIsNotNone(stage)
+        lane, _plan = eng._speaker_stream.current_lane()
+        self.assertIsNotNone(lane)
+        ring = stage.delay_ring
+        self.assertIsNotNone(ring)
         eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
             np.full(4800, 0.25, np.float32))
@@ -980,13 +1093,13 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['total_frames'], 0)
         self.assertEqual(ring.status()['depth'], 0)
-        self.assertEqual(eng._retired_audio_generations, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['retired_generations'], [])
 
         eng._engine = _FakeDsp()
         eng._out = out2
         eng._process_block(
             np.full((HOP, 2), 0.4, dtype=np.float32),
-            token=eng._audio_generation_state.token)
+            token=eng.compensation_controller.current_token())
         self.assertIsNotNone(out2.buf)
         eng.running.clear()
 
@@ -1016,13 +1129,13 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         # Timeout path: lane/ring/mixer must not be cleared concurrently.
         # The shared mixer stays installed, so its clear is deferred, bound to
         # the retired generation token (never a bare boolean).
-        retired_token = eng._audio_generation
+        retired_token = eng.compensation_controller.current_token()
         self.assertEqual(lane.status()['playing'], 1)
         self.assertGreater(lane.status()['total_frames'], 0)
         self.assertEqual(ring.status()['depth'], depth)
         self.assertEqual(mixer.clears, 0)
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, mixer)])
 
         # Real shutdown then detaches the session mixer.  The old block still
         # holds the process lock, so the clear stays deferred; the deferred
@@ -1032,7 +1145,7 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertIsNone(eng._event_server)
         self.assertEqual(mixer.clears, 0)
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, mixer)])
 
         blocking.release.set()
         thread.join(2.0)
@@ -1047,8 +1160,8 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertEqual(lane.status()['total_frames'], 0)
         self.assertEqual(ring.status()['depth'], 0)
         self.assertEqual(mixer.clears, 1)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
-        self.assertEqual(eng._retired_audio_generations, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
+        self.assertEqual(self._cleanup_snapshot(eng)['retired_generations'], [])
         self.assertIsNone(eng._out)
         eng.running.clear()
 
@@ -1083,11 +1196,11 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         # Teardown times out (>50 ms wait): the old (shared) mixer is still
         # installed, so its clear is deferred and bound to the retired token.
         eng._teardown_pipeline()
-        retired_token = eng._audio_generation
+        retired_token = eng.compensation_controller.current_token()
         self.assertEqual(lane.status()['playing'], 1)
         self.assertEqual(old_mixer.clears, 0)
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
 
         # Shutdown detaches the old mixer; still deferred because the old
         # block has not finished yet.
@@ -1095,14 +1208,14 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertIsNone(eng._haptic_mixer)
         self.assertEqual(old_mixer.clears, 0)
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
 
         # A new event-server session installs a fresh mixer while the old
         # block is still inside _process_block.
         new_mixer = _SpyMixer()
         eng._haptic_mixer = new_mixer
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
 
         # Release the old block: its finally-drain runs under the process
         # lock (no block in flight) and clears only the detached old mixer;
@@ -1114,14 +1227,14 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertEqual(old_mixer.clears, 1)
         self.assertEqual(new_mixer.clears, 0)
         self.assertEqual(new_mixer.discards, 0)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
 
         # The reopened session renders normally and its mixer is untouched.
         eng._engine = _FakeDsp()
         new_out = _FakeOut()
         eng._out = new_out
         token2, _old_gen2, _clock, _mixer = eng._publish_audio_generation(
-            None, None, None, False, new_out, None)
+            None, None, None, False, new_out)
         eng._process_block(
             np.full((HOP, 2), 0.4, dtype=np.float32), token=token2)
         self.assertEqual(new_mixer.process_calls, 1)
@@ -1158,9 +1271,9 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         thread.start()
         self.assertTrue(blocking.entered.wait(1.0))
         eng._teardown_pipeline()
-        retired_token = eng._audio_generation
+        retired_token = eng.compensation_controller.current_token()
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
         self.assertEqual(old_mixer.clears, 0)
 
         # Release the old block BEFORE the new mixer exists.  Its finally-
@@ -1173,22 +1286,22 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertEqual(result, {'ok': True})
         self.assertEqual(old_mixer.clears, 0)
         self.assertIs(eng._haptic_mixer, old_mixer)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
 
         # Real shutdown next: the process lock is free (old block gone), so
         # the old mixer is cleared immediately and detached, not deferred.
         eng._stop_event_server()
         self.assertIsNone(eng._haptic_mixer)
         self.assertEqual(old_mixer.clears, 1)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
-        self.assertEqual(eng._retired_audio_generations, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
+        self.assertEqual(self._cleanup_snapshot(eng)['retired_generations'], [])
 
         # Reopen: new session mixer + fresh generation.
         new_mixer = _SpyMixer()
         eng._haptic_mixer = new_mixer
         new_out = _FakeOut()
         token2, _old_gen2, _clock, _mixer = eng._publish_audio_generation(
-            None, None, None, False, new_out, None)
+            None, None, None, False, new_out)
         eng._engine = _FakeDsp()
         # First block of the new generation: its finally-drain holds the
         # process lock, so a deferred old-mixer clear would be safe for the
@@ -1197,8 +1310,8 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
             np.full((HOP, 2), 0.4, dtype=np.float32), token=token2)
         self.assertEqual(new_mixer.process_calls, 1)
         self.assertEqual(new_mixer.clears, 0)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
-        self.assertEqual(eng._retired_audio_generations, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
+        self.assertEqual(self._cleanup_snapshot(eng)['retired_generations'], [])
         self.assertIsNotNone(new_out.buf)
         eng.running.clear()
 
@@ -1229,9 +1342,9 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         thread.start()
         self.assertTrue(blocking.entered.wait(1.0))
         eng._teardown_pipeline()
-        retired_token = eng._audio_generation
+        retired_token = eng.compensation_controller.current_token()
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
 
         # Two back-to-back stops: the first detaches + defers the old mixer;
         # the second finds no installed mixer and must leave the deferred
@@ -1241,16 +1354,16 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertIsNone(eng._haptic_mixer)
         self.assertEqual(old_mixer.clears, 0)
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
 
         # Same-object reuse: the very mixer the deferred entry points at is
         # reinstalled as the current session mixer with a fresh generation.
         eng._haptic_mixer = old_mixer
         new_out = _FakeOut()
         token2, _old_gen2, _clock, _mixer = eng._publish_audio_generation(
-            None, None, None, False, new_out, None)
+            None, None, None, False, new_out)
         self.assertEqual(
-            eng._deferred_mixer_cleanup, [(retired_token, old_mixer)])
+            self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [(retired_token, old_mixer)])
         self.assertIs(eng._haptic_mixer, old_mixer)
 
         # The old block's finally-drain now sees the old (reinstalled) object
@@ -1261,7 +1374,7 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(result, {'ok': True})
         self.assertEqual(old_mixer.clears, 0)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
         self.assertIs(eng._haptic_mixer, old_mixer)
 
         # First block after reopen: renders normally; drain stays empty;
@@ -1271,7 +1384,7 @@ class DeferredGenerationCleanupTests(_Wave4OutputTestCase):
             np.full((HOP, 2), 0.4, dtype=np.float32), token=token2)
         self.assertEqual(old_mixer.process_calls, 1)
         self.assertEqual(old_mixer.clears, 0)
-        self.assertEqual(eng._deferred_mixer_cleanup, [])
+        self.assertEqual(self._cleanup_snapshot(eng)['deferred_mixer_cleanup'], [])
         self.assertIsNotNone(new_out.buf)
         eng.running.clear()
 

@@ -60,13 +60,24 @@ class HapticMixer:
     (the :class:`~ds5.event_synth.HapticSynth` render/seek interface) plus the
     event/layer/clear methods; missing attributes raise ``TypeError`` /
     ``ValueError`` at construction time instead of failing later on the audio
-    thread.
+    thread.  Passing ``prepared`` (a :class:`~ds5.synth_preparation.PreparedSynth`)
+    constructs the default :class:`~ds5.event_synth.HapticSynth` bound to that
+    explicit preparation product.
     """
 
     def __init__(self, inbox=None, synth=None, lease_ms=LEASE_MS, *,
-                 clock=None, scheduler_enabled=False, telemetry=None):
+                 clock=None, scheduler_enabled=False, telemetry=None,
+                 prepared=None):
         self.inbox = inbox
-        synth = synth if synth is not None else HapticSynth()
+        if synth is not None and prepared is not None:
+            raise ValueError(
+                'prepared cannot be combined with an explicit synth')
+        if synth is None:
+            if prepared is not None:
+                synth = HapticSynth(rate=getattr(prepared, 'rate', None),
+                                    prepared=prepared)
+            else:
+                synth = HapticSynth()
         for attr in ('rate', 'seek', 'render_at'):
             if not hasattr(synth, attr):
                 raise TypeError(

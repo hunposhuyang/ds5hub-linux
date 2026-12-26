@@ -1068,7 +1068,7 @@ class EngineStudioTests(unittest.TestCase):
                 }
 
         bridge = ObservedBridge({'stream_mode': 'full'})
-        eng._bridge = bridge
+        eng._bridge_lifecycle.set_current(bridge)
         snap = eng.debug_snapshot()
         self.assertEqual(snap['bridge'], {'stream_mode': 'full'})
         self.assertEqual(bridge.calls, [True])
@@ -1078,7 +1078,7 @@ class EngineStudioTests(unittest.TestCase):
         self.assertEqual(bridge.calls, [True, False])
 
         empty = ObservedBridge({})
-        eng._bridge = empty
+        eng._bridge_lifecycle.set_current(empty)
         self.assertEqual(eng.debug_snapshot()['bridge'], {
             'stream_mode': None, 'packets_full': 0,
             'packets_haptics_only': 0, 'fallbacks': 0,
@@ -1091,7 +1091,7 @@ class EngineStudioTests(unittest.TestCase):
             def debug_metrics(self):
                 return {'legacy_partial': 7}
 
-        eng._bridge = LegacyBridge()
+        eng._bridge_lifecycle.set_current(LegacyBridge())
         self.assertEqual(eng.debug_snapshot()['bridge'],
                          {'legacy_partial': 7})
 
@@ -1110,7 +1110,7 @@ class EngineStudioTests(unittest.TestCase):
         backend.stop.set()
         bridge.backend = backend
         bridge._running = True
-        eng._bridge = bridge
+        eng._bridge_lifecycle.set_current(bridge)
         result = eng.calibration_availability()
         self.assertTrue(result['available'])
         self.assertIsNone(result['reason'])

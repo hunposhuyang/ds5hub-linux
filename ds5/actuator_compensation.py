@@ -25,13 +25,15 @@ import cmath
 import math
 from collections.abc import Mapping
 
-SAMPLE_RATE = 48000
-MAX_BIQUADS = 4
-MAX_FIR_TAPS = 128
-MAX_DELAY_SAMPLES = 1024
-MIN_GAIN_DB = -24.0
-MAX_GAIN_DB = 12.0
-POLE_LIMIT = 1.0 - 1e-6
+from .actuator_limits import (
+    MAX_BIQUADS,
+    MAX_DELAY_SAMPLES,
+    MAX_FIR_TAPS,
+    MAX_GAIN_DB,
+    MIN_GAIN_DB,
+    POLE_LIMIT,
+    SAMPLE_RATE,
+)
 
 
 def _finite_number(value, name):

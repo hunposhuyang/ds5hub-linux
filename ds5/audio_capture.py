@@ -11,8 +11,7 @@ The functions here are the single owner of:
 * Pulse monitor plan resolution (``resolve_capture_monitor_plan``),
 * opening a Pulse-compatible or pure PipeWire monitor tap
   (``open_pulse_monitor_policy`` / ``open_pure_pipewire_monitor``),
-* the shared open/refresh target expression (``capture_default_sink``) and
-  channel plan helper (``monitor_plan_for_mode``) used by Engine wiring.
+* the channel plan helper (``monitor_plan_for_mode``) used by Engine wiring.
 """
 from __future__ import annotations
 
@@ -171,14 +170,6 @@ def monitor_plan_for_mode(mode, target=None, sink_channels_fn=None):
     raise ValueError(f'invalid capture mode: {mode!r}')
 
 
-def capture_default_sink(mode, tuning=None, *, engine_sink=None,
-                         routing_default='', pw_default=''):
-    """Shared open/refresh target expression for non-legacy capture modes."""
-    return resolve_monitor_target(
-        mode, tuning, engine_sink=engine_sink,
-        routing_default=routing_default, pw_default=pw_default)
-
-
 def _capture_timing(audio, tuning):
     if tuning is None:
         return audio.AUDIO_LATENCY_MS, audio.AUDIO_PROCESS_TIME_MS
@@ -203,8 +194,10 @@ def _start_and_cleanup(tap):
 def open_pure_pipewire_monitor(probe, sink=None, tuning=None):
     """Open a pure PipeWire monitor tap (``pw-cat`` with capture.sink=true).
 
-    Returns the started ``MonitorTap`` with ``capture_mode='pipewire'`` and
-    ``target=<resolved node name>`` set only after ``start()`` succeeds.
+    ``probe`` is accepted for ADR-0017 public-signature compatibility and is
+    intentionally unused.  Returns the started ``MonitorTap`` with
+    ``capture_mode='pipewire'`` and ``target=<resolved node name>`` set only
+    after ``start()`` succeeds.
     """
     audio = _audio()
     AudioError = audio.AudioError
@@ -230,10 +223,12 @@ def open_pulse_monitor_policy(probe, sink=None, tuning=None, *,
                               default_sink='', sink_channels_fn=None):
     """Open a Pulse-compatible monitor tap for policy ``pulse``.
 
-    Never passes a raw sink to the legacy ``PulseBackend.open_monitor`` then
-    relabels it: the resolved target (which may differ from ``default_sink``)
-    is normalized by ``resolve_monitor_target`` and used for both the plan
-    and the ``.monitor`` source.
+    ``probe`` is accepted for ADR-0017 public-signature compatibility and is
+    intentionally unused.  Never passes a raw sink to the legacy
+    ``PulseBackend.open_monitor`` then relabels it: the resolved target
+    (which may differ from ``default_sink``) is normalized by
+    ``resolve_monitor_target`` and used for both the plan and the
+    ``.monitor`` source.
     """
     audio = _audio()
     AudioError = audio.AudioError
@@ -270,7 +265,6 @@ __all__ = [
     'resolve_monitor_target',
     'resolve_capture_monitor_plan',
     'monitor_plan_for_mode',
-    'capture_default_sink',
     'open_pure_pipewire_monitor',
     'open_pulse_monitor_policy',
 ]

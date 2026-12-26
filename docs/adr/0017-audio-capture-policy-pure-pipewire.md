@@ -445,8 +445,9 @@
   - `open_pulse_monitor_policy` / `open_pure_pipewire_monitor`：失败时
     `close()`/清理后重抛，仅 `start()` 成功后设置 `capture_mode`/`target`；
     DualSense 双声道、未知布局拒绝下混，非 DualSense 保持 2 声道，4 声道
-    固定 `FL,FR,RL,RR`；`monitor_plan_for_mode` / `capture_default_sink`
-    为 Engine open/refresh 共用 helper。
+    固定 `FL,FR,RL,RR`；`monitor_plan_for_mode` 为 Engine open/refresh 共用
+    helper（勘误：`capture_default_sink` 转调壳已删除，目标解析由
+    `resolve_monitor_target` 与 `MonitorSession` 承担）。
 - **纯 PipeWire 查询与 MonitorTap（`ds5/audio.py`）**：新增
   `PwSinkLayout`、`pw_list_sinks`、`pw_default_sink`、`pw_sink_layout`、
   `pw_sink_node_id`；`pw_default_sink` 解析 `pw-dump` WirePlumber metadata

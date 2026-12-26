@@ -24,51 +24,32 @@ import sys
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
 
 import numpy as np
 
-from . import btcodec
+from .timebase import (
+    HOST_RATE,
+    MAX_DELAY_FRAMES,
+    MAX_DELAY_MS,
+    MAX_OPUS_LOOKAHEAD_MS,
+    SPEAKER_CUE_STATUS_FIELDS,
+    SpeakerSyncError,
+    SyncPlan,
+    resolve_sync_plan,
+    speaker_timebase,
+)
 
-DELAY_RATE_HZ = 48000
-MAX_DELAY_FRAMES = 9600          # 200 ms at 48 kHz
-DEFAULT_DELAY_FADE_FRAMES = 240  # 5 ms at 48 kHz
-MAX_CUE_FRAMES = 96000           # 2 s at 48 kHz
-TOTAL_CUE_FRAMES = 480000        # 10 s at 48 kHz (~3.84 MB stereo f32)
+DELAY_RATE_HZ = HOST_RATE
+DEFAULT_DELAY_FADE_FRAMES = 5 * HOST_RATE // 1000  # 5 ms at 48 kHz
+MAX_CUE_FRAMES = 2 * HOST_RATE                     # 2 s at 48 kHz
+TOTAL_CUE_FRAMES = 10 * HOST_RATE                  # 10 s (~3.84 MB stereo f32)
 DEFAULT_QUEUE_CAPACITY = 64
 DEFAULT_FADE_FRAMES = 240
 MAX_CUE_GAIN = 4.0
 MAX_DRAIN_COMMANDS = 4
-MAX_DELAY_MS = 200.0
-MAX_OPUS_LOOKAHEAD_MS = 1000.0
-
-SPEAKER_CUE_STATUS_FIELDS = (
-    'cue_enabled',
-    'sync_enabled',
-    'sync_target',
-    'sync_side',
-    'sync_noop_no_cue',
-    'queued',
-    'playing',
-    'total_frames',
-    'cancelled_queued',
-    'cancelled_playing',
-    'late_cues',
-    'delay_clamped',
-)
 
 _UNSET = object()
 _VALID_TARGETS = ('none', 'haptic', 'speaker')
-_VALID_RESOLVE_TARGETS = ('auto', 'speaker', 'haptic')
-_VALID_TRANSPORTS = ('usb', 'bt')
-
-
-class SpeakerSyncError(ValueError):
-    """Stable error carrying a ``speaker_cue_*`` error code."""
-
-    def __init__(self, code):
-        super().__init__(code)
-        self.code = code
 
 
 def _is_int(value) -> bool:
@@ -334,6 +315,23 @@ class DelayRing:
             self._paused = True
             self._pause_pos = 0
 
+    def advance_pause(self, frames):
+        """Advance an active pause fade with zero input.
+
+        Explicit capability used by the output-stage/RenderSession hold and
+        disabled paths (which skip :meth:`process`): equivalent to processing
+        a zero-filled block with delay 0, advancing the 5 ms fade-out ramp
+        and clearing the ring once the fade completes.
+        """
+        try:
+            n = int(frames)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if n <= 0:
+            return
+        zeros = np.zeros(n, dtype=np.float32)
+        self.process(zeros, zeros, 0)
+
     def clear_now(self):
         """Immediately clear the ring and any pause state."""
         self._write = 0
@@ -527,6 +525,12 @@ class SpeakerCueLane:
     def last_drain_ns(self):
         """Read-only duration of the last render_at command drain phase."""
         return int(self._last_drain_ns)
+
+    @property
+    def paused(self):
+        """Read-only explicit paused-state accessor for block rendering."""
+        with self._lock:
+            return bool(self._paused)
 
     # -- buffers --------------------------------------------------------
     def _acquire_output_buffers(self, n):
@@ -734,6 +738,15 @@ class SpeakerCueLane:
         """Fade out over 5 ms on subsequent renders, then clear queue/state."""
         with self._lock:
             self._pause_clear_locked()
+
+    def advance_pause(self, start_sample, n):
+        """Advance the paused fade-out by one block, discarding output.
+
+        Explicit lane interface used by block rendering for paused cue modes
+        instead of module/private-state probing.  Equivalent to a paused
+        :meth:`render_at`; callers catch lane errors during paused advance.
+        """
+        self.render_at(start_sample, n)
 
     def set_enabled(self, enabled):
         """Enable/disable the lane (disable starts fade-out clear)."""
@@ -1156,364 +1169,6 @@ class SpeakerCueLane:
                 return out_l, out_r
             self._commit_normal_locked(entries, n, gen)
         return out_l, out_r
-
-
-# ---------------------------------------------------------------------------
-# Offline timebase model
-# ---------------------------------------------------------------------------
-
-def _bt_packet_period_ms():
-    return (
-        float(btcodec.OPUS_FRAME_SAMPLES)
-        / float(btcodec.RESERVOIR_RATE)
-        * 1000.0
-    )
-
-
-def _validate_opus_lookahead_ms(value):
-    """Validate an optional modeled Opus lookahead in milliseconds.
-
-    The value must be finite and within ``0..MAX_OPUS_LOOKAHEAD_MS``.  The
-    upper bound prevents huge finite inputs from overflowing frame/history
-    arithmetic or producing absurd timing values.  All failures surface as
-    the stable ``speaker_sync_invalid_lookahead`` error code.
-    """
-    if value is None:
-        return None
-    if isinstance(value, (bool, np.bool_)):
-        raise SpeakerSyncError('speaker_sync_invalid_lookahead')
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        raise SpeakerSyncError('speaker_sync_invalid_lookahead') from None
-    if (not math.isfinite(number)
-            or number < 0.0
-            or number > MAX_OPUS_LOOKAHEAD_MS):
-        raise SpeakerSyncError('speaker_sync_invalid_lookahead')
-    return number
-
-
-def _query_libopus_lookahead():
-    """Query OpusEncoder.get_lookahead() without changing codec state."""
-    encoder = None
-    try:
-        encoder = btcodec.OpusEncoder()
-        samples = int(encoder.get_lookahead())
-        return samples, None
-    except Exception as exc:  # pragma: no cover - depends on host libopus
-        return None, f'libopus lookahead query failed: {exc}'
-    finally:
-        if encoder is not None:
-            try:
-                encoder.close()
-            except Exception:
-                pass
-
-
-def speaker_timebase(*, downsampler='quality', opus_lookahead_ms=None,
-                     libopus_available=False):
-    """Deterministic offline speaker timebase model (measured=False).
-
-    Uses the actual ``ds5/btcodec.py`` constants: 48 kHz input, 45 kHz
-    reservoir, 480-frame @ 45 kHz packets (10.667 ms cadence, 93.75
-    packets/s) encoded with a nominal 48 kHz / 480-sample (10 ms) Opus frame.
-    The quality haptics FIR group delay is 5.323 ms; the legacy resampler
-    delay remains unknown (None).  Nothing here is a hardware measurement.
-    """
-    warnings = []
-    if downsampler not in ('legacy', 'quality'):
-        warnings.append(
-            f'unknown downsampler {downsampler!r}; treated as legacy')
-        normalized_downsampler = 'legacy'
-    else:
-        normalized_downsampler = downsampler
-    if normalized_downsampler == 'legacy':
-        warnings.append(
-            'legacy 48k->45k resampler group delay unknown/pending '
-            '(legacy_resampler_delay_ms=None)')
-
-    lookahead_ms = None
-    lookahead_samples = None
-    if opus_lookahead_ms is not None:
-        value = _validate_opus_lookahead_ms(opus_lookahead_ms)
-        lookahead_ms = value
-        try:
-            lookahead_samples = int(round(value * 48.0))
-        except (OverflowError, ValueError):
-            raise SpeakerSyncError(
-                'speaker_sync_invalid_lookahead') from None
-        if not libopus_available:
-            warnings.append(
-                'libopus unavailable; using caller-provided '
-                'opus_lookahead_ms (get_lookahead is modeled)')
-    elif libopus_available:
-        samples, error = _query_libopus_lookahead()
-        if error is not None:
-            warnings.append(error)
-        elif samples is not None:
-            lookahead_samples = samples
-            lookahead_ms = samples / 48.0
-    else:
-        warnings.append(
-            'libopus unavailable: Opus get_lookahead unknown (None); '
-            'speaker path timing incomplete')
-
-    period_ms = _bt_packet_period_ms()
-    nominal_ms = (
-        float(btcodec.OPUS_FRAME_SAMPLES) / float(btcodec.OPUS_RATE)
-        * 1000.0)
-    packet_rate_hz = (
-        float(btcodec.RESERVOIR_RATE)
-        / float(btcodec.OPUS_FRAME_SAMPLES))
-    nominal_packet_rate_hz = (
-        float(btcodec.OPUS_RATE) / float(btcodec.OPUS_FRAME_SAMPLES))
-    input_frames_per_packet = (
-        float(btcodec.OPUS_FRAME_SAMPLES) * float(btcodec.INPUT_RATE)
-        / float(btcodec.RESERVOIR_RATE))
-    first_packet_delay_ms = _round(
-        period_ms + (lookahead_ms or 0.0), 3)
-
-    return {
-        'schema': 1,
-        'measured': False,
-        'pending_hardware': True,
-        'downsampler': normalized_downsampler,
-        'input_rate_hz': int(btcodec.INPUT_RATE),
-        'reservoir_rate_hz': int(btcodec.RESERVOIR_RATE),
-        'opus_rate_hz': int(btcodec.OPUS_RATE),
-        'opus_frame_samples': int(btcodec.OPUS_FRAME_SAMPLES),
-        'reservoir_frame_samples': int(btcodec.HAPTIC_BLOCK_SAMPLES_45K),
-        'opus_packet_rate_hz': round(packet_rate_hz, 6),
-        'opus_nominal_packet_rate_hz': round(nominal_packet_rate_hz, 6),
-        'opus_nominal_frame_ms': _round(nominal_ms, 3),
-        'bt_packet_interval_ms': _round(period_ms, 3),
-        'bt_packet_interval_exact_ms': period_ms,
-        'reservoir_fill_ms': _round(period_ms, 3),
-        'frame_period_delta_ms': _round(period_ms - nominal_ms, 3),
-        'input_frames_per_packet': round(input_frames_per_packet, 6),
-        'quality_group_delay_samples': float(
-            btcodec.QUALITY_HAPTIC_GROUP_DELAY_SAMPLES),
-        'quality_group_delay_ms': float(
-            btcodec.QUALITY_HAPTIC_GROUP_DELAY_MS),
-        'legacy_resampler_delay_ms': None,
-        'opus_lookahead_ms': lookahead_ms,
-        'get_lookahead': lookahead_samples,
-        'first_packet_delay_ms': first_packet_delay_ms,
-        'libopus_available': bool(libopus_available),
-        'warnings': warnings,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Sync plan resolution
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class SyncPlan:
-    sync_target: str
-    sync_side: str
-    sync_noop_no_cue: bool
-    haptic_delay_frames: int
-    speaker_delay_frames: int
-    delay_clamped: bool
-    warnings: list
-
-    def as_dict(self):
-        return {
-            'sync_target': self.sync_target,
-            'sync_side': self.sync_side,
-            'sync_noop_no_cue': self.sync_noop_no_cue,
-            'haptic_delay_frames': self.haptic_delay_frames,
-            'speaker_delay_frames': self.speaker_delay_frames,
-            'delay_clamped': self.delay_clamped,
-            'warnings': list(self.warnings),
-        }
-
-
-def _delay_ms_to_frames(ms):
-    return int(round(float(ms) * 48.0))
-
-
-def _resolve_delay_value(delay_ms, auto_diff_ms):
-    """Return ``(clamped_ms, delay_clamped)`` for manual or auto delay."""
-    if delay_ms > 0.0:
-        value = delay_ms
-        was_clamped = False
-    else:
-        value = auto_diff_ms
-        was_clamped = False
-    if value > MAX_DELAY_MS:
-        value = MAX_DELAY_MS
-        was_clamped = True
-    return value, was_clamped
-
-
-def resolve_sync_plan(cue_enabled, sync_enabled, target, delay_ms, *,
-                      transport='usb', downsampler='quality',
-                      opus_lookahead_ms=0.0, libopus_available=False):
-    """Resolve the frozen P1-08 cue/sync truth table into a ``SyncPlan``."""
-    cue_enabled = bool(cue_enabled)
-    sync_enabled = bool(sync_enabled)
-    if not isinstance(target, str) or target not in _VALID_RESOLVE_TARGETS:
-        raise SpeakerSyncError('speaker_cue_invalid_target')
-    if not isinstance(transport, str) or transport.lower() not in _VALID_TRANSPORTS:
-        raise SpeakerSyncError('speaker_cue_invalid_transport')
-    transport = transport.lower()
-
-    lookahead_ms = 0.0
-    if opus_lookahead_ms is not None:
-        lookahead_ms = _validate_opus_lookahead_ms(opus_lookahead_ms)
-
-    if not sync_enabled:
-        return SyncPlan(
-            sync_target='none',
-            sync_side='none',
-            sync_noop_no_cue=False,
-            haptic_delay_frames=0,
-            speaker_delay_frames=0,
-            delay_clamped=False,
-            warnings=[],
-        )
-
-    if delay_ms is None:
-        delay_value = 0.0
-    elif isinstance(delay_ms, (bool, np.bool_)):
-        raise SpeakerSyncError('speaker_cue_invalid_delay')
-    else:
-        try:
-            delay_value = float(delay_ms)
-        except (TypeError, ValueError, OverflowError):
-            raise SpeakerSyncError('speaker_cue_invalid_delay') from None
-        if not math.isfinite(delay_value) or delay_value < 0.0:
-            raise SpeakerSyncError('speaker_cue_invalid_delay')
-
-    manual_clamped = False
-    if delay_value > MAX_DELAY_MS:
-        manual_ms = MAX_DELAY_MS
-        manual_clamped = True
-    else:
-        manual_ms = delay_value
-
-    warnings = []
-    haptic_ms = 0.0
-    speaker_ms = 0.0
-    need_model = (
-        transport == 'bt'
-        and (target == 'auto' or manual_ms == 0.0)
-    )
-    if transport == 'bt' and need_model:
-        if downsampler == 'quality':
-            haptic_ms = float(btcodec.QUALITY_HAPTIC_GROUP_DELAY_MS)
-        else:
-            haptic_ms = 0.0
-            warnings.append(
-                'BT legacy haptics downsampler delay unknown; modeled as '
-                '0.0 ms')
-        if not libopus_available:
-            warnings.append(
-                'libopus unavailable; Opus lookahead unknown/modeled from '
-                'provided value')
-        if opus_lookahead_ms is None or lookahead_ms <= 0.0:
-            warnings.append(
-                'Opus lookahead unavailable/zero; modeled as 0.0 ms')
-        speaker_ms = lookahead_ms + _bt_packet_period_ms()
-    elif transport == 'bt':
-        # Manual delay overrides the auto difference; model values are not
-        # needed for resolution, but explicit target still needs no diff.
-        haptic_ms = (
-            float(btcodec.QUALITY_HAPTIC_GROUP_DELAY_MS)
-            if downsampler == 'quality' else 0.0)
-        speaker_ms = lookahead_ms + _bt_packet_period_ms()
-
-    delay_clamped = False
-    if target == 'haptic':
-        resolved_target = 'haptic'
-        sync_side = 'haptic'
-        sync_noop_no_cue = False
-        if transport == 'bt':
-            auto_diff_ms = max(0.0, speaker_ms - haptic_ms)
-        else:
-            auto_diff_ms = 0.0
-        effective_ms, auto_clamped = _resolve_delay_value(
-            manual_ms if manual_ms > 0.0 else 0.0, auto_diff_ms)
-        if manual_ms > 0.0:
-            delay_clamped = manual_clamped
-        else:
-            delay_clamped = auto_clamped
-    elif target == 'speaker':
-        resolved_target = 'speaker'
-        if cue_enabled:
-            sync_side = 'speaker'
-            sync_noop_no_cue = False
-        else:
-            sync_side = 'none'
-            sync_noop_no_cue = True
-        if transport == 'bt':
-            auto_diff_ms = max(0.0, haptic_ms - speaker_ms)
-        else:
-            auto_diff_ms = 0.0
-        effective_ms, auto_clamped = _resolve_delay_value(
-            manual_ms if manual_ms > 0.0 else 0.0, auto_diff_ms)
-        if manual_ms > 0.0:
-            delay_clamped = manual_clamped
-        else:
-            delay_clamped = auto_clamped
-    else:  # auto
-        if transport == 'bt':
-            if speaker_ms > haptic_ms:
-                selected = 'haptic'
-                auto_diff_ms = speaker_ms - haptic_ms
-            elif haptic_ms > speaker_ms:
-                selected = 'speaker'
-                auto_diff_ms = haptic_ms - speaker_ms
-            else:
-                selected = 'speaker' if cue_enabled else 'haptic'
-                auto_diff_ms = 0.0
-        else:
-            selected = 'speaker' if cue_enabled else 'haptic'
-            auto_diff_ms = 0.0
-        resolved_target = selected
-        if selected == 'speaker':
-            if cue_enabled:
-                sync_side = 'speaker'
-                sync_noop_no_cue = False
-            else:
-                sync_side = 'none'
-                sync_noop_no_cue = True
-        else:
-            sync_side = 'haptic'
-            sync_noop_no_cue = False
-        effective_ms, auto_clamped = _resolve_delay_value(
-            manual_ms if manual_ms > 0.0 else 0.0, auto_diff_ms)
-        if manual_ms > 0.0:
-            delay_clamped = manual_clamped
-        else:
-            delay_clamped = auto_clamped
-
-    if sync_side == 'none':
-        haptic_delay_frames = 0
-        speaker_delay_frames = 0
-    else:
-        frames = _delay_ms_to_frames(effective_ms)
-        if frames > MAX_DELAY_FRAMES:
-            frames = MAX_DELAY_FRAMES
-            delay_clamped = True
-        if sync_side == 'haptic':
-            haptic_delay_frames = frames
-            speaker_delay_frames = 0
-        else:
-            haptic_delay_frames = 0
-            speaker_delay_frames = frames
-
-    return SyncPlan(
-        sync_target=resolved_target,
-        sync_side=sync_side,
-        sync_noop_no_cue=sync_noop_no_cue,
-        haptic_delay_frames=haptic_delay_frames,
-        speaker_delay_frames=speaker_delay_frames,
-        delay_clamped=delay_clamped,
-        warnings=warnings,
-    )
 
 
 __all__ = [

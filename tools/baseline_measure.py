@@ -1269,14 +1269,14 @@ def measure_waveform(blocks=100):
 
 def measure_speaker():
     """Deterministic offline speaker timebase + sync-plan truth-table summary."""
-    from ds5.speaker_sync import (
+    from ds5.timebase import (
         MAX_DELAY_FRAMES,
         MAX_DELAY_MS,
-        resolve_sync_plan,
-        speaker_timebase,
+        TimebaseAuthority,
     )
 
-    tb = speaker_timebase()
+    authority = TimebaseAuthority()
+    tb = authority.timebase()
     cases = (
         ('usb_default_disabled', False, False, 'auto', 0, 'usb',
          'quality', 0.0, False),
@@ -1308,7 +1308,7 @@ def measure_speaker():
     plans = []
     for (name, cue_enabled, sync_enabled, target, delay_ms, transport,
          downsampler, lookahead_ms, libopus_available) in cases:
-        plan = resolve_sync_plan(
+        plan = authority.resolve_plan(
             cue_enabled, sync_enabled, target, delay_ms,
             transport=transport, downsampler=downsampler,
             opus_lookahead_ms=lookahead_ms,

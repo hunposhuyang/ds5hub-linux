@@ -1059,7 +1059,7 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         eng.link = types.SimpleNamespace(
             stop=threading.Event(),
             dev=types.SimpleNamespace(virtual=False))
-        eng._tap = tap
+        eng._monitor_session.swap_tap(tap)
         eng._out = _StopOut(stop_event, writes=writes)
         eng._audio_loop(stop_event=stop_event)
         return eng, stop_event
@@ -1149,7 +1149,7 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         eng._out = _FakeOut()
         eng._write_audio(wl, wr, token=eng._audio_generation + 1)
         self.assertIsNotNone(local.write_ms)
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         local.write_ms = None
         stop_event = threading.Event()
         stop_event.set()
@@ -1174,7 +1174,7 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         block = np.full((HOP, 2), 0.4, dtype=np.float32)
         eng._process_block(block, token=target_gen)
         snap = eng._telemetry.snapshot()
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         self.assertEqual(eng.status['stale_blocks'], 1)
         self.assertEqual(snap['stale_blocks'], 1)
         self.assertEqual(snap['blocks'], 1)
@@ -1194,7 +1194,7 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         snap = eng._telemetry.snapshot()
         self.assertEqual(snap['blocks'], 2)
         self.assertEqual(snap['stale_blocks'], 1)
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         self.assertIsNotNone(out.buf)
 
     def test_engine_process_block_exception_records_telemetry(self):
@@ -1263,16 +1263,22 @@ class TelemetryIntegrationTests(_Wave1TestCase):
                                              virtual=False))
         seen = []
 
+        local = eng._render_session.audio_local
+
         def fake_process(block, token=None, clock=None, mixer=None):
-            seen.append(getattr(eng._audio_local, 'deadline_late_ms', None))
+            seen.append(getattr(local, 'deadline_late_ms', None))
             stop_event.set()
 
-        eng._process_block = fake_process
+        # The audio loop still enters through the Engine delegate; patch the
+        # RenderSession implementation contract instead of the Engine helper.
+        eng._render_session.process_block = fake_process
+        self.addCleanup(
+            lambda: delattr(eng._render_session, 'process_block'))
         eng._audio_loop(stop_event=stop_event)
         self.assertEqual(len(seen), 1)
         self.assertIsInstance(seen[0], float)
         self.assertGreaterEqual(seen[0], 0.0)
-        self.assertIsNone(getattr(eng._audio_local, 'deadline_late_ms', None))
+        self.assertIsNone(getattr(local, 'deadline_late_ms', None))
 
     def test_engine_audio_tuning_defaults_and_clamp(self):
         eng = self._engine()

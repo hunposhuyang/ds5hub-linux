@@ -375,8 +375,9 @@ class EngineEventIntegrationTests(unittest.TestCase):
 
         # Explicit mixer=None must not fall back to self._haptic_mixer, and
         # explicit clock is the only clock advanced.
-        eng._process_block(block, token=eng._audio_generation,
-                           clock=clock, mixer=None)
+        eng._process_block(
+            block, token=eng._render_session.current_token(),
+            clock=clock, mixer=None)
         self.assertEqual(mixer.calls, [])
         self.assertEqual(clock.position, HOP)
         self.assertEqual(eng._sample_clock.position, 0)
@@ -385,18 +386,19 @@ class EngineEventIntegrationTests(unittest.TestCase):
         # Stale token: no clock, mixer, or output side effects.
         out_before = eng._out.buf
         eng._out = _FakeOut()
-        stale_before = eng._stale_blocks
-        eng._process_block(block, token=eng._audio_generation + 7,
-                           clock=clock, mixer=None)
+        stale_before = eng._render_session.stale_blocks
+        eng._process_block(
+            block, token=eng._render_session.current_token() + 7,
+            clock=clock, mixer=None)
         self.assertEqual(clock.position, HOP)
         self.assertEqual(mixer.calls, [])
         self.assertIsNone(eng._out.buf)
-        self.assertEqual(eng._stale_blocks, stale_before + 1)
+        self.assertEqual(eng._render_session.stale_blocks, stale_before + 1)
         self.assertIsNot(out_before, None)
 
         # Direct legacy call (no explicit params) uses self instances and
         # skips token validation regardless of the current generation.
-        eng._audio_generation = 99
+        eng._render_session.set_token(99)
         eng._process_block(block)
         self.assertEqual(len(mixer.calls), 1)
         self.assertEqual(eng._sample_clock.position, HOP)
@@ -406,13 +408,13 @@ class EngineEventIntegrationTests(unittest.TestCase):
         eng = self._engine({'haptics_enabled': True})
         out = _FakeOut()
         eng._out = out
-        eng._audio_generation = 3
+        eng._render_session.set_token(3)
         wl = np.ones(HOP, dtype=np.float32)
         wr = np.ones(HOP, dtype=np.float32)
-        stale_before = eng._stale_blocks
+        stale_before = eng._render_session.stale_blocks
         eng._write_audio(wl, wr, token=2)
         self.assertIsNone(out.buf)
-        self.assertEqual(eng._stale_blocks, stale_before + 1)
+        self.assertEqual(eng._render_session.stale_blocks, stale_before + 1)
         eng._write_audio(wl, wr, token=3)
         self.assertIsNotNone(out.buf)
         out2 = _FakeOut()
@@ -425,7 +427,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
         old_out = _FakeOut()
         new_out = _FakeOut()
         eng._out = old_out
-        eng._audio_generation = 1
+        eng._render_session.set_token(1)
         clock = SampleClock(48000)
         inbox = EventInbox()
         inbox.put(1, Event(event='ui.tick', variant='move',
@@ -461,7 +463,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
 
         # Publish a new generation/output while the old block is in flight.
         with eng._audio_io_lock:
-            eng._audio_generation = 2
+            eng._render_session.set_token(2)
             eng._out = new_out
 
         new_result = {}
@@ -488,7 +490,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
         self.assertIsNone(old_out.buf)
         self.assertIsNotNone(new_out.buf)
         self.assertEqual(new_out.buf.shape, (HOP, 4))
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         # The in-flight old block was discarded after DSP before shared
         # mixer/clock advancement; only the new generation advanced the clock.
         self.assertEqual(clock.position, HOP)
@@ -548,7 +550,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
         eng.link = types.SimpleNamespace(
             stop=threading.Event(), battery=None, dev=types.SimpleNamespace())
         clock = SampleClock(48000)
-        token = eng._audio_generation
+        token = eng._render_session.current_token()
         mixer = _FakeMixer()
         stop_event = threading.Event()
         eng._audio_stop = stop_event

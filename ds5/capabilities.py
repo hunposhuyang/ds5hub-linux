@@ -18,6 +18,7 @@ from .device_identity import (
     DeviceIdentity,
     FirmwareSnapshot,
 )
+from .timebase import BT_PACKET_PERIOD_MS, HOST_RATE
 
 SCHEMA_VERSION = 1
 
@@ -312,8 +313,8 @@ def _table_entry(model, link_kind):
     if resolved_link == LINK_USB_WIRED:
         haptic = HapticCapability(
             path=HAPTIC_PATH_USB,
-            host_sample_rate=48000,
-            actuator_sample_rate=48000,
+            host_sample_rate=HOST_RATE,
+            actuator_sample_rate=HOST_RATE,
             bit_depth=16,
             channels=4,
             payload_bytes=None,
@@ -341,18 +342,18 @@ def _table_entry(model, link_kind):
             'usb_audio': True,
             'monitor': True,
             'bt_stream': False,
-            'host_sample_rate': 48000,
+            'host_sample_rate': HOST_RATE,
             'channels': 4,
         })
     elif resolved_link == LINK_BT_HID:
         haptic = HapticCapability(
             path=HAPTIC_PATH_BT,
-            host_sample_rate=48000,
+            host_sample_rate=HOST_RATE,
             actuator_sample_rate=3000,
             bit_depth=8,
             channels=2,
             payload_bytes=64,
-            period_ms=10.667,
+            period_ms=round(BT_PACKET_PERIOD_MS, 3),
         )
         features.update({
             'speaker': False,
@@ -376,18 +377,18 @@ def _table_entry(model, link_kind):
             'usb_audio': False,
             'monitor': False,
             'bt_stream': True,
-            'host_sample_rate': 48000,
+            'host_sample_rate': HOST_RATE,
             'channels': 2,
         })
     elif resolved_link == LINK_BT_BRIDGE_VIRTUAL_USB:
         haptic = HapticCapability(
             path=HAPTIC_PATH_BT,
-            host_sample_rate=48000,
+            host_sample_rate=HOST_RATE,
             actuator_sample_rate=3000,
             bit_depth=8,
             channels=2,
             payload_bytes=64,
-            period_ms=10.667,
+            period_ms=round(BT_PACKET_PERIOD_MS, 3),
         )
         features.update({
             'speaker': True,
@@ -411,7 +412,7 @@ def _table_entry(model, link_kind):
             'usb_audio': True,
             'monitor': True,
             'bt_stream': True,
-            'host_sample_rate': 48000,
+            'host_sample_rate': HOST_RATE,
             'channels': 4,
         })
     return haptic, audio, features, tuple(degraded)

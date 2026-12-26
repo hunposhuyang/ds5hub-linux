@@ -179,7 +179,7 @@ class _ControlEngineTestCase(unittest.TestCase):
     def _attach_memory(self, eng, mode='enforce'):
         sink = cs.MemoryControlSink()
         coordinator = cs.ControlCoordinator(sink, mode=mode)
-        eng._usb_control_coordinator = coordinator
+        eng._control_session.install_usb_coordinator(coordinator)
         return coordinator, sink
 
     @staticmethod
@@ -194,11 +194,12 @@ class _ControlEngineTestCase(unittest.TestCase):
             _refresh_sink_volume=mock.DEFAULT,
             _sync_mic=mock.DEFAULT,
             _refresh_virtual_capabilities=mock.DEFAULT,
-            _reconcile_actuator_compensation=mock.DEFAULT,
         )
 
     def _tick(self, eng):
-        with self._patch_tick(eng):
+        with mock.patch.object(
+                eng.compensation_controller, 'reconcile'), \
+                self._patch_tick(eng):
             eng._tick()
 
 
@@ -229,19 +230,19 @@ class OffObserveNoSchedulerTests(_ControlEngineTestCase):
                     self.assertEqual(
                         result['error'], 'control_mode_not_enforce')
                     self.assertIsInstance(result['message'], str)
-                    self.assertIsNone(eng._control_task_scheduler)
+                    self.assertIsNone(eng._control_session.scheduler)
                     status = eng.control_task_status()
                     _assert_zero_status(self, status, mode)
                     self.assertFalse(eng.control_task_cancel('legacy'))
                     self.assertIsNone(eng.control_task_cancel_all())
                     self._tick(eng)
-                    self.assertIsNone(eng._control_task_scheduler)
+                    self.assertIsNone(eng._control_session.scheduler)
                     if observe_sink is not None:
                         self.assertEqual(observe_sink.writes, [])
                     self.assertEqual(link.sent, [])
                     eng._close_link(link)
                     self.assertEqual(link.closed, 1)
-                    self.assertIsNone(eng._control_task_scheduler)
+                    self.assertIsNone(eng._control_session.scheduler)
                     if observe_sink is not None:
                         self.assertEqual(observe_sink.writes, [])
                 off = bytes(triggers.effect_off())
@@ -270,7 +271,7 @@ class ControlTaskApiTests(_ControlEngineTestCase):
                 self.assertEqual(
                     result['error'], 'control_mode_not_enforce')
                 self.assertIsInstance(result['message'], str)
-                self.assertIsNone(eng._control_task_scheduler)
+                self.assertIsNone(eng._control_session.scheduler)
 
         eng = self._engine('enforce')
         spec = _spec(
@@ -285,7 +286,7 @@ class ControlTaskApiTests(_ControlEngineTestCase):
         self.assertEqual(result['task_id'], 'unavailable')
         self.assertEqual(result['error'], 'control_task_unavailable')
         self.assertIsInstance(result['message'], str)
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
         self.assertFalse(eng.control_task_cancel('unavailable'))
         self.assertIsNone(eng.control_task_cancel_all())
 
@@ -300,7 +301,7 @@ class ControlTaskApiTests(_ControlEngineTestCase):
                 fresh = eng.control_task_status()
                 self.assertEqual(fresh['counters'], ZERO_COUNTERS)
                 self.assertEqual(fresh['active_tasks'], [])
-                self.assertIsNone(eng._control_task_scheduler)
+                self.assertIsNone(eng._control_session.scheduler)
 
         eng = self._engine('enforce')
         self._attach_link(eng)
@@ -317,9 +318,9 @@ class ControlTaskApiTests(_ControlEngineTestCase):
             'message': '',
         })
         self.assertIsInstance(
-            eng._control_task_scheduler, ControlTaskScheduler)
+            eng._control_session.scheduler, ControlTaskScheduler)
         self.assertIs(
-            eng._control_task_scheduler.coordinator, coordinator)
+            eng._control_session.scheduler.coordinator, coordinator)
         self.assertEqual(sink.writes, [])
         status = eng.control_task_status()
         self.assertEqual(tuple(status.keys()), STATUS_KEYS)
@@ -374,7 +375,7 @@ class ControlTaskApiTests(_ControlEngineTestCase):
             'leds', ('player_leds',),
             [(0, {'player_leds': 1})], duration_ms=20)
         self.assertTrue(eng.control_task_start(spec)['ok'])
-        scheduler = eng._control_task_scheduler
+        scheduler = eng._control_session.scheduler
         scheduler.snapshot = mock.Mock(side_effect=RuntimeError('boom'))
         status = eng.control_task_status()
         _assert_zero_status(self, status, 'enforce')
@@ -604,7 +605,7 @@ class ControlTaskTickIntegrationTests(_ControlEngineTestCase):
         self.assertTrue(eng.control_task_start(_spec(
             'tick-driven', ('player_leds',),
             [(0, {'player_leds': 3})], duration_ms=20))['ok'])
-        scheduler = eng._control_task_scheduler
+        scheduler = eng._control_session.scheduler
         self.assertIs(scheduler.clock, clock)
         with mock.patch.object(
                 scheduler, 'tick', wraps=scheduler.tick) as tick_spy:
@@ -625,7 +626,7 @@ class ControlTaskTickIntegrationTests(_ControlEngineTestCase):
         self.assertTrue(eng.control_task_start(_spec(
             'boom', ('player_leds',),
             [(0, {'player_leds': 3})], duration_ms=20))['ok'])
-        scheduler = eng._control_task_scheduler
+        scheduler = eng._control_session.scheduler
         original_tick = scheduler.tick
         boom = mock.Mock(side_effect=RuntimeError('scheduler tick boom'))
         scheduler.tick = boom
@@ -655,7 +656,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertIs(eng.control_task_cancel_all(), None)
         self.assertTrue(coordinator.claim_active(speaker))
         self.assertEqual(sink.writes, [])
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
 
         self.assertTrue(eng.control_task_start(_spec(
             'task-a', ('trigger_left',),
@@ -700,7 +701,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
             [(0, {'trigger_right': triggers.effect_off()})],
             duration_ms=100))['ok'])
         self._tick(eng)
-        scheduler = eng._control_task_scheduler
+        scheduler = eng._control_session.scheduler
         scheduler.shutdown()
         self.assertTrue(coordinator.claim_active(speaker))
         self.assertEqual(coordinator.snapshot()['claims'], [{
@@ -810,7 +811,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         # Engine close after external release adds zero writes.
         eng._close_link(eng.link)
         self.assertEqual(len(sink.writes), writes_after_external)
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
         _assert_zero_status(
             self, eng.control_task_status(), 'enforce')
         eng.running.clear()
@@ -823,14 +824,14 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         backend = BridgeBackend(bt, control_arbiter_mode='enforce')
         backend.mic = _FakeMic()
         eng._bridge = backend
-        eng._usb_control_coordinator = None
+        eng._control_session.install_usb_coordinator(None)
         effect_off = bytes(triggers.effect_off())
         self.assertTrue(eng.control_task_start(_spec(
             'bridge-task', ('trigger_left',),
             [(0, {'trigger_left': effect_off})],
             duration_ms=100))['ok'])
         self.assertIs(
-            eng._control_task_scheduler.coordinator,
+            eng._control_session.scheduler.coordinator,
             backend.control_coordinator)
         self._tick(eng)
         self.assertEqual(len(bt.writes), 1)
@@ -859,7 +860,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         eng._close_link(link)
         self.assertEqual(len(bt.attempts), attempts_after_stop)
         self.assertEqual(link.closed, 1)
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
         eng.running.clear()
 
     def test_engine_first_close_shutdown_then_release_all_no_duplicate(self):
@@ -888,8 +889,8 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertEqual(len(sink.release_calls), 1)
         self.assertTrue(sink.release_calls[0]['ok'])
         self.assertEqual(coordinator.snapshot()['claims'], [])
-        self.assertIsNone(eng._control_task_scheduler)
-        self.assertIsNone(eng._usb_control_coordinator)
+        self.assertIsNone(eng._control_session.scheduler)
+        self.assertIsNone(eng._control_session.usb_coordinator)
         self.assertEqual(link.closed, 1)
         self.assertEqual(link.sent, [])
         self.assertIsNone(eng.status['control_error'])
@@ -920,7 +921,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertEqual(len(sink.writes), 2)
         self.assertEqual(len(sink.releases), 1)
         self.assertEqual(coordinator.snapshot()['claims'], [])
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
         self.assertIsNone(eng.status['control_error'])
         eng.running.clear()
 
@@ -934,14 +935,14 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
             'old-task', ('trigger_left',),
             [(0, {'trigger_left': effect_off})],
             duration_ms=100))['ok'])
-        old_scheduler = eng._control_task_scheduler
+        old_scheduler = eng._control_session.scheduler
         self._tick(eng)
         self.assertEqual(len(sink_a.writes), 1)
 
         coord_b = cs.ControlCoordinator(
             cs.MemoryControlSink(), mode='enforce')
         sink_b = coord_b.sink
-        eng._usb_control_coordinator = coord_b
+        eng._control_session.install_usb_coordinator(coord_b)
         clock.advance_ms(20)
         self._tick(eng)
         self.assertEqual(len(sink_a.writes), 2)
@@ -949,8 +950,8 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertEqual(coord_a.snapshot()['claims'], [])
         self.assertEqual(sink_b.writes, [])
         self.assertEqual(coord_b.snapshot()['claims'], [])
-        self.assertIsNone(eng._control_task_scheduler)
-        self.assertIsNot(eng._control_task_scheduler, old_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
+        self.assertIsNot(eng._control_session.scheduler, old_scheduler)
         _assert_zero_status(self, eng.control_task_status(), 'enforce')
 
         result = eng.control_task_start(_spec(
@@ -958,7 +959,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
             [(0, {'trigger_right': effect_off})],
             duration_ms=100))
         self.assertTrue(result['ok'])
-        new_scheduler = eng._control_task_scheduler
+        new_scheduler = eng._control_session.scheduler
         self.assertIsNot(new_scheduler, old_scheduler)
         self.assertIs(new_scheduler.coordinator, coord_b)
         status = eng.control_task_status()
@@ -983,13 +984,13 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         coord_a = cs.ControlCoordinator(sink_a, mode='enforce')
         eng._bridge = types.SimpleNamespace(
             control_coordinator=coord_a, control_snapshot=None)
-        eng._usb_control_coordinator = None
+        eng._control_session.install_usb_coordinator(None)
         effect_off = bytes(triggers.effect_off())
         self.assertTrue(eng.control_task_start(_spec(
             'bridge-old', ('trigger_left',),
             [(0, {'trigger_left': effect_off})],
             duration_ms=100))['ok'])
-        old_scheduler = eng._control_task_scheduler
+        old_scheduler = eng._control_session.scheduler
         self._tick(eng)
         self.assertEqual(len(sink_a.writes), 1)
 
@@ -1003,14 +1004,14 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertEqual(len(sink_a.releases), 1)
         self.assertEqual(coord_a.snapshot()['claims'], [])
         self.assertEqual(sink_b.writes, [])
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
         _assert_zero_status(self, eng.control_task_status(), 'enforce')
 
         self.assertTrue(eng.control_task_start(_spec(
             'bridge-new', ('trigger_right',),
             [(0, {'trigger_right': effect_off})],
             duration_ms=100))['ok'])
-        new_scheduler = eng._control_task_scheduler
+        new_scheduler = eng._control_session.scheduler
         self.assertIsNot(new_scheduler, old_scheduler)
         self.assertIs(new_scheduler.coordinator, coord_b)
         status = eng.control_task_status()
@@ -1033,7 +1034,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
             'held', ('player_leds',),
             [(0, {'player_leds': 1}), (40, {'player_leds': 2})],
             duration_ms=80))['ok'])
-        scheduler = eng._control_task_scheduler
+        scheduler = eng._control_session.scheduler
         self._tick(eng)
         self.assertEqual(len(sink.writes), 1)
 
@@ -1042,7 +1043,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         with mock.patch.object(
                 scheduler, 'tick', wraps=scheduler.tick) as tick_spy:
             with mock.patch.object(
-                    eng, '_reconcile_actuator_compensation'):
+                    eng.compensation_controller, 'reconcile'):
                 eng._tick()
             tick_spy.assert_not_called()
         self.assertEqual(len(sink.writes), 1)
@@ -1050,7 +1051,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertEqual(
             [task['task_id'] for task in status['active_tasks']],
             ['held'])
-        self.assertIs(eng._control_task_scheduler, scheduler)
+        self.assertIs(eng._control_session.scheduler, scheduler)
 
         eng.link = link
         eng._close_link(link)
@@ -1058,8 +1059,8 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertEqual(link.sent, [])
         self.assertEqual(len(sink.releases), 1)
         self.assertEqual(coordinator.snapshot()['claims'], [])
-        self.assertIsNone(eng._control_task_scheduler)
-        self.assertIsNone(eng._usb_control_coordinator)
+        self.assertIsNone(eng._control_session.scheduler)
+        self.assertIsNone(eng._control_session.usb_coordinator)
         _assert_zero_status(self, eng.control_task_status(), 'enforce')
 
         writes_after_close = len(sink.writes)
@@ -1067,7 +1068,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
                 scheduler, 'tick',
                 side_effect=AssertionError('must not tick after close')):
             with mock.patch.object(
-                    eng, '_reconcile_actuator_compensation'):
+                    eng.compensation_controller, 'reconcile'):
                 eng._tick()
                 eng._tick()
         self.assertEqual(len(sink.writes), writes_after_close)
@@ -1085,10 +1086,10 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
         self.assertTrue(eng.control_task_start(_spec(
             'first-session', ('player_leds',),
             [(0, {'player_leds': 1})], duration_ms=100))['ok'])
-        old_scheduler = eng._control_task_scheduler
+        old_scheduler = eng._control_session.scheduler
         self._tick(eng)
         eng._close_link(link1)
-        self.assertIsNone(eng._control_task_scheduler)
+        self.assertIsNone(eng._control_session.scheduler)
         self.assertEqual(coord1.snapshot()['claims'], [])
         _assert_zero_status(self, eng.control_task_status(), 'enforce')
 
@@ -1098,7 +1099,7 @@ class ControlTaskReleaseLifecycleTests(_ControlEngineTestCase):
             'second-session', ('trigger_right',),
             [(0, {'trigger_right': triggers.effect_off()})],
             duration_ms=100))['ok'])
-        new_scheduler = eng._control_task_scheduler
+        new_scheduler = eng._control_session.scheduler
         self.assertIsNot(new_scheduler, old_scheduler)
         self.assertIs(new_scheduler.coordinator, coord2)
         status = eng.control_task_status()

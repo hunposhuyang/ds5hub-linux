@@ -225,6 +225,19 @@ class _Wave4SpeakerTestCase(unittest.TestCase):
     def _block(self, value=0.4):
         return np.full((HOP, 2), value, dtype=np.float32)
 
+    @staticmethod
+    def _coord(eng):
+        return eng._speaker_stream
+
+    def _mode(self, eng):
+        return self._coord(eng).mode_view().mode
+
+    def _uses_bt(self, eng):
+        return self._coord(eng).mode_view().uses_bt_bridge
+
+    def _wake(self, eng):
+        return self._coord(eng).cue_wake
+
     def _tick(self, eng, *, patch_apply=True):
         if patch_apply:
             with mock.patch.object(eng, '_apply_speaker'), \
@@ -254,8 +267,8 @@ class DefaultDisabledSpeakerTests(_Wave4SpeakerTestCase):
             out = _FakeOut()
             eng._out = out
             eng._process_block(self._block(0.4))
-            self.assertIsNone(eng._audio_generation_state.cue_lane)
-            self.assertIsNone(eng._audio_generation_state.output_stage)
+            self.assertIsNone(eng._render_session.current().cue_lane)
+            self.assertIsNone(eng._render_session.current().output_stage)
             np.testing.assert_array_equal(
                 out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
             status = eng.speaker_cue_status()
@@ -301,8 +314,8 @@ class SpeakerPlanTruthTableTests(_Wave4SpeakerTestCase):
             'speaker_cue_enabled': True,
             'speaker_cue_delay_ms': 50,
         })
-        self.assertIsNotNone(eng._audio_generation_state.cue_lane)
-        self.assertIsNone(eng._audio_generation_state.output_stage)
+        self.assertIsNotNone(eng._render_session.current().cue_lane)
+        self.assertIsNone(eng._render_session.current().output_stage)
         status = eng.speaker_cue_status()
         self.assertTrue(status['cue_enabled'])
         self.assertFalse(status['sync_enabled'])
@@ -324,8 +337,8 @@ class SpeakerPlanTruthTableTests(_Wave4SpeakerTestCase):
             'speaker_sync_target': 'speaker',
             'speaker_cue_delay_ms': 5,
         })
-        self.assertIsNone(eng._audio_generation_state.cue_lane)
-        self.assertIsNone(eng._audio_generation_state.output_stage)
+        self.assertIsNone(eng._render_session.current().cue_lane)
+        self.assertIsNone(eng._render_session.current().output_stage)
         status = eng.speaker_cue_status()
         self.assertFalse(status['cue_enabled'])
         self.assertTrue(status['sync_enabled'])
@@ -344,7 +357,7 @@ class SpeakerPlanTruthTableTests(_Wave4SpeakerTestCase):
             'speaker_sync_target': 'haptic',
             'speaker_cue_delay_ms': 5,
         })
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         self.assertIsNone(gen.cue_lane)
         self.assertIsNotNone(gen.output_stage)
         self.assertIsNotNone(gen.output_stage.delay_ring)
@@ -428,9 +441,9 @@ class SpeakerPlanTruthTableTests(_Wave4SpeakerTestCase):
                          expected.sync_noop_no_cue)
         self.assertEqual(status['delay_clamped'], expected.delay_clamped)
         self.assertEqual(expected.sync_side, 'haptic')
-        self.assertIsNotNone(eng._audio_generation_state.output_stage)
+        self.assertIsNotNone(eng._render_session.current().output_stage)
         self.assertIsNotNone(
-            eng._audio_generation_state.output_stage.delay_ring)
+            eng._render_session.current().output_stage.delay_ring)
 
 
 class SpeakerCueModeTests(_Wave4SpeakerTestCase):
@@ -440,7 +453,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
         eng._out = out
         wl = np.full(HOP, 0.2, np.float32)
         wr = np.full(HOP, -0.1, np.float32)
-        lane = eng._audio_generation_state.cue_lane
+        lane = eng._render_session.current().cue_lane
 
         # cue_mode=None never touches the lane and keeps ch0/1 zero.
         eng.schedule_speaker_cue(
@@ -551,7 +564,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
                 eng = self._engine({'speaker_cue_enabled': True})
                 out = _FakeOut()
                 eng._out = out
-                lane = eng._audio_generation_state.cue_lane
+                lane = eng._render_session.current().cue_lane
                 eng.schedule_speaker_cue(
                     np.full(4800, 0.5, np.float32),
                     np.full(4800, 0.5, np.float32))
@@ -595,16 +608,16 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
             battery=None, dev=self._dev(virtual=True),
             stop=threading.Event())
         eng._bridge = _FakeBridge('FULL')
-        eng._refresh_bt_stream_mode()
-        self.assertTrue(eng._audio_generation_state.uses_bt_bridge)
-        gen = eng._audio_generation_state
+        self._coord(eng).refresh_mode()
+        self.assertTrue(self._uses_bt(eng))
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         ring = gen.output_stage.delay_ring
         self.assertIsNotNone(lane)
         self.assertIsNotNone(ring)
         out = _FakeOut()
         eng._out = out
-        eng._bt_stream_mode = 'FULL'
+        self._coord(eng).set_mode('FULL')
         eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
             np.full(4800, 0.5, np.float32))
@@ -614,7 +627,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
         self.assertGreater(depth_full, 0)
 
         # HAPTICS: cue paused/cleared, haptic stage/delay continuous.
-        eng._bt_stream_mode = 'HAPTICS'
+        self._coord(eng).set_mode('HAPTICS')
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['total_frames'], 0)
@@ -624,7 +637,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
             out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
 
         # Back to FULL: cue works again; ring is continuous.
-        eng._bt_stream_mode = 'FULL'
+        self._coord(eng).set_mode('FULL')
         eng.schedule_speaker_cue(
             np.full(4800, 0.25, np.float32),
             np.full(4800, 0.25, np.float32))
@@ -634,7 +647,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
         self.assertGreaterEqual(ring.status()['depth'], depth_before)
 
         # IDLE: stage paused/cleared (skipped process), cue paused.
-        eng._bt_stream_mode = 'IDLE'
+        self._coord(eng).set_mode('IDLE')
         process_calls = []
         original_process = gen.output_stage.process
 
@@ -655,7 +668,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
             out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
 
         # Resume FULL: ring starts empty; haptic delay applies to new input.
-        eng._bt_stream_mode = 'FULL'
+        self._coord(eng).set_mode('FULL')
         eng._process_block(self._block(0.4))
         np.testing.assert_allclose(out.buf[:240, 2], 0.0, atol=1e-7)
         np.testing.assert_allclose(out.buf[240:, 2], 0.2, atol=1e-6)
@@ -693,36 +706,36 @@ class SpeakerTelemetryAndModeCacheTests(_Wave4SpeakerTestCase):
         eng.running.set()
         try:
             self._tick(eng)
-            self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
+            self.assertEqual(self._mode(eng), 'HAPTICS')
 
             bridge.mode = 'full'
             self._tick(eng)
-            self.assertEqual(eng._bt_stream_mode, 'FULL')
+            self.assertEqual(self._mode(eng), 'FULL')
 
             bridge.mode = 'idle'
             self._tick(eng)
-            self.assertEqual(eng._bt_stream_mode, 'IDLE')
+            self.assertEqual(self._mode(eng), 'IDLE')
 
             # Whitespace/case normalization still maps valid modes.
             bridge.mode = '  Full  '
             self._tick(eng)
-            self.assertEqual(eng._bt_stream_mode, 'FULL')
+            self.assertEqual(self._mode(eng), 'FULL')
             bridge.mode = ' HAPTICS '
             self._tick(eng)
-            self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
+            self.assertEqual(self._mode(eng), 'HAPTICS')
 
             # Unknown/empty/non-string modes retain the last valid mode
             # instead of resetting to IDLE or crashing.
             for raw in ('', '   ', 'unexpected', None, 1):
                 bridge.mode = raw
                 self._tick(eng)
-                self.assertEqual(eng._bt_stream_mode, 'HAPTICS', raw)
+                self.assertEqual(self._mode(eng), 'HAPTICS', raw)
         finally:
             eng.running.clear()
 
     def test_stream_mode_cache_updates_retains_errors_and_link_none_idle(self):
         eng = self._engine({'connection': 'auto'})
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertEqual(self._mode(eng), 'FULL')
         bridge = _FakeBridge('HAPTICS')
         eng._bridge = bridge
         eng.link = types.SimpleNamespace(
@@ -731,36 +744,36 @@ class SpeakerTelemetryAndModeCacheTests(_Wave4SpeakerTestCase):
         eng._out = _FakeOut()
         eng.running.set()
         self._tick(eng)
-        self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
+        self.assertEqual(self._mode(eng), 'HAPTICS')
         self.assertEqual(bridge.observe_calls, [True])
 
         bridge.mode = 'IDLE'
         self._tick(eng)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
 
         bridge.mode = 'INVALID'
         self._tick(eng)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
 
         bridge.missing = True
         self._tick(eng)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
 
         bridge.missing = False
         bridge.error = RuntimeError('observe failed')
         self._tick(eng)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
 
         bridge.error = None
         bridge.mode = 'FULL'
         self._tick(eng)
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertEqual(self._mode(eng), 'FULL')
 
         # link None + BT bridge -> IDLE early return before speaker apply.
         eng.link = None
         with mock.patch.object(eng, '_apply_speaker') as apply_speaker:
             eng._tick()
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
         apply_speaker.assert_not_called()
         eng.running.clear()
 
@@ -769,7 +782,7 @@ class SpeakerTelemetryAndModeCacheTests(_Wave4SpeakerTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         out, backend = self._open_audio(eng, dev)
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertEqual(self._mode(eng), 'FULL')
         out2 = _FakeOut()
         backend.out = out2
         with mock.patch('ds5.audio.list_dualsense_cards',
@@ -778,20 +791,20 @@ class SpeakerTelemetryAndModeCacheTests(_Wave4SpeakerTestCase):
                            return_value=backend), \
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             self.assertTrue(eng._open_audio(dev))
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self.assertEqual(self._mode(eng), 'FULL')
 
         eng2 = self._engine()
         eng2._bridge = _FakeBridge('FULL')
         eng2.running.set()
         virt = self._dev(virtual=True)
         out3, _ = self._open_audio(eng2, virt)
-        self.assertEqual(eng2._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng2), 'IDLE')
         # Direct bridge path also accepts observed mode updates.
         eng2.link = types.SimpleNamespace(
             battery=None, dev=virt, stop=threading.Event())
         eng2._out = out3
         self._tick(eng2)
-        self.assertEqual(eng2._bt_stream_mode, 'FULL')
+        self.assertEqual(self._mode(eng2), 'FULL')
         eng.running.clear()
         eng2.running.clear()
 
@@ -823,9 +836,9 @@ class SpeakerTransportBridgeClassificationTests(_Wave4SpeakerTestCase):
 
         eng.running.set()
         out, _backend = self._open_audio(eng, dev)
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        gen = eng._audio_generation_state
-        self.assertFalse(gen.uses_bt_bridge)
+        self.assertEqual(self._mode(eng), 'FULL')
+        gen = eng._render_session.current()
+        self.assertFalse(self._uses_bt(eng))
         self.assertIsNotNone(gen.output_stage)
         self.assertIsNotNone(gen.output_stage.delay_ring)
         ring = gen.output_stage.delay_ring
@@ -845,9 +858,9 @@ class SpeakerTransportBridgeClassificationTests(_Wave4SpeakerTestCase):
             out.buf[240:, 2], 0.2, rtol=0, atol=1e-6)
 
         # Control-thread refresh must not flip back to a bridge mode.
-        eng._refresh_bt_stream_mode()
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        self.assertFalse(eng._audio_generation_state.uses_bt_bridge)
+        self._coord(eng).refresh_mode()
+        self.assertEqual(self._mode(eng), 'FULL')
+        self.assertFalse(self._uses_bt(eng))
         self.assertFalse(eng._has_bt_bridge_for_mode())
         eng.running.clear()
 
@@ -865,14 +878,14 @@ class SpeakerTransportBridgeClassificationTests(_Wave4SpeakerTestCase):
         self.assertEqual(eng._speaker_transport(dev), 'bt')
         self.assertFalse(eng._uses_bt_bridge_for(dev))
         self.assertFalse(eng._has_bt_bridge_for_mode())
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        self.assertFalse(eng._audio_generation_state.uses_bt_bridge)
+        self.assertEqual(self._mode(eng), 'FULL')
+        self.assertFalse(self._uses_bt(eng))
 
         eng.running.set()
         out, _backend = self._open_audio(eng, dev)
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        gen = eng._audio_generation_state
-        self.assertFalse(gen.uses_bt_bridge)
+        self.assertEqual(self._mode(eng), 'FULL')
+        gen = eng._render_session.current()
+        self.assertFalse(self._uses_bt(eng))
         ring = gen.output_stage.delay_ring
         eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
@@ -888,9 +901,9 @@ class SpeakerTransportBridgeClassificationTests(_Wave4SpeakerTestCase):
             out.buf[240:, 2], 0.2, rtol=0, atol=1e-6)
 
         # Refresh with no active bridge keeps FULL (never IDLE).
-        eng._refresh_bt_stream_mode()
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        self.assertFalse(eng._audio_generation_state.uses_bt_bridge)
+        self._coord(eng).refresh_mode()
+        self.assertEqual(self._mode(eng), 'FULL')
+        self.assertFalse(self._uses_bt(eng))
 
         # A stale, non-running bridge object must not turn raw BT into a
         # bridge stream either.
@@ -899,8 +912,8 @@ class SpeakerTransportBridgeClassificationTests(_Wave4SpeakerTestCase):
         eng._bridge = stale
         self.assertFalse(eng._uses_bt_bridge_for(dev))
         self.assertFalse(eng._has_bt_bridge_for_mode())
-        eng._refresh_bt_stream_mode()
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
+        self._coord(eng).refresh_mode()
+        self.assertEqual(self._mode(eng), 'FULL')
         eng.running.clear()
 
 
@@ -913,7 +926,7 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
             'speaker_cue_delay_ms': 5,
         })
         eng.running.set()
-        gen1 = eng._audio_generation_state
+        gen1 = eng._render_session.current()
         lane1 = gen1.cue_lane
         stage1 = gen1.output_stage
         ring1 = stage1.delay_ring
@@ -935,11 +948,11 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
         self.assertEqual(status['queued'], 0)
         self.assertEqual(status['playing'], 0)
         self.assertEqual(status['total_frames'], 0)
-        self.assertIsNone(eng._audio_generation_state.cue_lane)
-        self.assertIsNone(eng._audio_generation_state.output_stage)
+        self.assertIsNone(eng._render_session.current().cue_lane)
+        self.assertIsNone(eng._render_session.current().output_stage)
 
         new_out, _backend = self._open_audio(eng, self._dev(virtual=False))
-        gen2 = eng._audio_generation_state
+        gen2 = eng._render_session.current()
         self.assertEqual(gen2.token, gen1.token + 2)
         self.assertIsNotNone(gen2.cue_lane)
         self.assertIsNotNone(gen2.output_stage)
@@ -960,8 +973,8 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
     def test_inflight_old_generation_block_does_not_advance_new_lane(self):
         eng = self._engine({'speaker_cue_enabled': True})
         eng.running.set()
-        old_gen = eng._audio_generation
-        old_lane = eng._audio_generation_state.cue_lane
+        old_gen = eng._render_session.current_token()
+        old_lane = eng._render_session.current().cue_lane
         entered = threading.Event()
         release = threading.Event()
 
@@ -989,7 +1002,7 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
         self.assertTrue(entered.wait(1.0))
 
         new_out, _ = self._open_audio(eng, self._dev(virtual=False))
-        new_gen = eng._audio_generation_state
+        new_gen = eng._render_session.current()
         new_lane = new_gen.cue_lane
         self.assertIsNot(new_lane, old_lane)
         eng._out = new_out
@@ -1005,7 +1018,7 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
         self.assertEqual(new_lane.status()['playing'], 0)
         self.assertIsNone(old_out.buf)
         self.assertIsNone(new_out.buf)
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         eng.running.clear()
 
     def test_stale_token_block_does_not_advance_new_generation(self):
@@ -1013,10 +1026,10 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         self._open_audio(eng, dev)
-        old_gen = eng._audio_generation
-        old_lane = eng._audio_generation_state.cue_lane
+        old_gen = eng._render_session.current_token()
+        old_lane = eng._render_session.current().cue_lane
         new_out, backend = self._open_audio(eng, dev)
-        new_gen = eng._audio_generation_state
+        new_gen = eng._render_session.current()
         new_lane = new_gen.cue_lane
         eng._out = new_out
         eng.schedule_speaker_cue(
@@ -1028,7 +1041,7 @@ class SpeakerLifecycleTests(_Wave4SpeakerTestCase):
         self.assertEqual(clock.position, pos_before)
         self.assertEqual(new_lane.status()['queued'], 1)
         self.assertEqual(old_lane.status()['queued'], 0)
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         self.assertIsNone(new_out.buf)
         eng._process_block(self._block(0.4), token=new_gen.token)
         self.assertEqual(new_lane.status()['queued'], 0)
@@ -1050,9 +1063,9 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         eng.link = types.SimpleNamespace(
             battery=None, dev=dev, stop=threading.Event())
         eng._bridge = _FakeBridge(mode)
-        eng._refresh_bt_stream_mode()
-        self.assertTrue(eng._audio_generation_state.uses_bt_bridge)
-        self.assertEqual(eng._bt_stream_mode, mode)
+        self._coord(eng).refresh_mode()
+        self.assertTrue(self._uses_bt(eng))
+        self.assertEqual(self._mode(eng), mode)
         out = _FakeOut()
         eng._out = out
         return eng, out
@@ -1060,18 +1073,18 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
     @staticmethod
     def _set_bridge_mode(eng, mode):
         eng._bridge.mode = mode
-        eng._refresh_bt_stream_mode()
+        eng._speaker_stream.refresh_mode()
 
     def test_bt_idle_new_cue_wakes_and_full_continues(self):
         eng, out = self._bt_engine('IDLE')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         self.assertFalse(lane.has_work())
         eng.schedule_speaker_cue(
             np.full(1440, 0.5, np.float32),
             np.full(1440, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         self.assertTrue(lane.has_work())
         self.assertEqual(lane.status()['queued'], 1)
         self.assertEqual(lane.status()['playing'], 0)
@@ -1086,36 +1099,36 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         # Haptic channels are unchanged by the wake path.
         np.testing.assert_allclose(out.buf[:, 2], 0.2, atol=1e-6)
         np.testing.assert_allclose(out.buf[:, 3], 0.2, atol=1e-6)
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
 
         # Bridge observes speaker_active and reports FULL: wake clears,
         # playback continues through the normal FULL gate.
         self._set_bridge_mode(eng, 'FULL')
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        self.assertFalse(gen.cue_wake)
+        self.assertEqual(self._mode(eng), 'FULL')
+        self.assertFalse(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
         self.assertGreater(
             float(np.max(np.abs(out.buf[:, 0]))), 0.4)
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['total_frames'], 0)
         self.assertFalse(lane.has_work())
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         eng._process_block(self._block(0.4))
         np.testing.assert_array_equal(
             out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
 
     def test_bt_idle_cue_completion_clears_wake_and_can_rearm(self):
         eng, out = self._bt_engine('IDLE')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         eng.schedule_speaker_cue(
             np.full(100, 0.5, np.float32),
             np.full(100, -0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         self.assertTrue(lane.has_work())
 
         eng._process_block(self._block(0.4))
@@ -1128,11 +1141,11 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
             out.buf[100:, 0:2],
             np.zeros((HOP - 100, 2), dtype=np.float32))
         self.assertFalse(lane.has_work())
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
         # Empty IDLE block stays paused/silent and does not wake.
         eng._process_block(self._block(0.4))
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         np.testing.assert_array_equal(
             out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
 
@@ -1140,11 +1153,11 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         eng.schedule_speaker_cue(
             np.full(480, 0.25, np.float32),
             np.full(480, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertGreater(
             float(np.max(np.abs(out.buf[:, 0]))), 0.1)
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
     def test_bt_haptics_new_cue_wakes_and_old_cue_still_pauses(self):
         eng, out = self._bt_engine('HAPTICS', extra={
@@ -1152,13 +1165,13 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
             'speaker_sync_target': 'haptic',
             'speaker_cue_delay_ms': 5,
         })
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         ring = gen.output_stage.delay_ring
         eng.schedule_speaker_cue(
             np.full(1440, 0.5, np.float32),
             np.full(1440, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
 
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
@@ -1167,19 +1180,19 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         self.assertGreater(ring.status()['depth'], 0)
         np.testing.assert_allclose(out.buf[:240, 2], 0.0, atol=1e-7)
         np.testing.assert_allclose(out.buf[240:, 2], 0.2, atol=1e-6)
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
 
         self._set_bridge_mode(eng, 'FULL')
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
         self.assertGreater(
             float(np.max(np.abs(out.buf[:, 0]))), 0.4)
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
         # FULL-active cue switching to HAPTICS still pauses and clears it.
         self._set_bridge_mode(eng, 'HAPTICS')
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['queued'], 0)
@@ -1191,24 +1204,24 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         for mode in ('HAPTICS', 'IDLE'):
             with self.subTest(mode=mode):
                 eng, out = self._bt_engine('FULL')
-                gen = eng._audio_generation_state
+                gen = eng._render_session.current()
                 lane = gen.cue_lane
                 eng.schedule_speaker_cue(
                     np.full(4800, 0.5, np.float32),
                     np.full(4800, 0.5, np.float32))
-                self.assertFalse(gen.cue_wake)
+                self.assertFalse(self._wake(eng))
                 eng._process_block(self._block(0.4))
                 self.assertEqual(lane.status()['playing'], 1)
-                self.assertFalse(gen.cue_wake)
+                self.assertFalse(self._wake(eng))
 
                 self._set_bridge_mode(eng, mode)
-                self.assertEqual(eng._bt_stream_mode, mode)
-                self.assertFalse(gen.cue_wake)
+                self.assertEqual(self._mode(eng), mode)
+                self.assertFalse(self._wake(eng))
                 eng._process_block(self._block(0.4))
                 self.assertEqual(lane.status()['playing'], 0)
                 self.assertEqual(lane.status()['queued'], 0)
                 self.assertEqual(lane.status()['total_frames'], 0)
-                self.assertFalse(gen.cue_wake)
+                self.assertFalse(self._wake(eng))
                 np.testing.assert_array_equal(
                     out.buf[:, 0:2],
                     np.zeros((HOP, 2), dtype=np.float32))
@@ -1217,15 +1230,15 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         for trigger in ('hold', 'disabled', 'sink_mute'):
             with self.subTest(trigger=trigger):
                 eng, out = self._bt_engine('IDLE')
-                gen = eng._audio_generation_state
+                gen = eng._render_session.current()
                 lane = gen.cue_lane
                 eng.schedule_speaker_cue(
                     np.full(4800, 0.5, np.float32),
                     np.full(4800, 0.5, np.float32))
-                self.assertTrue(gen.cue_wake)
+                self.assertTrue(self._wake(eng))
                 eng._process_block(self._block(0.4))
                 self.assertEqual(lane.status()['playing'], 1)
-                self.assertTrue(gen.cue_wake)
+                self.assertTrue(self._wake(eng))
 
                 if trigger == 'hold':
                     eng._calibration_hold = True
@@ -1234,7 +1247,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
                 else:
                     eng._sink_mute = True
                 eng._process_block(self._block(0.4))
-                self.assertFalse(gen.cue_wake)
+                self.assertFalse(self._wake(eng))
                 self.assertEqual(lane.status()['queued'], 0)
                 self.assertEqual(lane.status()['playing'], 0)
                 self.assertEqual(lane.status()['total_frames'], 0)
@@ -1250,7 +1263,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
                 eng.schedule_speaker_cue(
                     np.full(960, 0.25, np.float32),
                     np.full(960, 0.25, np.float32))
-                self.assertTrue(gen.cue_wake)
+                self.assertTrue(self._wake(eng))
                 eng._process_block(self._block(0.4))
                 self.assertGreater(
                     float(np.max(np.abs(out.buf[:, 0]))), 0.0)
@@ -1258,32 +1271,32 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
 
     def test_cue_wake_cleared_by_clear_and_cancel(self):
         eng, out = self._bt_engine('IDLE')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
             np.full(4800, 0.5, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         eng.clear_speaker_cues()
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         self.assertEqual(lane.status()['queued'], 0)
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['total_frames'], 0)
         eng._process_block(self._block(0.4))
         np.testing.assert_array_equal(
             out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
         eng, out = self._bt_engine('IDLE')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         tok = eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
             np.full(4800, 0.5, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         self.assertTrue(eng.cancel_speaker_cue(tok))
         eng._process_block(self._block(0.4))
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         self.assertEqual(lane.status()['queued'], 0)
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['total_frames'], 0)
@@ -1291,7 +1304,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         np.testing.assert_array_equal(
             out.buf[:, 0:2], np.zeros((HOP, 2), dtype=np.float32))
         eng._process_block(self._block(0.4))
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
     def _bt_pipeline_engine(self, pipeline):
         eng = self._engine({
@@ -1302,34 +1315,34 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         eng.link = types.SimpleNamespace(
             battery=None, dev=dev, stop=threading.Event())
         eng._bridge = _PipelineBridge(pipeline)
-        eng._refresh_bt_stream_mode()
-        self.assertTrue(eng._audio_generation_state.uses_bt_bridge)
+        self._coord(eng).refresh_mode()
+        self.assertTrue(self._uses_bt(eng))
         out = _FakeOut()
         eng._out = out
         return eng, out
 
     def _assert_full_cue_replaced_in_switch_window(self, mode):
         eng, out = self._bt_engine('FULL')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         old_token = eng.schedule_speaker_cue(
             np.full(4800, 0.75, np.float32),
             np.full(4800, -0.75, np.float32))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
         self.assertGreater(
             float(np.max(np.abs(out.buf[:, 0]))), 0.7)
 
         # Switch mode and enqueue cue B before the next audio block: the
         # still-untouched FULL cue A must not be resurrected by the new wake.
         self._set_bridge_mode(eng, mode)
-        self.assertEqual(eng._bt_stream_mode, mode)
+        self.assertEqual(self._mode(eng), mode)
         new_token = eng.schedule_speaker_cue(
             np.full(4800, 0.25, np.float32),
             np.full(4800, 0.125, np.float32))
         self.assertGreater(new_token, old_token)
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         self.assertFalse(eng.cancel_speaker_cue(old_token))
         status = lane.status()
         self.assertEqual(status['queued'], 1)
@@ -1341,7 +1354,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         self.assertEqual(status['queued'], 0)
         self.assertEqual(status['playing'], 1)
         self.assertEqual(status['total_frames'], 4800)
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         # Output ch0/1 contain only cue B; old cue A is gone.
         np.testing.assert_allclose(
             out.buf[:, 0], 0.25, rtol=0, atol=1e-6)
@@ -1362,7 +1375,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         for mode in ('IDLE', 'HAPTICS'):
             with self.subTest(mode=mode):
                 eng, out = self._bt_engine('FULL')
-                gen = eng._audio_generation_state
+                gen = eng._render_session.current()
                 lane = gen.cue_lane
                 eng.schedule_speaker_cue(
                     np.full(4800, 0.5, np.float32),
@@ -1371,7 +1384,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
 
                 def process_and_retag(left, right):
                     result = original_process(left, right)
-                    eng._bt_stream_mode = mode
+                    self._coord(eng).set_mode(mode)
                     return result
 
                 eng._engine.process = process_and_retag
@@ -1379,14 +1392,14 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
                 # The block started FULL, so stage and cue both use FULL;
                 # a mid-block mode refresh must not pause-clear the cue.
                 self.assertEqual(lane.status()['playing'], 1)
-                self.assertFalse(gen.cue_wake)
+                self.assertFalse(self._wake(eng))
                 self.assertGreater(
                     float(np.max(np.abs(out.buf[:, 0]))), 0.4)
 
                 # The next block snapshots the new mode and clears the
                 # still-unwoken FULL cue as usual.
                 eng._engine.process = original_process
-                self.assertEqual(eng._bt_stream_mode, mode)
+                self.assertEqual(self._mode(eng), mode)
                 eng._process_block(self._block(0.4))
                 self.assertEqual(lane.status()['playing'], 0)
                 self.assertEqual(lane.status()['queued'], 0)
@@ -1403,13 +1416,13 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         pipeline.restore(
             activity_started=True, mode=STREAM_MODE_IDLE, generation=1)
         eng, out = self._bt_pipeline_engine(pipeline)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
-        gen = eng._audio_generation_state
+        self.assertEqual(self._mode(eng), 'IDLE')
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         eng.schedule_speaker_cue(
             np.full(1440, 0.5, np.float32),
             np.full(1440, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
         self.assertGreater(
@@ -1423,9 +1436,9 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         self.assertGreater(metrics['speaker_active_until'], now)
         self.assertGreater(metrics['generation'], 1)
 
-        eng._refresh_bt_stream_mode()
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        self.assertFalse(gen.cue_wake)
+        self._coord(eng).refresh_mode()
+        self.assertEqual(self._mode(eng), 'FULL')
+        self.assertFalse(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
         self.assertEqual(lane.status()['queued'], 0)
@@ -1438,13 +1451,13 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         pipeline.restore(
             activity_started=True, mode=STREAM_MODE_HAPTICS, generation=1)
         eng, out = self._bt_pipeline_engine(pipeline)
-        self.assertEqual(eng._bt_stream_mode, 'HAPTICS')
-        gen = eng._audio_generation_state
+        self.assertEqual(self._mode(eng), 'HAPTICS')
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         eng.schedule_speaker_cue(
             np.full(1440, 0.5, np.float32),
             np.full(1440, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
         self.assertGreater(
@@ -1458,9 +1471,9 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         self.assertGreater(metrics['speaker_active_until'], now)
         self.assertGreater(metrics['generation'], 1)
 
-        eng._refresh_bt_stream_mode()
-        self.assertEqual(eng._bt_stream_mode, 'FULL')
-        self.assertFalse(gen.cue_wake)
+        self._coord(eng).refresh_mode()
+        self.assertEqual(self._mode(eng), 'FULL')
+        self.assertFalse(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
         self.assertEqual(lane.status()['queued'], 0)
@@ -1469,7 +1482,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
 
     def test_schedule_prepare_runs_outside_audio_io_lock(self):
         eng, _out = self._bt_engine('IDLE')
-        lane = eng._audio_generation_state.cue_lane
+        lane = eng._render_session.current().cue_lane
         original = lane.prepare_enqueue
         entered = threading.Event()
         release = threading.Event()
@@ -1510,13 +1523,13 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
 
     def test_schedule_cue_stale_generation_rejected_without_commit(self):
         eng, _out = self._bt_engine('IDLE')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         original = lane.prepare_enqueue
 
         def racing_prepare(*args, **kwargs):
             prepared = original(*args, **kwargs)
-            eng._invalidate_audio_generation(clear_objects=False)
+            eng._render_session.invalidate(clear_objects=False)
             return prepared
 
         with mock.patch.object(
@@ -1531,23 +1544,23 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         self.assertEqual(lane.status()['playing'], 0)
         self.assertEqual(lane.status()['total_frames'], 0)
         self.assertFalse(lane.has_work())
-        self.assertFalse(gen.cue_wake)
+        self.assertFalse(self._wake(eng))
 
     def test_bt_idle_wake_keeps_previous_wake_work_when_scheduling_again(self):
         eng, out = self._bt_engine('IDLE')
-        gen = eng._audio_generation_state
+        gen = eng._render_session.current()
         lane = gen.cue_lane
         eng.schedule_speaker_cue(
             np.full(4800, 0.25, np.float32),
             np.full(4800, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         eng._process_block(self._block(0.4))
         self.assertEqual(lane.status()['playing'], 1)
 
         eng.schedule_speaker_cue(
             np.full(4800, 0.25, np.float32),
             np.full(4800, 0.25, np.float32))
-        self.assertTrue(gen.cue_wake)
+        self.assertTrue(self._wake(eng))
         status = lane.status()
         self.assertEqual(status['playing'], 1)
         self.assertEqual(status['queued'], 1)
@@ -1562,6 +1575,32 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         np.testing.assert_allclose(
             out.buf[:, 1], 0.5, rtol=0, atol=1e-6)
 
+    def test_retire_current_generation_compat_keeps_binding_and_cue_usable(self):
+        eng, out = self._bt_engine('IDLE')
+        gen = eng._render_session.current()
+        lane = gen.cue_lane
+        coord = self._coord(eng)
+        eng._enqueue_retired_generation_locked(gen)
+        self.assertIs(eng._render_session.current(), gen)
+        self.assertEqual(eng._render_session.pending_cleanup_snapshot()['total'], 0)
+        self.assertEqual(coord.current_token, gen.token)
+        self.assertIs(coord.binding_view().lane, lane)
+        decision = coord.authorize_block(gen.token, basic_playable=True)
+        self.assertFalse(decision.stale)
+        self.assertIs(decision.lane, lane)
+        token = eng.schedule_speaker_cue(
+            np.full(1440, 0.5, np.float32),
+            np.full(1440, 0.25, np.float32))
+        self.assertEqual(token, 1)
+        self.assertTrue(self._wake(eng))
+        self.assertTrue(lane.has_work())
+        eng._process_block(self._block(0.4))
+        self.assertEqual(lane.status()['playing'], 1)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 0]))), 0.4)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 1]))), 0.2)
+
     def test_reopen_and_teardown_clear_cue_wake(self):
         eng = self._engine({
             'connection': 'bt',
@@ -1572,35 +1611,61 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
         eng.link = types.SimpleNamespace(
             battery=None, dev=dev, stop=threading.Event())
         eng._bridge = _FakeBridge('IDLE')
-        eng._refresh_bt_stream_mode()
-        gen1 = eng._audio_generation_state
+        coord = self._coord(eng)
+        coord.refresh_mode()
+        gen1 = eng._render_session.current()
+        self.assertEqual(coord.current_token, gen1.token)
+        self.assertTrue(self._uses_bt(eng))
         self.assertTrue(gen1.uses_bt_bridge)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
         eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
             np.full(4800, 0.5, np.float32))
+        self.assertTrue(self._wake(eng))
         self.assertTrue(gen1.cue_wake)
+        self.assertTrue(gen1.cue_lane.has_work())
 
         out1, _backend = self._open_audio(eng, dev)
-        gen2 = eng._audio_generation_state
+        gen2 = eng._render_session.current()
         self.assertIsNot(gen1, gen2)
-        self.assertFalse(gen1.cue_wake)
-        self.assertFalse(gen2.cue_wake)
+        self.assertFalse(self._wake(eng))
+        self.assertEqual(coord.current_token, gen2.token)
+        self.assertNotEqual(coord.binding_view().token, gen1.token)
+        self.assertTrue(self._uses_bt(eng))
         self.assertTrue(gen2.uses_bt_bridge)
-        self.assertEqual(eng._bt_stream_mode, 'IDLE')
+        self.assertEqual(self._mode(eng), 'IDLE')
+        # Old generation binding retired: cannot authorize and its lane is
+        # empty; only the new generation binding is live.
+        old_decision = coord.authorize_block(
+            gen1.token, basic_playable=True)
+        self.assertTrue(old_decision.stale)
+        self.assertIsNone(old_decision.lane)
+        self.assertFalse(old_decision.active)
+        self.assertFalse(gen1.cue_wake)
         self.assertEqual(gen1.cue_lane.status()['total_frames'], 0)
+        self.assertFalse(gen1.cue_lane.has_work())
 
         eng._out = out1
         eng.schedule_speaker_cue(
             np.full(4800, 0.5, np.float32),
             np.full(4800, 0.5, np.float32))
+        self.assertTrue(self._wake(eng))
         self.assertTrue(gen2.cue_wake)
         eng._teardown_pipeline()
-        self.assertFalse(gen2.cue_wake)
-        current = eng._audio_generation_state
-        self.assertFalse(current.cue_wake)
+        self.assertFalse(self._wake(eng))
+        current = eng._render_session.current()
+        self.assertEqual(coord.current_token, current.token)
+        self.assertNotEqual(coord.current_token, gen2.token)
+        self.assertFalse(self._wake(eng))
         self.assertIsNone(current.cue_lane)
+        self.assertFalse(gen2.cue_wake)
+        stale_decision = coord.authorize_block(
+            gen2.token, basic_playable=True)
+        self.assertTrue(stale_decision.stale)
+        self.assertIsNone(stale_decision.lane)
+        self.assertFalse(stale_decision.active)
         self.assertEqual(gen2.cue_lane.status()['total_frames'], 0)
+        self.assertFalse(gen2.cue_lane.has_work())
         eng.running.clear()
 
 

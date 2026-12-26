@@ -242,9 +242,11 @@ class DefaultDisabledTests(_WaveformEngineTestCase):
                 mock.patch('ds5.haptic_assets.HapticAssetLibrary.list_assets',
                            side_effect=AssertionError('must not call')):
             eng = self._engine()
-            self.assertIsNone(eng._haptic_bus)
-            self.assertIsNone(eng._audio_generation_state.haptic_bus)
-            self.assertIsNone(eng._audio_generation_state.waveform_player)
+            self.assertIsNone(eng.waveform_runtime)
+            gen = eng._render_session.current()
+            self.assertIsNone(gen.waveform_runtime)
+            self.assertIsNone(gen.haptic_bus)
+            self.assertIsNone(gen.waveform_player)
             status = eng.waveform_status()
             self.assertEqual(tuple(status.keys()), STATUS_FIELDS)
             self.assertFalse(status['enabled'])
@@ -283,9 +285,13 @@ class CombinationMatrixTests(_WaveformEngineTestCase):
                 mock.patch('ds5.haptic_assets.HapticAssetLibrary',
                            side_effect=AssertionError('must not construct')):
             eng = self._engine({'waveform_bus_enabled': True})
-            self.assertIsInstance(eng._haptic_bus, HapticBus)
-            gen = eng._audio_generation_state
-            self.assertIs(gen.haptic_bus, eng._haptic_bus)
+            runtime = eng.waveform_runtime
+            self.assertIsNotNone(runtime)
+            self.assertIsInstance(runtime.bus, HapticBus)
+            gen = eng._render_session.current()
+            self.assertIs(gen.waveform_runtime, runtime)
+            self.assertIs(gen.haptic_bus, runtime.bus)
+            self.assertIsNone(runtime.player)
             self.assertIsNone(gen.waveform_player)
             status = eng.waveform_status()
             self.assertFalse(status['enabled'])
@@ -312,8 +318,9 @@ class CombinationMatrixTests(_WaveformEngineTestCase):
                 'haptic_waveform_enabled': True,
                 'haptic_assets_dir': str(self.assets),
             })
-            self.assertIsNone(eng._haptic_bus)
-            gen = eng._audio_generation_state
+            self.assertIsNone(eng.waveform_runtime)
+            gen = eng._render_session.current()
+            self.assertIsNone(gen.waveform_runtime)
             self.assertIsNone(gen.haptic_bus)
             self.assertIsNone(gen.waveform_player)
             status = eng.waveform_status()
@@ -336,13 +343,15 @@ class CombinationMatrixTests(_WaveformEngineTestCase):
             'haptic_waveform_max_voices': 3,
             'haptic_waveform_seed': 1234,
         }))
-        gen = eng._audio_generation_state
-        self.assertIsInstance(gen.haptic_bus, HapticBus)
-        self.assertIsInstance(gen.waveform_player, WaveformPlayer)
-        self.assertIs(eng._haptic_bus, gen.haptic_bus)
-        self.assertEqual(gen.haptic_bus.snapshot()['sources'], 1)
-        self.assertEqual(gen.waveform_player.max_voices, 3)
-        self.assertEqual(gen.waveform_player.rate, 48000)
+        gen = eng._render_session.current()
+        runtime = eng.waveform_runtime
+        self.assertIs(gen.waveform_runtime, runtime)
+        self.assertIsInstance(runtime.bus, HapticBus)
+        self.assertIsInstance(runtime.player, WaveformPlayer)
+        self.assertTrue(runtime.attached)
+        self.assertEqual(runtime.bus.snapshot()['sources'], 1)
+        self.assertEqual(runtime.player.max_voices, 3)
+        self.assertEqual(runtime.player.rate, 48000)
         status = eng.waveform_status()
         self.assertTrue(status['enabled'])
         self.assertTrue(status['bus_enabled'])
@@ -351,13 +360,13 @@ class CombinationMatrixTests(_WaveformEngineTestCase):
         self.assertTrue(status['assets_ok'])
         self.assertEqual(status['asset_count'], 1)
         self.assertIsNone(status['library_error'])
-        self.assertEqual(gen.waveform_library.default_seed, 1234)
+        self.assertEqual(runtime.library.default_seed, 1234)
         # Idempotent sync does not add another source.
-        eng._sync_haptic_bus(force=False)
-        eng._sync_haptic_bus(force=False)
-        self.assertEqual(gen.haptic_bus.snapshot()['sources'], 1)
-        self.assertIs(gen.haptic_bus._sources[0][1],
-                      gen.waveform_player)
+        eng.sync_waveform_runtime(force=False)
+        eng.sync_waveform_runtime(force=False)
+        self.assertEqual(runtime.bus.snapshot()['sources'], 1)
+        self.assertTrue(runtime.bus.has_source(runtime.player))
+        self.assertTrue(runtime.attached)
 
     def test_max_voices_is_min_of_config_and_hard_limit_eight(self):
         self._write_asset()
@@ -367,22 +376,20 @@ class CombinationMatrixTests(_WaveformEngineTestCase):
                 eng = self._engine(self._both({
                     'haptic_waveform_max_voices': configured}))
                 self.assertEqual(
-                    eng._audio_generation_state.waveform_player.max_voices,
-                    expected)
+                    eng.waveform_runtime.player.max_voices, expected)
         # Raw config values beyond the hard limit still clamp to 8.
         eng2 = self._engine(self._both())
         eng2.config.data['haptic_waveform_max_voices'] = 99
-        eng2._sync_haptic_bus(force=True)
-        self.assertEqual(
-            eng2._audio_generation_state.waveform_player.max_voices, 8)
+        eng2.sync_waveform_runtime(force=True)
+        self.assertEqual(eng2.waveform_runtime.player.max_voices, 8)
 
 
 class AssetErrorsTests(_WaveformEngineTestCase):
     def test_empty_assets_dir_reports_asset_dir_missing(self):
         eng = self._engine(self._both({'haptic_assets_dir': ''}))
-        gen = eng._audio_generation_state
-        self.assertIsNotNone(gen.haptic_bus)
-        self.assertIsNotNone(gen.waveform_player)
+        runtime = eng.waveform_runtime
+        self.assertIsNotNone(runtime.bus)
+        self.assertIsNotNone(runtime.player)
         status = eng.waveform_status()
         self.assertTrue(status['enabled'])
         self.assertTrue(status['player_attached'])
@@ -456,7 +463,7 @@ class EngineApiTests(_WaveformEngineTestCase):
         played = eng.waveform_play('tone')
         self.assertEqual(played, {
             'ok': True, 'play_id': 1, 'error': None, 'message': ''})
-        player = eng._audio_generation_state.waveform_player
+        player = eng.waveform_runtime.player
         self.assertEqual(player.status()['queued'], 1)
 
         req = WaveformRequest(
@@ -505,9 +512,9 @@ class EngineApiTests(_WaveformEngineTestCase):
         out = _FakeOut()
         eng._out = out
         self.assertTrue(eng.waveform_play('tone')['ok'])
-        gen = eng._audio_generation_state
+        runtime = eng.waveform_runtime
         with mock.patch.object(
-                gen.waveform_library, 'resolve',
+                runtime.library, 'resolve',
                 side_effect=AssertionError('audio thread must not decode')):
             eng._process_block(self._block(0.0))
         self.assertIsNotNone(out.buf)
@@ -517,11 +524,12 @@ class EngineApiTests(_WaveformEngineTestCase):
     def test_status_after_teardown_player_attached_false_and_old_reset(self):
         self._write_asset()
         eng = self._engine(self._both())
-        gen = eng._audio_generation_state
-        bus = gen.haptic_bus
-        player = gen.waveform_player
+        gen = eng._render_session.current()
+        runtime = gen.waveform_runtime
+        bus = runtime.bus
+        player = runtime.player
         self.assertTrue(eng.waveform_play('tone')['ok'])
-        library = gen.waveform_library
+        library = runtime.library
         self.assertIsNotNone(library)
         self.assertEqual(player.status()['queued'], 1)
         eng.running.set()
@@ -530,7 +538,8 @@ class EngineApiTests(_WaveformEngineTestCase):
         self.assertEqual(player.status()['voices'], 0)
         self.assertIsNone(library._root_fd)
         self.assertFalse(eng.waveform_status()['player_attached'])
-        self.assertEqual(gen.haptic_bus.snapshot()['sources'], 1)
+        self.assertEqual(bus.snapshot()['sources'], 1)
+        self.assertTrue(runtime.released)
         eng.running.clear()
 
 
@@ -541,9 +550,10 @@ class GenerationOwnershipTests(_WaveformEngineTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         out1, backend = self._open_audio(eng, dev)
-        gen1 = eng._audio_generation_state
-        bus1 = gen1.haptic_bus
-        player1 = gen1.waveform_player
+        gen1 = eng._render_session.current()
+        runtime1 = gen1.waveform_runtime
+        bus1 = runtime1.bus
+        player1 = runtime1.player
         self.assertEqual(bus1.snapshot()['sources'], 1)
         self.assertTrue(eng.waveform_play('tone')['ok'])
         self.assertEqual(player1.status()['queued'], 1)
@@ -557,19 +567,21 @@ class GenerationOwnershipTests(_WaveformEngineTestCase):
                            return_value=backend), \
                 mock.patch.object(engine_mod.threading, 'Thread', _NoThread):
             self.assertTrue(eng._open_audio(dev))
-        gen2 = eng._audio_generation_state
+        gen2 = eng._render_session.current()
+        runtime2 = gen2.waveform_runtime
         self.assertEqual(gen2.token, old_token + 1)
-        self.assertIsNot(gen2.haptic_bus, bus1)
-        self.assertIsNot(gen2.waveform_player, player1)
-        self.assertEqual(gen2.haptic_bus.snapshot()['sources'], 1)
+        self.assertIsNot(runtime2, runtime1)
+        self.assertIsNot(runtime2.bus, bus1)
+        self.assertIsNot(runtime2.player, player1)
+        self.assertEqual(runtime2.bus.snapshot()['sources'], 1)
         self.assertEqual(bus1.snapshot()['sources'], 1)
         self.assertEqual(player1.status()['queued'], 0)
-        self.assertEqual(eng._haptic_bus, gen2.haptic_bus)
+        self.assertIs(eng.waveform_runtime, runtime2)
         self.assertEqual(eng.waveform_status()['player_attached'], True)
         # New generation accepts playback; stale token does not advance it.
         self.assertTrue(eng.waveform_play('tone')['ok'])
-        new_player = gen2.waveform_player
-        new_bus = gen2.haptic_bus
+        new_player = runtime2.player
+        new_bus = runtime2.bus
         self.assertEqual(new_player.status()['queued'], 1)
         clock = eng._sample_clock
         before = clock.position
@@ -578,7 +590,7 @@ class GenerationOwnershipTests(_WaveformEngineTestCase):
         self.assertEqual(clock.position, before)
         self.assertEqual(new_player.status()['queued'], 1)
         self.assertEqual(new_player.status()['started'], 0)
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         self.assertIsNone(out2.buf)
         eng._process_block(self._block(0.4), token=gen2.token)
         self.assertEqual(new_player.status()['queued'], 0)
@@ -593,9 +605,10 @@ class GenerationOwnershipTests(_WaveformEngineTestCase):
         eng.running.set()
         dev = self._dev(virtual=False)
         self._open_audio(eng, dev)
-        old_gen = eng._audio_generation
-        old_bus = eng._audio_generation_state.haptic_bus
-        old_player = eng._audio_generation_state.waveform_player
+        old_gen = eng._render_session.current_token()
+        old_runtime = eng._render_session.current().waveform_runtime
+        old_bus = old_runtime.bus
+        old_player = old_runtime.player
         blocking = _BlockingDsp()
         eng._engine = blocking
         old_out = _FakeOut()
@@ -614,9 +627,10 @@ class GenerationOwnershipTests(_WaveformEngineTestCase):
         self.assertTrue(blocking.entered.wait(1.0))
 
         out2, backend = self._open_audio(eng, dev)
-        new_gen = eng._audio_generation_state
-        new_player = new_gen.waveform_player
-        new_bus = new_gen.haptic_bus
+        new_gen = eng._render_session.current()
+        new_runtime = new_gen.waveform_runtime
+        new_player = new_runtime.player
+        new_bus = new_runtime.bus
         self.assertIsNot(new_bus, old_bus)
         self.assertIsNot(new_player, old_player)
         self.assertTrue(eng.waveform_play('tone')['ok'])
@@ -630,22 +644,25 @@ class GenerationOwnershipTests(_WaveformEngineTestCase):
         self.assertEqual(new_player.status()['started'], 0)
         self.assertIsNone(old_out.buf)
         self.assertIsNone(out2.buf)
-        self.assertEqual(eng._stale_blocks, 1)
+        self.assertEqual(eng._render_session.stale_blocks, 1)
         eng.running.clear()
 
     def test_sync_force_replaces_current_generation_without_duplicate_sources(
             self):
         self._write_asset()
         eng = self._engine(self._both())
-        gen = eng._audio_generation_state
-        old_bus = gen.haptic_bus
-        old_player = gen.waveform_player
+        gen = eng._render_session.current()
+        runtime = gen.waveform_runtime
+        old_bus = runtime.bus
+        old_player = runtime.player
         self.assertTrue(eng.waveform_play('tone')['ok'])
-        eng._sync_haptic_bus(force=True)
-        gen = eng._audio_generation_state
-        self.assertIsNot(gen.haptic_bus, old_bus)
-        self.assertIsNot(gen.waveform_player, old_player)
-        self.assertEqual(gen.haptic_bus.snapshot()['sources'], 1)
+        eng.sync_waveform_runtime(force=True)
+        gen = eng._render_session.current()
+        runtime = gen.waveform_runtime
+        self.assertIsNot(runtime.bus, old_bus)
+        self.assertIsNot(runtime.player, old_player)
+        self.assertTrue(runtime.bus.has_source(runtime.player))
+        self.assertEqual(runtime.bus.snapshot()['sources'], 1)
         self.assertEqual(old_player.status()['queued'], 0)
         self.assertEqual(eng.waveform_status()['player_attached'], True)
 
@@ -677,8 +694,7 @@ class RenderAndPauseTests(_WaveformEngineTestCase):
             float(np.mean(out.buf[:, 3])), 0.45)
         self.assertTrue(np.all(np.isfinite(out.buf)))
         self.assertEqual(
-            eng._audio_generation_state.waveform_player.status()['started'],
-            1)
+            eng.waveform_runtime.player.status()['started'], 1)
 
     def test_hold_and_sink_mute_freeze_cursor_and_resume_without_jump(self):
         samples = ramp_samples(frames=9600)
@@ -743,9 +759,190 @@ class RenderAndPauseTests(_WaveformEngineTestCase):
                 np.testing.assert_allclose(
                     got, expected, rtol=0, atol=1e-6)
         self.assertEqual(
-            eng._audio_generation_state.waveform_player.status()['errors'],
-            0)
+            eng.waveform_runtime.player.status()['errors'], 0)
         ref_bus.reset(clear_sources=True)
+
+
+class _LegacyPlayer:
+    def __init__(self):
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+
+class _LegacyBus:
+    def __init__(self, player):
+        self.sources = [player]
+        self.reset_calls = []
+
+    def reset(self, clear_sources=True):
+        self.reset_calls.append(bool(clear_sources))
+        if clear_sources:
+            for source in list(self.sources):
+                reset = getattr(source, 'reset', None)
+                if callable(reset):
+                    reset()
+
+
+class _LegacyLibrary:
+    def __init__(self):
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+
+
+class LegacyWaveformCompatibilityTests(_WaveformEngineTestCase):
+    def _publish_legacy(self, eng):
+        player = _LegacyPlayer()
+        bus = _LegacyBus(player)
+        library = _LegacyLibrary()
+        token, _old, _clock, _mixer = eng._publish_audio_generation(
+            None, None, None, False, _FakeOut(),
+            haptic_bus=bus, waveform_player=player,
+            waveform_attached=True)
+        gen = eng._render_session.current()
+        self.assertEqual(gen.token, token)
+        gen.waveform_library = library
+        return gen, bus, player, library
+
+    def test_disabled_reconcile_detaches_and_defers_legacy_resources(self):
+        eng = self._engine()
+        gen, bus, player, library = self._publish_legacy(eng)
+        self.assertIs(gen.haptic_bus, bus)
+        self.assertIs(gen.waveform_player, player)
+        self.assertIs(gen.waveform_library, library)
+        self.assertTrue(gen.waveform_player_attached)
+
+        eng.sync_waveform_runtime(force=False)
+        self.assertIsNone(gen.waveform_runtime)
+        self.assertIsNone(gen.haptic_bus)
+        self.assertIsNone(gen.waveform_player)
+        self.assertIsNone(gen.waveform_library)
+        self.assertFalse(gen.waveform_player_attached)
+        pending = eng._render_session.pending_cleanup_snapshot()
+        self.assertEqual(
+            pending['pending_waveform_cleanup'],
+            [(bus, player, library)])
+        self.assertEqual(bus.reset_calls, [])
+        self.assertEqual(library.closes, 0)
+
+        # A repeated disabled reconcile is a no-op (no duplicate ledger entry).
+        eng.sync_waveform_runtime(force=False)
+        self.assertEqual(
+            eng._render_session.pending_cleanup_snapshot()[
+                'pending_waveform_cleanup'],
+            [(bus, player, library)])
+
+        self.assertTrue(eng._render_session.drain_deferred(timeout=0.1))
+        self.assertEqual(bus.reset_calls, [True])
+        self.assertEqual(player.resets, 1)
+        self.assertEqual(library.closes, 1)
+        self.assertEqual(
+            eng._render_session.pending_cleanup_snapshot()[
+                'pending_waveform_cleanup'], [])
+
+    def test_enabled_reconcile_installs_runtime_and_defers_legacy_cleanup(
+            self):
+        self._write_asset()
+        eng = self._engine()
+        gen, bus, player, library = self._publish_legacy(eng)
+        eng.config.data.update({
+            'waveform_bus_enabled': True,
+            'haptic_waveform_enabled': True,
+            'haptic_assets_dir': str(self.assets),
+        })
+
+        eng.sync_waveform_runtime(force=False)
+        runtime = gen.waveform_runtime
+        self.assertIsNotNone(runtime)
+        self.assertIs(eng.waveform_runtime, runtime)
+        self.assertTrue(runtime.attached)
+        self.assertIs(gen.haptic_bus, runtime.bus)
+        self.assertIs(gen.waveform_player, runtime.player)
+        self.assertIsNot(gen.haptic_bus, bus)
+        self.assertIsNot(gen.waveform_player, player)
+        self.assertIsNot(gen.waveform_library, library)
+        self.assertEqual(
+            eng._render_session.pending_cleanup_snapshot()[
+                'pending_waveform_cleanup'],
+            [(bus, player, library)])
+        self.assertEqual(bus.reset_calls, [])
+        self.assertEqual(library.closes, 0)
+
+        self.assertTrue(eng._render_session.drain_deferred(timeout=0.1))
+        self.assertEqual(bus.reset_calls, [True])
+        self.assertEqual(player.resets, 1)
+        self.assertEqual(library.closes, 1)
+        self.assertFalse(runtime.released)
+        self.assertTrue(runtime.bus.has_source(runtime.player))
+        self.assertTrue(eng.waveform_status()['player_attached'])
+
+    def test_force_enabled_reconcile_installs_runtime_and_releases_legacy(
+            self):
+        self._write_asset()
+        eng = self._engine()
+        gen, bus, player, library = self._publish_legacy(eng)
+        eng.config.data.update({
+            'waveform_bus_enabled': True,
+            'haptic_waveform_enabled': True,
+            'haptic_assets_dir': str(self.assets),
+        })
+
+        eng.sync_waveform_runtime(force=True)
+        runtime = gen.waveform_runtime
+        self.assertIsNotNone(runtime)
+        self.assertTrue(runtime.attached)
+        self.assertFalse(runtime.released)
+        self.assertEqual(bus.reset_calls, [True])
+        self.assertEqual(player.resets, 1)
+        self.assertEqual(library.closes, 1)
+        self.assertEqual(
+            eng._render_session.pending_cleanup_snapshot()[
+                'pending_waveform_cleanup'], [])
+
+    def test_force_sync_releases_unconsumed_runtime_on_reconcile_error(self):
+        eng = self._engine()
+        eng.config.data.update({
+            'waveform_bus_enabled': True,
+            'haptic_waveform_enabled': True,
+            'haptic_assets_dir': str(self.assets),
+        })
+        gen = eng._render_session.current()
+        existing = mock.Mock()
+        existing.reconcile.side_effect = RuntimeError('reconcile boom')
+        created = []
+        released = []
+        real_build = eng._build_waveform_runtime
+
+        def build(token):
+            new_runtime = real_build(token)
+            original_release = new_runtime.release
+
+            def record_release():
+                released.append(new_runtime)
+                return original_release()
+
+            new_runtime.release = record_release
+            created.append(new_runtime)
+            # Simulate another thread installing a runtime after the initial
+            # snapshot but before the locked install check.
+            gen.waveform_runtime = existing
+            return new_runtime
+
+        eng._build_waveform_runtime = build
+        with self.assertRaises(RuntimeError) as caught:
+            eng.sync_waveform_runtime(force=True)
+        self.assertIn('reconcile boom', str(caught.exception))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(released, [created[0]])
+        self.assertTrue(created[0].released)
+        self.assertIs(gen.waveform_runtime, existing)
+        # The process lock was released on the error path.
+        self.assertTrue(eng._render_session.audio_process_lock.acquire(
+            blocking=False))
+        eng._render_session.audio_process_lock.release()
 
 
 if __name__ == '__main__':

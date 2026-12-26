@@ -58,7 +58,7 @@ class TargetOverrideTests(unittest.TestCase):
             'usb-DualSense-config', sink_channels_fn=channels)
         self.assertEqual(plan.target, 'usb-DualSense-config')
         self.assertEqual(plan.channels, 4)
-        refresh_target = cap.capture_default_sink(
+        refresh_target = cap.resolve_monitor_target(
             'pulse', tuning, engine_sink=engine_sink,
             routing_default=default_sink)
         self.assertEqual(refresh_target, tap.target)
@@ -81,7 +81,7 @@ class TargetOverrideTests(unittest.TestCase):
         self.assertEqual(tap.channels, 4)
         self.assertNotIn('desk-default', tap.source)
 
-        refresh_target = cap.capture_default_sink(
+        refresh_target = cap.resolve_monitor_target(
             'pulse', tuning, engine_sink=engine_sink,
             routing_default=default_sink)
         self.assertEqual(refresh_target, engine_sink)
@@ -108,7 +108,7 @@ class TargetOverrideTests(unittest.TestCase):
         self.assertEqual(tap.target, 'desk-default')
         self.assertEqual(tap.channels, 2)
         self.assertEqual(
-            cap.capture_default_sink(
+            cap.resolve_monitor_target(
                 'pulse', tuning, engine_sink=None,
                 routing_default='desk-default'),
             tap.target)
@@ -126,7 +126,7 @@ class TargetOverrideTests(unittest.TestCase):
         self.assertEqual(pure.source, 'desk-default')
         self.assertEqual(pure.target, 'desk-default')
         self.assertEqual(
-            cap.capture_default_sink(
+            cap.resolve_monitor_target(
                 'pipewire', tuning, pw_default='desk-default'),
             pure.target)
 
@@ -165,7 +165,7 @@ class TargetOverrideTests(unittest.TestCase):
         self.assertEqual(tap.source, 'foo.monitor')
         self.assertEqual(tap.target, 'foo')
         self.assertEqual(
-            cap.capture_default_sink(
+            cap.resolve_monitor_target(
                 'pulse', tuning, routing_default='desk-default'),
             'foo')
         self.assertEqual(

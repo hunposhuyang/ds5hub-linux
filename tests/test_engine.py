@@ -360,8 +360,8 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         eng.link = link
         eng._mic = mic
         eng._out = types.SimpleNamespace(close=lambda: order.append('out.close'))
-        eng._tap = None
-        eng._bridge = bridge_
+        eng._monitor_session.swap_tap(None)
+        eng._bridge_lifecycle.set_current(bridge_)
         threads = []
 
         def waiter():
@@ -428,7 +428,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertFalse(stop_thread.is_alive())
         self.assertGreaterEqual(bridge_.stop_calls, 1)
         self.assertFalse(bridge_.running)
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'off')
 
     def test_bridge_step_after_stop_does_not_start_bridge(self):
@@ -440,7 +440,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 mock.patch('ds5.bridge.Bridge') as bridge_cls:
             eng._bridge_step()
         bridge_cls.assert_not_called()
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
 
     def test_stop_reports_bridge_error_from_stop_failure(self):
         eng = Engine(self._config({'mic_denoise': False}), manage_bridge=True)
@@ -454,9 +454,9 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 order.append('stop')
                 raise RuntimeError('bridge stop boom')
 
-        eng._bridge = ErrorBridge()
+        eng._bridge_lifecycle.set_current(ErrorBridge())
         eng.stop()
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'off')
         self.assertIn('bridge stop boom', eng.status['bridge_error'] or '')
         self.assertEqual(order, ['stop'])
@@ -474,7 +474,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             def stop(self):
                 pass
 
-        eng._bridge = CleanupErrorBridge()
+        eng._bridge_lifecycle.set_current(CleanupErrorBridge())
         eng.stop()
         self.assertEqual(eng.status['bridge'], 'off')
         self.assertIn('start failed', eng.status['bridge_error'] or '')
@@ -511,12 +511,13 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                     self.hidden_modes = {}
 
         bridge = CleanupRetryBridge()
-        eng._bridge = bridge
-        eng._stop_bridge_locked()
+        lifecycle = eng._bridge_lifecycle
+        eng._bridge_lifecycle.set_current(bridge)
+        lifecycle.stop()
         self.assertEqual(bridge.stop_calls, 1)
-        self.assertIs(eng._bridge_cleanup_retry, bridge)
+        self.assertIs(lifecycle.cleanup_retry, bridge)
         self.assertEqual(eng.status['bridge_driver_state'], 'restore_failed')
-        self.assertGreater(eng._bridge_cleanup_retry_at, 0.0)
+        self.assertGreater(lifecycle.cleanup_retry_at, 0.0)
         with mock.patch.object(engine_mod, 'enumerate_devices',
                                return_value=[]), \
                 mock.patch.object(engine_mod, 'find_device',
@@ -524,10 +525,9 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             # Backoff defers the retry until the scheduled time.
             eng._bridge_step()
             self.assertEqual(bridge.stop_calls, 1)
-            eng._bridge_cleanup_retry_at = 0.0
-            eng._bridge_step()
+            lifecycle.retry_cleanup_now()
         self.assertEqual(bridge.stop_calls, 2)
-        self.assertIsNone(eng._bridge_cleanup_retry)
+        self.assertIsNone(lifecycle.cleanup_retry)
         self.assertEqual(eng.status['bridge_driver_state'], 'restored')
         self.assertEqual(eng.status['bridge_cleanup_errors'], [])
 
@@ -547,9 +547,10 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 self.running = False
 
         bridge = StuckCleanupBridge()
-        eng._bridge = bridge
-        eng._stop_bridge_locked()
-        self.assertIs(eng._bridge_cleanup_retry, bridge)
+        lifecycle = eng._bridge_lifecycle
+        eng._bridge_lifecycle.set_current(bridge)
+        lifecycle.stop()
+        self.assertIs(lifecycle.cleanup_retry, bridge)
         raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
         with mock.patch.object(engine_mod, 'enumerate_devices',
                                return_value=[]), \
@@ -557,8 +558,8 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 mock.patch('ds5.bridge.Bridge',
                            side_effect=AssertionError('must not start')):
             eng._bridge_step()
-        self.assertIs(eng._bridge_cleanup_retry, bridge)
-        self.assertIsNone(eng._bridge)
+        self.assertIs(lifecycle.cleanup_retry, bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
 
     def test_bridge_start_failure_merges_original_and_cleanup_errors(self):
         eng = Engine(self._config({'connection': 'auto', 'bridge_auto': True}),
@@ -593,7 +594,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                       eng.status['bridge_driver_error'] or '')
         self.assertTrue(any('playstation' in e
                             for e in eng.status['bridge_cleanup_errors']))
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
 
     def test_pick_device_bt_uses_virtual_usb_when_bridge_running(self):
         eng = Engine(self._config({'connection': 'bt'}), manage_bridge=True)
@@ -602,7 +603,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         virt = types.SimpleNamespace(bus='usb', virtual=True, path='/dev/virt')
         bridge_ = FakeBridge()
         bridge_.running = True
-        eng._bridge = bridge_
+        eng._bridge_lifecycle.set_current(bridge_)
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[raw, virt]):
             pick = eng._pick_device(timeout=0.5)
         self.assertIs(pick, virt)
@@ -611,7 +612,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         eng = Engine(self._config({'connection': 'bt'}), manage_bridge=True)
         eng.running.set()
         raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
-        eng._bridge = None
+        eng._bridge_lifecycle.set_current(None)
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[raw]):
             pick = eng._pick_device(timeout=0.5)
         self.assertIs(pick, raw)
@@ -621,7 +622,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                      manage_bridge=True)
         eng.running.set()
         raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
-        eng._bridge = None
+        eng._bridge_lifecycle.set_current(None)
         eng.status['bridge'] = 'error'
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[raw]):
             pick = eng._pick_device(timeout=0.5)
@@ -635,7 +636,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         virt = types.SimpleNamespace(bus='usb', virtual=True, path='/dev/virt')
         bridge_ = FakeBridge()
         bridge_.running = True
-        eng._bridge = bridge_
+        eng._bridge_lifecycle.set_current(bridge_)
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[raw, virt]):
             pick = eng._pick_device(timeout=0.5)
         self.assertIs(pick, virt)
@@ -648,7 +649,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         def dead_stop():
             dead.stop_calls += 1
         dead.stop = dead_stop
-        eng._bridge = dead
+        eng._bridge_lifecycle.set_current(dead)
         raw = types.SimpleNamespace(bus='bt', virtual=False, path='/dev/bt')
         new_bridge = FakeBridge()
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]), \
@@ -656,7 +657,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 mock.patch('ds5.bridge.Bridge', return_value=new_bridge):
             eng._bridge_step()
         self.assertEqual(dead.stop_calls, 1)
-        self.assertIs(eng._bridge, new_bridge)
+        self.assertIs(eng._bridge_lifecycle.current(), new_bridge)
         self.assertEqual(new_bridge.started, 1)
         self.assertEqual(eng.status['bridge'], 'running')
         self.assertIsNone(eng.status['bridge_error'])
@@ -667,13 +668,13 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         eng.running.set()
         running = FakeBridge()
         running.running = True
-        eng._bridge = running
+        eng._bridge_lifecycle.set_current(running)
         eng.status['bridge'] = 'running'
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]), \
                 mock.patch.object(engine_mod, 'find_device', return_value=None):
             eng._bridge_step()
         self.assertEqual(running.stop_calls, 0)
-        self.assertIs(eng._bridge, running)
+        self.assertIs(eng._bridge_lifecycle.current(), running)
         self.assertEqual(eng.status['bridge'], 'running')
 
     def test_bridge_start_failure_reports_error_and_allows_raw_bt_pick(self):
@@ -692,7 +693,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             eng._bridge_step()
         self.assertEqual(eng.status['bridge'], 'error')
         self.assertIn('permission denied', eng.status['bridge_error'])
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[raw]):
             pick = eng._pick_device(timeout=0.5)
         self.assertIs(pick, raw)
@@ -704,7 +705,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         virt = types.SimpleNamespace(bus='usb', virtual=True, path='/dev/virt')
         bridge_ = FakeBridge()
         bridge_.running = True
-        eng._bridge = bridge_
+        eng._bridge_lifecycle.set_current(bridge_)
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[raw, virt]):
             self.assertTrue(eng._should_switch_to_virtual(raw))
             self.assertFalse(eng._should_switch_to_virtual(virt))
@@ -784,13 +785,13 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             def stop(self):
                 self.running = False
 
-        eng._bridge = DeadBridge()
+        eng._bridge_lifecycle.set_current(DeadBridge())
         with mock.patch.object(engine_mod, 'enumerate_devices',
                                return_value=[]), \
                 mock.patch.object(engine_mod, 'find_device',
                                   return_value=None):
             eng._bridge_step()
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'error')
         self.assertEqual(eng.status['bridge_error'],
                          'observed exact bridge error')
@@ -823,7 +824,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 probe_done = threading.Event()
 
                 def probe():
-                    with eng._bridge_cond:
+                    with eng._bridge_lifecycle.cond:
                         probe_done.set()
 
                 thread = threading.Thread(target=probe, daemon=True)
@@ -842,16 +843,18 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                     'mic': None,
                 }
 
+        lifecycle = eng._bridge_lifecycle
+        lifecycle.factory = RaceBridge
         with mock.patch.object(engine_mod, 'enumerate_devices',
                                return_value=[]), \
                 mock.patch.object(engine_mod, 'find_device',
                                   return_value=raw):
-            eng._bridge_step_owned(RaceBridge)
+            lifecycle.tick()
         bridge = created[0]
         self.assertTrue(bridge.observe_lock_free,
-                        'observe() was called while holding _bridge_cond')
+                        'observe() was called while holding cond')
         self.assertEqual(bridge.stop_calls, 1)
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'off')
         self.assertEqual(eng.status['bridge_error'],
                          'race observed exact error')
@@ -880,13 +883,13 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             def stop(self):
                 self.running = False
 
-        eng._bridge = LegacyBridge()
+        eng._bridge_lifecycle.set_current(LegacyBridge())
         with mock.patch.object(engine_mod, 'enumerate_devices',
                                return_value=[]), \
                 mock.patch.object(engine_mod, 'find_device',
                                   return_value=None):
             eng._bridge_step()
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'error')
         self.assertEqual(eng.status['bridge_error'],
                          'legacy backend exact error')
@@ -914,13 +917,18 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                 return {'stream_mode': 'full'}
 
         bridge = LegacyBridge()
-        observation = engine_mod._observe_public_bridge(
-            bridge, include_metrics=True)
+        from ds5.bridge_lifecycle import BridgeLifecycle
+        lifecycle = BridgeLifecycle()
+        observation = lifecycle.observe(bridge, include_metrics=True)
+        self.assertEqual(set(observation), {
+            'running', 'backend_present', 'mic_status_available', 'error',
+            'driver_state', 'driver_error', 'cleanup_errors', 'metrics',
+            'mic'})
         self.assertTrue(observation['running'])
         self.assertTrue(observation['backend_present'])
         self.assertTrue(observation['mic_status_available'])
         self.assertEqual(observation['error'], 'legacy backend error')
-        self.assertEqual(engine_mod._bridge_public_error(bridge),
+        self.assertEqual(lifecycle.public_error(bridge),
                          'legacy backend error')
         self.assertEqual(observation['metrics'],
                          {'stream_mode': 'full'})
@@ -930,7 +938,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         self.assertEqual(observation['cleanup_errors'], ['cleanup'])
 
         bridge.error = 'bridge exact error'
-        self.assertEqual(engine_mod._bridge_public_error(bridge),
+        self.assertEqual(lifecycle.public_error(bridge),
                          'bridge exact error')
 
         class HostileBackend:
@@ -947,7 +955,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
             error = None
             backend = HostileBackend()
 
-        observation = engine_mod._observe_public_bridge(
+        observation = lifecycle.observe(
             HostileLegacyBridge(), include_metrics=False)
         self.assertTrue(observation['running'])
         self.assertTrue(observation['backend_present'])
@@ -991,8 +999,8 @@ class EngineStopAndFallbackTests(unittest.TestCase):
         bridge.backend = HostileBackend()
         bridge._running = True
         bridge.stop = mock.Mock()
-        eng._bridge = bridge
-        observation = engine_mod._observe_public_bridge(
+        eng._bridge_lifecycle.set_current(bridge)
+        observation = eng._bridge_lifecycle.observe(
             bridge, include_metrics=False)
         self.assertTrue(observation['running'])
         self.assertTrue(bridge.running)
@@ -1002,7 +1010,7 @@ class EngineStopAndFallbackTests(unittest.TestCase):
                                   return_value=None):
             eng._bridge_step()
         bridge.stop.assert_not_called()
-        self.assertIs(eng._bridge, bridge)
+        self.assertIs(eng._bridge_lifecycle.current(), bridge)
 
     def test_sync_mic_cleans_up_inactive_bridge_and_retries(self):
         eng = Engine(self._config({'mic_denoise': True}), manage_bridge=False)
@@ -1126,7 +1134,7 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
                            return_value=backend):
             self.assertTrue(eng._open_audio(self._dev()))
         self.assertIs(eng._out, out)
-        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._monitor_session.tap_snapshot())
         self.assertTrue(eng.status['audio'])
         self.assertTrue(eng.status['haptics'])
         self.assertFalse(eng.status['monitor'])
@@ -1154,7 +1162,8 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         self.assertTrue(eng.status['audio'])
         self.assertFalse(eng.status['monitor'])
         self.assertIn('4 声道', eng.status['monitor_error'])
-        self.assertGreater(eng._monitor_retry_at, time.monotonic())
+        self.assertGreater(
+            eng._monitor_session.status().retry_at, time.monotonic())
         self.assertEqual(
             len([c for c in backend.calls if c[0] == 'open_monitor']), 1)
 
@@ -1192,9 +1201,9 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
         self.assertFalse(eng.status['monitor'])
         self.assertIn('alsa busy', eng.status['error'])
         calls_before = len(backend.calls)
-        eng._refresh_tap_if_needed()
+        eng._monitor_session.refresh()
         self.assertEqual(len(backend.calls), calls_before)
-        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._monitor_session.tap_snapshot())
 
     def test_open_audio_never_forces_sink_volume_or_mute(self):
         eng = self._engine()
@@ -1296,13 +1305,14 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
                 mock.patch('ds5.audio_backend.select_backend',
                            return_value=backend):
             self.assertTrue(eng._open_audio(self._dev()))
-            gen1 = eng._audio_generation
+            gen1 = eng._render_session.current_token()
             self.assertEqual(len(created), 1)
             kw1 = created[0].kwargs
             self.assertEqual(kw1['token'], gen1)
             self.assertIs(kw1['clock'], clock)
             self.assertIs(kw1['mixer'], mixer)
             self.assertTrue(kw1['stop_event'] is eng._audio_stop)
+            self.assertIs(eng._render_session.out, out1)
             self.assertIs(eng._out, out1)
             self.assertIs(eng._sample_clock, clock)
             self.assertEqual(clock.position, 1234)
@@ -1311,12 +1321,13 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
             out2.sink = 'ds-sink'
             backend.out = out2
             self.assertTrue(eng._open_audio(self._dev()))
-            self.assertEqual(eng._audio_generation, gen1 + 1)
+            self.assertEqual(eng._render_session.current_token(), gen1 + 1)
             self.assertEqual(len(created), 2)
             kw2 = created[1].kwargs
             self.assertEqual(kw2['token'], gen1 + 1)
             self.assertIs(kw2['clock'], clock)
             self.assertIs(kw2['mixer'], mixer)
+            self.assertIs(eng._render_session.out, out2)
             self.assertIs(eng._out, out2)
             self.assertEqual(clock.position, 1234)
 
@@ -1331,14 +1342,16 @@ class EngineAudioOpenCleanupTests(unittest.TestCase):
     def test_teardown_and_drop_invalidate_audio_generation(self):
         eng = self._engine()
         eng._out = _FakeOut()
-        gen = eng._audio_generation
+        gen = eng._render_session.current_token()
         eng._teardown_pipeline()
-        self.assertGreater(eng._audio_generation, gen)
+        self.assertGreater(eng._render_session.current_token(), gen)
+        self.assertIsNone(eng._render_session.out)
         self.assertIsNone(eng._out)
-        top = eng._audio_generation
+        top = eng._render_session.current_token()
         eng._out = _FakeOut()
         eng._drop_audio_output()
-        self.assertGreater(eng._audio_generation, top)
+        self.assertGreater(eng._render_session.current_token(), top)
+        self.assertIsNone(eng._render_session.out)
         self.assertIsNone(eng._out)
 
 
@@ -1391,14 +1404,16 @@ class EngineMonitorPlanTests(unittest.TestCase):
                     sinks=['hdmi-sink', 'ds-sink'],
                     channel_map={'hdmi-sink': channels, 'ds-sink': 4})
                 eng._backend = backend
-                self.assertTrue(eng._try_open_monitor(force=True))
-                self.assertEqual(eng._tap_channels, 2)
+                self.assertTrue(eng._monitor_session.ensure(force=True))
+                self.assertEqual(
+                    eng._monitor_session.status().channels, 2)
                 self.assertEqual(len(backend.taps), 1)
                 for _ in range(3):
-                    eng._refresh_tap_if_needed()
+                    eng._monitor_session.refresh()
                 self.assertEqual(len(self._open_calls(backend)), 1)
                 self.assertEqual(len(backend.taps), 1)
-                self.assertEqual(eng._tap_channels, 2)
+                self.assertEqual(
+                    eng._monitor_session.status().channels, 2)
 
     def test_sink_none_with_dualsense_looking_default_does_not_loop(self):
         eng = self._engine()
@@ -1408,13 +1423,13 @@ class EngineMonitorPlanTests(unittest.TestCase):
             sinks=['dualsense-usb'],
             channel_map={'dualsense-usb': 4})
         eng._backend = backend
-        self.assertTrue(eng._try_open_monitor(force=True))
-        self.assertEqual(eng._tap_channels, 4)
+        self.assertTrue(eng._monitor_session.ensure(force=True))
+        self.assertEqual(eng._monitor_session.status().channels, 4)
         self.assertEqual(len(backend.taps), 1)
         for _ in range(3):
-            eng._refresh_tap_if_needed()
+            eng._monitor_session.refresh()
         self.assertEqual(len(self._open_calls(backend)), 1)
-        self.assertEqual(eng._tap_channels, 4)
+        self.assertEqual(eng._monitor_session.status().channels, 4)
 
     def test_default_sink_switches_builtin_dualsense_builtin(self):
         eng = self._engine()
@@ -1424,21 +1439,24 @@ class EngineMonitorPlanTests(unittest.TestCase):
             sinks=['builtin-sink', 'dualsense-sink'],
             channel_map={'builtin-sink': 2, 'dualsense-sink': 4})
         eng._backend = backend
-        self.assertTrue(eng._try_open_monitor(force=True))
+        self.assertTrue(eng._monitor_session.ensure(force=True))
         self.assertEqual([t.channels for t in backend.taps], [2])
-        self.assertEqual(eng._default_sink, 'builtin-sink')
+        self.assertEqual(
+            eng._monitor_session.status().captured_default, 'builtin-sink')
 
         backend.default_sink_value = 'dualsense-sink'
-        eng._refresh_tap_if_needed()
+        eng._monitor_session.refresh()
         self.assertEqual([t.channels for t in backend.taps], [2, 4])
-        self.assertEqual(eng._tap_channels, 4)
-        self.assertEqual(eng._default_sink, 'dualsense-sink')
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.channels, 4)
+        self.assertEqual(snap.captured_default, 'dualsense-sink')
 
         backend.default_sink_value = 'builtin-sink'
-        eng._refresh_tap_if_needed()
+        eng._monitor_session.refresh()
         self.assertEqual([t.channels for t in backend.taps], [2, 4, 2])
-        self.assertEqual(eng._tap_channels, 2)
-        self.assertEqual(eng._default_sink, 'builtin-sink')
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.channels, 2)
+        self.assertEqual(snap.captured_default, 'builtin-sink')
 
 
 class EngineDefaultSinkTests(unittest.TestCase):
@@ -2420,7 +2438,7 @@ class EngineHardeningTests(unittest.TestCase):
             probe_ready = threading.Event()
 
             def probe_lock():
-                with eng._bridge_lock:
+                with eng._bridge_lifecycle.lock:
                     probe_ready.set()
 
             probe = threading.Thread(target=probe_lock, daemon=True)
@@ -2456,7 +2474,7 @@ class EngineHardeningTests(unittest.TestCase):
         self.assertFalse(stop_thread.is_alive())
         self.assertGreaterEqual(bridge_.stop_calls, 1)
         self.assertFalse(bridge_.running)
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'off')
 
     def test_bridge_blocking_stop_does_not_hold_state_lock(self):
@@ -2485,7 +2503,7 @@ class EngineHardeningTests(unittest.TestCase):
                 self.running = False
 
         bridge_ = BlockingStopBridge()
-        eng._bridge = bridge_
+        eng._bridge_lifecycle.set_current(bridge_)
         with mock.patch.object(engine_mod, 'enumerate_devices', return_value=[]):
             step_thread = threading.Thread(
                 target=eng._bridge_step, daemon=True)
@@ -2494,7 +2512,7 @@ class EngineHardeningTests(unittest.TestCase):
             probe_ready = threading.Event()
 
             def probe_lock():
-                with eng._bridge_lock:
+                with eng._bridge_lifecycle.lock:
                     probe_ready.set()
 
             probe = threading.Thread(target=probe_lock, daemon=True)
@@ -2505,7 +2523,7 @@ class EngineHardeningTests(unittest.TestCase):
             step_thread.join(2.0)
         self.assertFalse(step_thread.is_alive())
         self.assertGreaterEqual(bridge_.stop_calls, 1)
-        self.assertIsNone(eng._bridge)
+        self.assertIsNone(eng._bridge_lifecycle.current())
         self.assertEqual(eng.status['bridge'], 'off')
 
     def test_concurrent_stop_calls_are_idempotent(self):
@@ -2549,11 +2567,12 @@ class EngineHardeningTests(unittest.TestCase):
 
     def test_bridge_cleanup_needs_retry_covers_cleanup_states(self):
         eng = self._engine(manage_bridge=True)
+        lifecycle = eng._bridge_lifecycle
         base = {'driver_state': 'restored', 'hidden_modes': {},
                 'driver_error': None, 'detach_error': None,
                 'cleanup_errors': [], '_attached': False,
                 'attached_port': None}
-        self.assertFalse(eng._bridge_cleanup_needs_retry(
+        self.assertFalse(lifecycle.cleanup_needs_retry(
             types.SimpleNamespace(**base)))
         for extra in (
                 {'detach_error': 'vhci detach failed'},
@@ -2565,12 +2584,12 @@ class EngineHardeningTests(unittest.TestCase):
         ):
             values = dict(base)
             values.update(extra)
-            self.assertTrue(eng._bridge_cleanup_needs_retry(
+            self.assertTrue(lifecycle.cleanup_needs_retry(
                 types.SimpleNamespace(**values)))
         one_shot = dict(base)
         one_shot['cleanup_errors'] = [
             'backend stop_all failed', 'dev.close failed']
-        self.assertFalse(eng._bridge_cleanup_needs_retry(
+        self.assertFalse(lifecycle.cleanup_needs_retry(
             types.SimpleNamespace(**one_shot)))
 
     def test_stop_retries_failed_cleanup_once_and_keeps_visible_errors(self):
@@ -2600,24 +2619,23 @@ class EngineHardeningTests(unittest.TestCase):
                     self.error = None
 
         failing = DetachFailBridge()
-        eng._bridge = failing
+        eng._bridge_lifecycle.set_current(failing)
         eng.stop()
         self.assertEqual(failing.stop_calls, 2)
         self.assertIn('vhci detach failed',
                       eng.status['bridge_error'] or '')
         self.assertTrue(any('vhci detach failed' in msg
                             for msg in eng.status['bridge_cleanup_errors']))
-        self.assertIs(eng._bridge_cleanup_retry, failing)
-        eng._bridge_cleanup_retry = None
+        self.assertIs(eng._bridge_lifecycle.cleanup_retry, failing)
 
         eng2 = self._engine(manage_bridge=True)
         eng2.running.set()
         recovering = DetachFailBridge(recover=True)
-        eng2._bridge = recovering
+        eng2._bridge_lifecycle.set_current(recovering)
         eng2.stop()
         self.assertEqual(recovering.stop_calls, 2)
         self.assertEqual(eng2.status['bridge_cleanup_errors'], [])
-        self.assertIsNone(eng2._bridge_cleanup_retry)
+        self.assertIsNone(eng2._bridge_lifecycle.cleanup_retry)
 
     def test_teardown_waits_for_audio_thread_before_closing_and_resets_state(
             self):
@@ -2644,11 +2662,9 @@ class EngineHardeningTests(unittest.TestCase):
         thread.start()
         eng._audio_stop = stop_event
         eng._audio_thread = thread
-        eng._tap = RaisingTap()
+        eng._monitor_session.swap_tap(RaisingTap())
         eng._out = Out()
         eng._backend = object()
-        eng._default_sink = 'hdmi-sink'
-        eng._tap_channels = 4
         eng.status.update(audio=True, haptics=True, monitor=True,
                           monitor_error='bad', audio_backend='pulse')
         eng._teardown_pipeline()
@@ -2656,11 +2672,14 @@ class EngineHardeningTests(unittest.TestCase):
         self.assertTrue(stop_event.is_set())
         self.assertEqual(order[0], 'audio.exit')
         self.assertEqual(order[1:], ['tap.close', 'out.close'])
-        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._monitor_session.tap_snapshot())
         self.assertIsNone(eng._out)
         self.assertIsNone(eng._backend)
-        self.assertEqual(eng._default_sink, '')
-        self.assertEqual(eng._tap_channels, 2)
+        snap = eng._monitor_session.status()
+        self.assertEqual(snap.captured_default, '')
+        self.assertEqual(snap.channels, 2)
+        self.assertEqual(snap.target, '')
+        self.assertEqual(snap.mode, '')
         self.assertFalse(eng.status['audio'])
         self.assertFalse(eng.status['haptics'])
         self.assertFalse(eng.status['monitor'])
@@ -2788,7 +2807,7 @@ class EngineHardeningTests(unittest.TestCase):
                     eng.running.set()
                     bridge = FakeBridge()
                     bridge.running = False
-                    eng._bridge = bridge
+                    eng._bridge_lifecycle.set_current(bridge)
                     self.assertIsNone(self._pick_device(eng, devs))
 
     def test_pick_device_ignores_stale_virtual_usb_without_running_bridge(self):
@@ -2797,7 +2816,7 @@ class EngineHardeningTests(unittest.TestCase):
                                      path='/dev/virt')
         eng = self._engine({'connection': 'auto'}, manage_bridge=True)
         eng.running.set()
-        eng._bridge = None
+        eng._bridge_lifecycle.set_current(None)
         self.assertIsNone(self._pick_device(eng, [virt]))
         self.assertIs(self._pick_device(eng, [virt, raw]), raw)
 
@@ -2805,8 +2824,18 @@ class EngineHardeningTests(unittest.TestCase):
         self.assertIsNone(self._pick_device(eng, [virt]))
 
         eng.config.data['connection'] = 'auto'
-        eng._bridge_cleanup_retry = object()
-        eng._bridge_cleanup_retry_at = time.monotonic() + 100.0
+
+        class StuckCleanup:
+            driver_state = 'restore_failed'
+
+            def stop(self):
+                pass
+
+        lifecycle = eng._bridge_lifecycle
+        lifecycle.set_current(StuckCleanup())
+        lifecycle.stop()
+        self.assertIsNotNone(lifecycle.cleanup_retry)
+        self.assertGreater(lifecycle.cleanup_retry_at, time.monotonic())
         self.assertIs(self._pick_device(eng, [raw]), raw)
 
     def test_apply_speaker_caches_signature_only_after_successful_send(self):
@@ -2825,24 +2854,24 @@ class EngineHardeningTests(unittest.TestCase):
         eng.link = link
         eng._apply_speaker()
         self.assertEqual(len(link.calls), 1)
-        self.assertIsNone(eng._speaker_sig)
+        self.assertIsNone(eng._control_session.speaker_sig)
         link.ok = True
         eng._apply_speaker()
         self.assertEqual(len(link.calls), 2)
-        self.assertIsNotNone(eng._speaker_sig)
+        self.assertIsNotNone(eng._control_session.speaker_sig)
         eng._apply_speaker()
         self.assertEqual(len(link.calls), 2)
 
-        old_sig = eng._speaker_sig
+        old_sig = eng._control_session.speaker_sig
         eng.config.data['speaker_volume'] = 40
         link.ok = False
         eng._apply_speaker()
         self.assertEqual(len(link.calls), 3)
-        self.assertEqual(eng._speaker_sig, old_sig)
+        self.assertEqual(eng._control_session.speaker_sig, old_sig)
         link.ok = True
         eng._apply_speaker()
         self.assertEqual(len(link.calls), 4)
-        self.assertNotEqual(eng._speaker_sig, old_sig)
+        self.assertNotEqual(eng._control_session.speaker_sig, old_sig)
 
     def test_speaker_fields_tolerate_corrupted_config_values(self):
         eng = self._engine()
@@ -2889,9 +2918,10 @@ class EngineHardeningTests(unittest.TestCase):
                 self.running = False
 
         old = OneShotCleanupBridge()
-        eng._bridge = old
-        eng._stop_bridge_locked()
-        self.assertIsNone(eng._bridge_cleanup_retry)
+        eng._bridge_lifecycle.set_current(old)
+        lifecycle = eng._bridge_lifecycle
+        lifecycle.stop()
+        self.assertIsNone(lifecycle.cleanup_retry)
         self.assertIn('backend stop_all failed',
                       ' '.join(eng.status['bridge_cleanup_errors']))
         self.assertIn('backend stop_all failed',
@@ -2911,8 +2941,8 @@ class EngineHardeningTests(unittest.TestCase):
                 mock.patch('ds5.bridge.Bridge', side_effect=make_bridge):
             eng._bridge_step()
         self.assertEqual(len(created), 1)
-        self.assertIs(eng._bridge, created[0])
-        self.assertTrue(eng._bridge.running)
+        self.assertIs(eng._bridge_lifecycle.current(), created[0])
+        self.assertTrue(eng._bridge_lifecycle.running())
         self.assertEqual(eng.status['bridge'], 'running')
 
     def test_private_lock_dir_fallback_without_xdg_runtime_dir(self):
@@ -3116,13 +3146,13 @@ class EngineHardeningTests(unittest.TestCase):
 
             return (types.SimpleNamespace(close=close), result, thread)
 
-        # _swap_tap
+        # MonitorSession.swap_tap
         eng = self._engine()
         closer, result, thread = guarded_closer(eng)
-        eng._tap = closer
-        eng._swap_tap(None)
+        eng._monitor_session.swap_tap(closer)
+        eng._monitor_session.swap_tap(None)
         thread.join(1.0)
-        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._monitor_session.tap_snapshot())
         self.assertEqual(result, [True])
 
         # _drop_audio_output
@@ -3138,12 +3168,12 @@ class EngineHardeningTests(unittest.TestCase):
         eng = self._engine()
         tap_closer, tap_result, tap_thread = guarded_closer(eng)
         out_closer, out_result, out_thread = guarded_closer(eng)
-        eng._tap = tap_closer
+        eng._monitor_session.swap_tap(tap_closer)
         eng._out = out_closer
         eng._teardown_pipeline()
         tap_thread.join(1.0)
         out_thread.join(1.0)
-        self.assertIsNone(eng._tap)
+        self.assertIsNone(eng._monitor_session.tap_snapshot())
         self.assertIsNone(eng._out)
         self.assertEqual(tap_result, [True])
         self.assertEqual(out_result, [True])
@@ -3350,7 +3380,7 @@ class EngineRoutingIntegrationTests(unittest.TestCase):
         thread.start()
         self.assertTrue(gate[0].wait(1.0))
         try:
-            eng._refresh_tap_if_needed()
+            eng._monitor_session.refresh()
             self.assertEqual(eng.status['default_sink'], 'kept')
             self.assertEqual(backend.calls, [])
         finally:
@@ -3735,7 +3765,7 @@ class EngineCapabilitiesTests(unittest.TestCase):
                 link_kind='bt_bridge_virtual_usb', virtual_busid='1-1',
                 virtual_serial_present=False,
                 firmware_fingerprint='f' * 64)
-            eng._bridge = _SnapshotBridge(bridge_identity, fw)
+            eng._bridge_lifecycle.set_current(_SnapshotBridge(bridge_identity, fw))
             eng._collect_device_snapshots(dev, link)
             self.assertEqual(link.calls, [])
             caps = eng.device_capabilities()
@@ -3749,7 +3779,7 @@ class EngineCapabilitiesTests(unittest.TestCase):
                              json.dumps(caps.as_dict()))
 
             # No active bridge -> unknown identity/firmware, still no 0x20 I/O.
-            eng._bridge = None
+            eng._bridge_lifecycle.set_current(None)
             eng._collect_device_snapshots(dev, link)
             self.assertEqual(link.calls, [])
             caps2 = eng.device_capabilities()
@@ -3775,7 +3805,7 @@ class EngineCapabilitiesTests(unittest.TestCase):
         bridge = _SnapshotBridge(
             bridge_identity, FirmwareSnapshot.unknown_snapshot())
         eng.link = link
-        eng._bridge = bridge
+        eng._bridge_lifecycle.set_current(bridge)
         eng._collect_device_snapshots(dev, link)
         self.assertEqual(eng.device_capabilities().firmware.source,
                          FIRMWARE_SOURCE_UNKNOWN)

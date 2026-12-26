@@ -481,7 +481,8 @@
     默认 `audio.pulse_sink_channels`、拒绝 `.monitor`、`plan.target==target`；
     `open_pulse_monitor_policy`/`open_pure_pipewire_monitor` 失败清理、仅成功
     后设置 `capture_mode`/`target`，双声道/未知布局拒绝下混；
-    `monitor_plan_for_mode`/`capture_default_sink` helper）；
+    `monitor_plan_for_mode` helper；`capture_default_sink` 转调壳已删除，
+    目标解析由 `resolve_monitor_target` 与 `MonitorSession` 承担）；
   - `ds5/audio.py`：`PwSinkLayout`、`pw_list_sinks`/`pw_default_sink`/
     `pw_sink_layout`/`pw_sink_node_id`（`pw-dump` metadata
     `default.audio.sink`、Node `audio.channels`/`audio.position`）；

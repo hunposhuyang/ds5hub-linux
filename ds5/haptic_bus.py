@@ -179,6 +179,18 @@ class HapticBus:
                 return True
         return False
 
+    def has_source(self, source):
+        """Return whether *source* (or its handle) is currently registered.
+
+        Read-only probe for control-plane ownership checks; it never mutates
+        bus state.  ``source`` may be the source object itself or the opaque
+        handle returned by :meth:`add_source`.
+        """
+        for handle, existing in list(self._sources):
+            if existing is source or handle == source:
+                return True
+        return False
+
     @property
     def rate(self):
         return self._rate

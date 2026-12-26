@@ -1,6 +1,7 @@
 """Offline tests for ds5.audio_capture policy/target/plan helpers."""
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 import types
@@ -401,18 +402,116 @@ class OpenPurePipewireMonitorTests(unittest.TestCase):
         self.assertEqual(tap.target, 'config-node')
 
 
+class LegacyPositionalSignatureCompatibilityTests(unittest.TestCase):
+    def test_public_helpers_keep_legacy_probe_first_signatures(self):
+        pure = list(inspect.signature(
+            cap.open_pure_pipewire_monitor).parameters.values())
+        self.assertEqual(
+            [(p.name, p.kind, p.default) for p in pure],
+            [('probe', inspect.Parameter.POSITIONAL_OR_KEYWORD,
+              inspect.Parameter.empty),
+             ('sink', inspect.Parameter.POSITIONAL_OR_KEYWORD, None),
+             ('tuning', inspect.Parameter.POSITIONAL_OR_KEYWORD, None)])
+        pulse = list(inspect.signature(
+            cap.open_pulse_monitor_policy).parameters.values())
+        self.assertEqual(
+            [(p.name, p.kind, p.default) for p in pulse],
+            [('probe', inspect.Parameter.POSITIONAL_OR_KEYWORD,
+              inspect.Parameter.empty),
+             ('sink', inspect.Parameter.POSITIONAL_OR_KEYWORD, None),
+             ('tuning', inspect.Parameter.POSITIONAL_OR_KEYWORD, None),
+             ('default_sink', inspect.Parameter.KEYWORD_ONLY, ''),
+             ('sink_channels_fn', inspect.Parameter.KEYWORD_ONLY, None)])
+
+    def test_legacy_probe_sink_tuning_positional_calls_bind_correctly(self):
+        probe = object()
+        tuning = AudioTuning(capture_sink='config-sink')
+        tap = mock.Mock(channels=2)
+        with mock.patch.object(audio, 'MonitorTap',
+                               return_value=tap) as ctor, \
+                mock.patch.object(audio, 'pulse_sink_channels',
+                                  return_value=2):
+            got = cap.open_pulse_monitor_policy(
+                probe, 'engine-sink', tuning,
+                default_sink='other-default')
+        self.assertIs(got, tap)
+        ctor.assert_called_once_with(
+            source='config-sink.monitor', channels=2, backend='parec',
+            fallback=False, channel_map=None)
+
+        # Two-argument legacy (probe, sink) call must not bind probe as sink.
+        tap2 = mock.Mock(channels=2)
+        with mock.patch.object(audio, 'MonitorTap',
+                               return_value=tap2) as ctor, \
+                mock.patch.object(audio, 'pulse_sink_channels',
+                                  return_value=2):
+            cap.open_pulse_monitor_policy(
+                probe, 'engine-sink', default_sink='other-default')
+        self.assertEqual(ctor.call_args.kwargs['source'],
+                         'engine-sink.monitor')
+        self.assertEqual(tap2.target, 'engine-sink')
+
+        pw_tap = mock.Mock(channels=2)
+        tuning_pw = AudioTuning(capture_sink='config-node')
+        with mock.patch.object(audio, 'pw_default_sink',
+                               return_value='pw-default'), \
+                mock.patch.object(
+                    audio, 'pw_sink_layout',
+                    return_value=_layout(2, 'FL,FR', 'config-node')) as layout, \
+                mock.patch.object(audio, 'MonitorTap',
+                                  return_value=pw_tap):
+            got = cap.open_pure_pipewire_monitor(
+                probe, 'engine-node', tuning_pw)
+        self.assertIs(got, pw_tap)
+        layout.assert_called_once_with('config-node')
+        self.assertEqual(pw_tap.target, 'config-node')
+
+        pw_tap2 = mock.Mock(channels=2)
+        with mock.patch.object(audio, 'pw_default_sink',
+                               return_value='pw-default'), \
+                mock.patch.object(
+                    audio, 'pw_sink_layout',
+                    return_value=_layout(2, 'FL,FR', 'engine-node')), \
+                mock.patch.object(audio, 'MonitorTap',
+                                  return_value=pw_tap2):
+            cap.open_pure_pipewire_monitor(probe, 'engine-node')
+        self.assertEqual(pw_tap2.target, 'engine-node')
+
+    def test_legacy_none_none_positional_calls_still_resolve_defaults(self):
+        pw_tap = mock.Mock(channels=2)
+        with mock.patch.object(audio, 'pw_default_sink',
+                               return_value='desk-node'), \
+                mock.patch.object(
+                    audio, 'pw_sink_layout',
+                    return_value=_layout(2, 'FL,FR', 'desk-node')), \
+                mock.patch.object(audio, 'MonitorTap',
+                                  return_value=pw_tap):
+            got = cap.open_pure_pipewire_monitor(None, None)
+        self.assertIs(got, pw_tap)
+        self.assertEqual(pw_tap.target, 'desk-node')
+
+        pulse_tap = mock.Mock(channels=2)
+        with mock.patch.object(audio, 'pulse_sink_channels',
+                               return_value=2), \
+                mock.patch.object(audio, 'MonitorTap',
+                                  return_value=pulse_tap):
+            got = cap.open_pulse_monitor_policy(
+                None, None, default_sink='desk-default')
+        self.assertIs(got, pulse_tap)
+        self.assertEqual(pulse_tap.target, 'desk-default')
+
+
 class SharedHelpersTests(unittest.TestCase):
-    def test_capture_default_sink_matches_resolve_expression(self):
+    def test_resolve_monitor_target_is_single_open_refresh_expression(self):
         tuning = AudioTuning(capture_sink='cfg')
         args = dict(engine_sink='eng', routing_default='rout',
                     pw_default='pw')
         for mode in ('pulse', 'pipewire'):
             self.assertEqual(
-                cap.capture_default_sink(mode, tuning, **args),
-                cap.resolve_monitor_target(mode, tuning, **args))
+                cap.resolve_monitor_target(mode, tuning, **args), 'cfg')
             self.assertEqual(
-                cap.capture_default_sink(mode, None, **args),
-                cap.resolve_monitor_target(mode, None, **args))
+                cap.resolve_monitor_target(mode, None, **args), 'eng')
+        self.assertFalse(hasattr(cap, 'capture_default_sink'))
 
     def test_monitor_plan_for_mode_pulse_and_pipewire(self):
         with mock.patch.object(audio, 'pulse_sink_channels',

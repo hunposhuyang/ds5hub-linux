@@ -178,6 +178,31 @@ class HapticOutputStage:
                 except Exception:
                     pass
 
+    def advance_pause(self, frames):
+        """Advance an active pause fade for a ring advertising ``advance_pause``.
+
+        Explicit capability replacing module-name probing: only rings that
+        implement :meth:`advance_pause` (the speaker delay ring) are
+        zero-filled to advance the 5 ms fade; duck-typed test rings without
+        the capability are left untouched.  Exception isolation is preserved.
+        """
+        ring = self._delay_ring
+        if ring is None:
+            return
+        try:
+            frames = int(frames)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if frames <= 0:
+            return
+        advance = getattr(ring, 'advance_pause', None)
+        if not callable(advance):
+            return
+        try:
+            advance(frames)
+        except Exception:
+            pass
+
     def clear_now(self):
         """Clear delay ring contents and compensator state immediately."""
         ring = self._delay_ring

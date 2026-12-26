@@ -29,10 +29,11 @@ import numpy as np
 
 from . import hidproto
 from .btcodec import HapticDownsampler, SpeakerReservoir
+from .timebase import BT_PACKET_PERIOD_S
 
 log = logging.getLogger(__name__)
 
-STREAM_PERIOD = 480 / 45000.0
+STREAM_PERIOD = BT_PACKET_PERIOD_S
 STREAM_MODE_IDLE = 'idle'
 STREAM_MODE_HAPTICS = 'haptics'
 STREAM_MODE_FULL = 'full'
@@ -230,6 +231,20 @@ class BtStreamPipeline:
         """Lightweight snapshot of the pending Opus/haptic queue lengths."""
         with self._lock:
             return len(self._opus_pending), len(self._haptic_pending)
+
+    def mode_snapshot(self):
+        """Explicit read-only stream-mode seam (ADR-0005 policy unchanged).
+
+        Returns the currently stored normalized mode without evaluating hold
+        windows, mutating queues/counters or consuming a packet.
+        """
+        with self._lock:
+            return self._mode
+
+    @property
+    def mode(self):
+        """Read-only public stream mode (``idle``/``haptics``/``full``)."""
+        return self.mode_snapshot()
 
     def iso_out_error_count(self):
         """Lightweight snapshot of the ISO OUT error counter."""
