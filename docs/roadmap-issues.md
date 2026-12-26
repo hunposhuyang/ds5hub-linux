@@ -45,12 +45,6 @@
   ADR-0014（波形总线/素材/cue 同步）、ADR-0015（quality 降采样/遥测/配置）、
   ADR-0016（due_sample/capability/时钟原点）、ADR-0017（采集策略/纯 PipeWire）、
   ADR-0018（执行器响应校准）。
-- **v0.5+ 架构主线指针**：v0.4.0 之后的架构主线见
-  [`docs/roadmap-v0.5-architecture.md`](roadmap-v0.5-architecture.md)、
-  [ADR-0019](adr/0019-architecture-mainline-realtime-core-program-intent.md)、
-  [PRD](prd/v0.5-architecture-mainline.md) 与 GitHub issues
-  [#14–#24](https://github.com/hunposhuyang/ds5hub-linux/issues/14)。
-  本文件的 v0.4.0 进度、验收口径与 checkbox 保持不变。
 
 ## P0 · 体验上限地基
 
