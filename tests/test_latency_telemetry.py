@@ -67,32 +67,44 @@ class LatencyTelemetryDisabledTests(unittest.TestCase):
             side_effect=AssertionError('monotonic_ns must not be read'))
         clock_s = mock.Mock(
             side_effect=AssertionError('monotonic must not be read'))
+        def exercise(start):
+            for index in range(start, start + 1000):
+                telemetry.record_block(
+                    480 * index, 0.25, deadline_late_ms=1.0,
+                    mixer_ms=0.1, write_ms=0.05, cue_drain_ms=0.02,
+                    stale=1, dropped_events=1, inbox_due_rejected=1)
+                telemetry.record_due(3)
+                telemetry.record_monitor(True, 2)
+                telemetry.record_iso_queue(2, age_ms=1.0)
+                telemetry.record_bt(2, 'full')
+                telemetry.record_drift(480 * index)
+
+        def telemetry_allocated():
+            snapshot = tracemalloc.take_snapshot()
+            filtered = snapshot.filter_traces([
+                tracemalloc.Filter(True, '*/ds5/latency_telemetry.py'),
+            ])
+            return sum(stat.size for stat in filtered.statistics('filename'))
+
         with mock.patch('ds5.latency_telemetry.time.monotonic_ns', clock_ns), \
                 mock.patch('ds5.latency_telemetry.time.monotonic', clock_s):
             tracemalloc.start()
             try:
-                for index in range(10000):
-                    telemetry.record_block(
-                        480 * index, 0.25, deadline_late_ms=1.0,
-                        mixer_ms=0.1, write_ms=0.05, cue_drain_ms=0.02,
-                        stale=1, dropped_events=1, inbox_due_rejected=1)
-                    telemetry.record_due(3)
-                    telemetry.record_monitor(True, 2)
-                    telemetry.record_iso_queue(2, age_ms=1.0)
-                    telemetry.record_bt(2, 'full')
-                    telemetry.record_drift(480 * index)
-                del index
-                snapshot = tracemalloc.take_snapshot()
+                # Warm up CPython 3.10 call-frame/trace caches first, then
+                # verify that steady-state disabled calls add no allocations
+                # inside the telemetry module (per-call allocations would
+                # scale with the 2000 measured iterations).
+                exercise(0)
+                exercise(1000)
+                before = telemetry_allocated()
+                exercise(2000)
+                exercise(3000)
+                after = telemetry_allocated()
             finally:
                 tracemalloc.stop()
         self.assertEqual(clock_ns.call_count, 0)
         self.assertEqual(clock_s.call_count, 0)
-        telemetry_allocations = snapshot.filter_traces([
-            tracemalloc.Filter(True, '*latency_telemetry.py'),
-        ])
-        self.assertEqual(
-            sum(stat.size for stat in telemetry_allocations.statistics('filename')),
-            0)
+        self.assertEqual(after, before)
         self.assertIsNone(telemetry._block_process_ring)
         self.assertEqual(telemetry.snapshot(), default_snapshot(False))
 
