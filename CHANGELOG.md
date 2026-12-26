@@ -2,6 +2,35 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.5.0] - 2026-12-26
+
+> 功能精简（破坏性变更）：移除手柄摇杆校准与微调（中心/外圈校准、12 项微调、
+> 校准记录与保存）及其界面和后端；调试页面其余功能、触觉与执行器响应校准等
+> 保持不变。
+
+### 移除（Removed）
+
+- UI：删除 `ui/calibration_window.py`、`ui/calibration_presenter.py`、
+  `ui/calibration_runtime.py`；`ui/app.py` 移除校准窗口跟踪与关闭清理；
+  `ui/debug_page.py` 移除「摇杆校准与微调」分组、校准可用性状态与
+  「打开校准与微调」入口，其余调试功能不变。
+- 后端：删除 `ds5/calibrate.py`、`ds5/calibration_workflow.py`；
+  `ds5/engine.py` 移除校准会话/校准 hold 与 `calibration_availability()`、
+  `create_calibration_session()`、`release_calibration_session()`；
+  `ds5/runtime_status.py` 移除 `calibration()` 投影、`debug()` 快照的
+  `calibration` 键及不再使用的 `RuntimeSources.bridge_running` 来源；
+  `ds5/render_session.py` 移除 `calibration_hold_provider`；
+  `ds5/capabilities.py` 移除 `calibration_supported` 字段。
+- 测试与文档：删除 4 个校准测试文件并清理相关用例；同步 README、GLOSSARY、
+  THIRD_PARTY_NOTICES、ADR-0008 状态与路线图说明，移除
+  `LICENSES/dualshock-tools-MIT.txt`。
+
+### 验证（Verification）
+
+- 本地 Python 3.14：全量 unittest **2564 tests OK（skipped=3）**；
+  `python3 -m compileall -q ui ds5` 通过；代码审查与独立验收通过。
+- 由本版本 Ubuntu 22.04 / Python 3.10 Release workflow 验证并发布。
+
 ## [0.4.3] - 2026-12-26
 
 > 修复 v0.4.2 发布 CI 在 Ubuntu 22.04 / Python 3.10 上剩余的遥测分配断言误报；
