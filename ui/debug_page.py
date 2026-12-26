@@ -1,5 +1,5 @@
 """DS5 debug centre page (B): live input tester, read-only output decode,
-link telemetry, raw report capture / diagnostics export and calibration entry."""
+link telemetry, raw report capture / diagnostics export."""
 from __future__ import annotations
 
 import math
@@ -181,18 +181,6 @@ class DebugPage:
         export_box.append(self.btn_export)
         self.row_export.add_suffix(export_box)
         g4.add(self.row_export)
-
-        g5 = self._group('摇杆校准与微调', '仅 USB 有线直连支持。')
-        self.row_calib = Adw.ActionRow(title='校准可用性', subtitle='检查中…')
-        self.btn_calib = Gtk.Button(label='打开校准与微调')
-        self.btn_calib.set_valign(Gtk.Align.CENTER)
-        self.btn_calib.connect('clicked', self._on_open_calibration)
-        self.row_calib.add_suffix(self.btn_calib)
-        g5.add(self.row_calib)
-        self.row_calib_note = Adw.ActionRow(
-            title='说明',
-            subtitle='中心/外圈校准与 12 项微调；先临时生效，确认后再保存。')
-        g5.add(self.row_calib_note)
 
     # -- stick drawing -----------------------------------------------------
     def _draw_stick(self, _area, cr, width, height, side):
@@ -514,16 +502,6 @@ class DebugPage:
                 self.row_out_flags.set_subtitle('无输出数据')
         except Exception:
             pass
-        try:
-            calib = snap.get('calibration') or {}
-            avail = bool(calib.get('available'))
-            self.btn_calib.set_sensitive(avail)
-            msg = calib.get('message') or ''
-            if calib.get('session_active'):
-                msg += '（校准窗口已打开）'
-            self.row_calib.set_subtitle(_clip(msg or ('可用' if avail else '不可用')))
-        except Exception:
-            pass
 
     def _update_capture(self, snap):
         cap = snap.get('capture') or {}
@@ -615,13 +593,6 @@ class DebugPage:
         except Exception as exc:
             self._export_busy = False
             self._export_msg = f'导出失败: {exc}'
-
-    def _on_open_calibration(self, *_args):
-        try:
-            from ui.calibration_window import open_calibration_window
-            open_calibration_window(self.window, self.engine)
-        except Exception as exc:
-            self._export_msg = f'无法打开校准窗口: {exc}'
 
 
 def build_debug_page(window):

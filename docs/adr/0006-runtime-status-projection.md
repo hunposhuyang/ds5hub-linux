@@ -198,3 +198,9 @@
 - `RuntimeSources.capabilities` 为 ADR-0012 的可选只读 provider
   （`device_capabilities_enabled=False` 时不新增 key）；本 ADR 其余历史结论
   与防递归/只读约束保持不变。
+
+## 勘误（v0.5.0）
+
+- 摇杆校准功能已于 v0.5.0 移除：`RuntimeStatus.calibration()`、校准相关
+  `RuntimeSources` 字段（`calibration_session` / `legacy_calibration_availability`）
+  与 `debug()` 快照中的 `calibration` 键均已删除；调试页与其余视图保持不变。

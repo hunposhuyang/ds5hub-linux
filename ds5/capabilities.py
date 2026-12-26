@@ -57,7 +57,6 @@ FEATURE_KEYS = (
     'lightbar_source',
     'edge_buttons',
     'haptics_only_0x32',
-    'calibration_supported',
     'virtual_usb',
     'host_actuator_channels',
 )
@@ -99,7 +98,6 @@ def _empty_features(is_edge=False):
         'lightbar_source': 'none',
         'edge_buttons': bool(is_edge),
         'haptics_only_0x32': False,
-        'calibration_supported': False,
         'virtual_usb': False,
         'host_actuator_channels': (),
     }
@@ -332,7 +330,6 @@ def _table_entry(model, link_kind):
             'lightbar_source': 'usb',
             'edge_buttons': is_edge,
             'haptics_only_0x32': False,
-            'calibration_supported': True,
             'virtual_usb': False,
             'host_actuator_channels': (2, 3),
         })
@@ -367,7 +364,6 @@ def _table_entry(model, link_kind):
             'lightbar_source': 'bt',
             'edge_buttons': is_edge,
             'haptics_only_0x32': True,
-            'calibration_supported': False,
             'virtual_usb': False,
             'host_actuator_channels': (),
         })
@@ -402,7 +398,6 @@ def _table_entry(model, link_kind):
             'lightbar_source': 'bridge',
             'edge_buttons': is_edge,
             'haptics_only_0x32': True,
-            'calibration_supported': False,
             'virtual_usb': True,
             'host_actuator_channels': (),
         })

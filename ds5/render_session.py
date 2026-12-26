@@ -9,7 +9,7 @@ paths.
 Block rendering (``process_block`` / ``write_audio`` / output-stage and mixer
 helpers) lives here.  The Engine supplies every external dependency through
 explicit provider ports (config, clock, mixer, DSP, telemetry, status sink,
-stream mode, active bus, sink mute, calibration hold, output drop); this
+stream mode, active bus, sink mute, output drop); this
 module never reaches back into Engine private fields.
 
 Lock protocol (shared with the Engine):
@@ -460,7 +460,6 @@ class RenderSession:
                  dsp_refresh_provider=None, telemetry_provider=None,
                  status_provider=None, stream_mode_provider=None,
                  active_bus_provider=None, sink_mute_provider=None,
-                 calibration_hold_provider=None,
                  output_drop_provider=None, initial_snapshot=None,
                  speaker_coordinator=None):
         self._audio_io_lock = (audio_io_lock
@@ -497,8 +496,6 @@ class RenderSession:
             self.attach_generation_lane)
         self._active_bus_provider = active_bus_provider or (lambda: None)
         self._sink_mute_provider = sink_mute_provider or (lambda: False)
-        self._calibration_hold_provider = (
-            calibration_hold_provider or (lambda: False))
         self._output_drop_provider = (output_drop_provider
                                       or self._default_output_drop)
         self._token = 0
@@ -1191,11 +1188,10 @@ class RenderSession:
                     generation_bus = (generation.haptic_bus
                                       if generation_runtime is None
                                       else None)
-                    hold_disabled = (
-                        bool(self._calibration_hold_provider())
-                        or not self._config_get('haptics_enabled'))
+                    haptics_disabled = not self._config_get(
+                        'haptics_enabled')
                     basic_playable = (
-                        not hold_disabled
+                        not haptics_disabled
                         and not bool(self._sink_mute_provider())
                         and bool(self._config_get('speaker_enabled'))
                         and bool(self._config_get('speaker_cue_enabled')))
@@ -1243,13 +1239,13 @@ class RenderSession:
                     if runtime is not None:
                         # Audio-thread entry: apply any pause/resume target
                         # recorded by control threads before branching into
-                        # the hold or active paths.
+                        # the disabled or active paths.
                         apply_pause = getattr(
                             runtime, 'apply_pause_state', None)
                         if callable(apply_pause):
                             apply_pause()
-                    if hold_disabled:
-                        # Disabled/calibration hold: always emit silent HOP
+                    if haptics_disabled:
+                        # Haptics disabled: always emit silent HOP
                         # zeros.  The mixer is still invoked with enabled=False
                         # for its cleanup side effects, but its returned audio
                         # must never pollute the silent output or the planned
@@ -1265,8 +1261,8 @@ class RenderSession:
                             self.haptic_bus_paused = True
                         self.pause_output_stage(stage, HOP)
                         silent = np.zeros(HOP, np.float32)
-                        # A generation publish can race this hold branch after
-                        # the earlier stale check: enabled=False drops the
+                        # A generation publish can race this disabled branch
+                        # after the earlier stale check: enabled=False drops the
                         # queue and clears synth/timeline/duck of the shared
                         # (session-wide) mixer, so a stale block must never
                         # reach that call.  Re-validate under _audio_io_lock so

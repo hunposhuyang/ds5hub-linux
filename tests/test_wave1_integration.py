@@ -1121,10 +1121,7 @@ class TelemetryIntegrationTests(_Wave1TestCase):
         self.assertEqual(set(rt.input()), {'input', 'device', 'time'})
         self.assertEqual(set(rt.debug()), {
             'input', 'output', 'counters', 'rates', 'capture', 'time',
-            'device', 'bridge', 'audio', 'events', 'haptics',
-            'calibration'})
-        self.assertEqual(set(rt.calibration()), {
-            'available', 'reason', 'message', 'session_active'})
+            'device', 'bridge', 'audio', 'events', 'haptics'})
 
     def test_engine_enabled_stale_block_records_stale(self):
         eng = self._engine({'latency_telemetry_enabled': True})

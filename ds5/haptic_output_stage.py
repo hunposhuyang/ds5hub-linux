@@ -160,7 +160,7 @@ class HapticOutputStage:
         return out_l, out_r
 
     def pause_modes(self):
-        """Pause/clear filter and delay state for calibration hold modes."""
+        """Pause/clear filter and delay state for haptics-disabled modes."""
         ring = self._delay_ring
         if ring is not None:
             pause = getattr(ring, 'pause', None)

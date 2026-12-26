@@ -7,7 +7,7 @@
 
 1. 复制 `0000-template.md` 新建 `NNNN-kebab-case-title.md`。
 2. 状态使用：`Proposed`（提议中）、`Accepted`（已采纳）、`Rejected`（已拒绝）、
-   `Superseded by ADR-NNNN`（被取代）。
+   `Superseded by ADR-NNNN`（被取代）、`Removed`（功能已移除、决策失效）。
 3. 涉及触觉热路径、传输协议、时间同步或硬件行为的决策，必须先有可测量的基线和
    明确验收标准再进入实现。
 4. 决策变更时新建 ADR 并互相引用，不直接改写已采纳的历史结论（可补充勘误）。
@@ -23,7 +23,7 @@
 | [0005](0005-bt-stream-pipeline-boundary.md) | 蓝牙音频/触觉流边界与所有权 | Proposed |
 | [0006](0006-runtime-status-projection.md) | 运行状态只读投影与观察接口 | Proposed |
 | [0007](0007-audio-routing-ownership.md) | 默认输出所有权收敛与音频路由边界 | Proposed |
-| [0008](0008-calibration-workflow-ownership.md) | 校准工作流所有权与基线边界 | Proposed |
+| [0008](0008-calibration-workflow-ownership.md) | 校准工作流所有权与基线边界 | Removed（v0.5.0） |
 | [0009](0009-usbip-backend-ports-uac-ownership.md) | USB/IP 设备后端端口显式化与 UAC 状态所有权 | Proposed |
 | [0010](0010-haptic-catalog-single-source.md) | 触觉事件目录单源化与命令构建边界 | Proposed |
 | [0011](0011-haptic-profile-hot-reconfigure.md) | 触觉 DSP 配置原地热重配置 | Proposed |

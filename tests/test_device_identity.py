@@ -29,7 +29,22 @@ from ds5.device_identity import (  # noqa: E402
     normalize_serial,
     normalize_uniq,
 )
-from ds5 import calibrate  # noqa: E402
+
+
+def _firmware_info():
+    return {
+        'build_date': 'Jul  4 2025',
+        'build_time': '10:38:40',
+        'fw_type': 3,
+        'fw_series': 0x0B,
+        'hw_version_raw': 0x0B00,
+        'sw_version_raw': 0x011007,
+        'update_version': 0x0048,
+        'update_info': 0x01,
+        'sbl_version': 0x100,
+        'venom_version': 0x200,
+        'spider_version': 0x300,
+    }
 
 
 def _firmware_raw(*, build_date=b'Jul  4 2025', q_type=3, hw=0x0B00):
@@ -222,9 +237,9 @@ class NormalizationTests(unittest.TestCase):
 
 
 class FirmwareSnapshotTests(unittest.TestCase):
-    def test_live_raw_parse_matches_parse_info_and_fingerprint_stable(self):
+    def test_live_raw_parse_matches_explicit_info_and_fingerprint_stable(self):
         raw = _firmware_raw()
-        info = calibrate.parse_info(raw)
+        info = _firmware_info()
         snap = FirmwareSnapshot.from_raw(raw, FIRMWARE_SOURCE_USB_LIVE)
         self.assertTrue(snap.usable_for_profile)
         self.assertEqual(snap.source, FIRMWARE_SOURCE_USB_LIVE)
@@ -261,7 +276,7 @@ class FirmwareSnapshotTests(unittest.TestCase):
         self.assertEqual(synthetic.source, FIRMWARE_SOURCE_SYNTHETIC)
         self.assertFalse(synthetic.usable_for_profile)
         self.assertEqual(synthetic.fingerprint, '')
-        info = calibrate.parse_info(raw)
+        info = _firmware_info()
         static_info = FirmwareSnapshot.from_parse_info(
             info, FIRMWARE_SOURCE_STATIC_CACHE)
         self.assertFalse(static_info.usable_for_profile)
@@ -289,7 +304,7 @@ class FirmwareSnapshotTests(unittest.TestCase):
                 self.assertEqual(snap.source, FIRMWARE_SOURCE_UNKNOWN)
                 self.assertFalse(snap.usable_for_profile)
                 self.assertEqual(snap.fingerprint, '')
-        info = calibrate.parse_info(_firmware_raw())
+        info = _firmware_info()
         self.assertFalse(FirmwareSnapshot.from_parse_info(
             None, FIRMWARE_SOURCE_USB_LIVE).usable_for_profile)
         unknown_source = FirmwareSnapshot.from_parse_info(

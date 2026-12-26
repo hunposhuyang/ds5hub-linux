@@ -105,7 +105,6 @@ class CapabilityTableTests(unittest.TestCase):
                         self.assertEqual(caps.haptic.channels, 4)
                         self.assertEqual(
                             caps.features['host_actuator_channels'], (2, 3))
-                        self.assertTrue(caps.features['calibration_supported'])
                         self.assertFalse(caps.features['virtual_usb'])
                         self.assertFalse(caps.degraded)
                     elif link_kind == LINK_BT_HID:
@@ -120,7 +119,6 @@ class CapabilityTableTests(unittest.TestCase):
                         self.assertTrue(caps.features['requires_pending'])
                         self.assertFalse(caps.features['requires_bridge'])
                         self.assertFalse(caps.features['virtual_usb'])
-                        self.assertFalse(caps.features['calibration_supported'])
                         self.assertFalse(caps.degraded)
                     elif link_kind == LINK_BT_BRIDGE_VIRTUAL_USB:
                         self.assertEqual(caps.haptic.path, HAPTIC_PATH_BT)
@@ -150,7 +148,7 @@ class CapabilityTableTests(unittest.TestCase):
                                     'monitor', 'bt_stream',
                                     'requires_bridge', 'requires_pending',
                                     'haptics_only_0x32',
-                                    'calibration_supported', 'virtual_usb'):
+                                    'virtual_usb'):
                             self.assertFalse(caps.features[key])
 
     def test_unknown_model_and_link_degrade_explicitly(self):
@@ -228,7 +226,6 @@ class BuildCapabilitiesTests(unittest.TestCase):
         self.assertEqual(data['identity']['device_key'], 'a' * 32)
         self.assertTrue(data['firmware']['usable_for_profile'])
         self.assertEqual(data['firmware']['fingerprint'], firmware.fingerprint)
-        self.assertTrue(data['features']['calibration_supported'])
         self.assertFalse(caps.degraded)
         # Raw identifiers never enter the projection.
         text = json.dumps(data)

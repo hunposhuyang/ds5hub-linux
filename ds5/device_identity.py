@@ -130,7 +130,7 @@ def normalize_uniq(value):
 
     Bluetooth ``uniq`` values are MAC addresses; USB ``uniq`` values are
     serial strings (or MAC-like strings on some kernels).  This reuses the
-    same validation as the bridge's uniq parser and calibration serial cleaner.
+    same validation as the bridge's uniq parser.
     """
     mac = normalize_mac(value)
     if mac:
@@ -535,7 +535,7 @@ class FirmwareSnapshot:
     @classmethod
     def from_parse_info(cls, info, source=FIRMWARE_SOURCE_UNKNOWN,
                         usable=True, *, is_edge=False):
-        """Build a snapshot from a parsed 0x20 dict (``calibrate.parse_info``).
+        """Build a snapshot from a parsed 0x20 firmware info dict.
 
         Non-live sources are never marked usable and never receive a firmware
         fingerprint, even when parsed data is supplied.

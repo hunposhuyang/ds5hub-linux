@@ -78,7 +78,7 @@
   （40 ms ring/短锁/drop-oldest/finish/partial de-click ramp/underrun
   计数）。Engine 在 start/音频重开按配置创建，`_process_block` 在
   DSP→mixer 之后、`_write_audio` 前以块起始 `SampleClock.position` 调用
-  `bus.render`；禁用/校准 hold pause 与 `_sink_mute` `render_waveform=False`
+  `bus.render`；禁用 hold pause 与 `_sink_mute` `render_waveform=False`
   不消费 source。**默认 `waveform_bus_enabled=False`**，不创建/不调用
   bus，旧 DSP/事件输出与 v0.3.8 逐样本一致（原验收中的 v0.3.0 对比以
   当前 0.3.8 基线继续跟踪）；`tests/test_haptic_bus*.py` 与
@@ -371,7 +371,7 @@
   与补偿；同一波形在不同手柄/左右握把上表现不一致。
 - **范围**：测量方法与工具（扫频/IMU/麦克风可选）、响应模型、左右通道校准、
   按型号/手柄补偿参数（固件版本记录）、与输出限幅/保护协调。
-- **不做**：篡改手柄固件校准（摇杆校准属于另一模块）；无测量前不盲目套 EQ。
+- **不做**：篡改手柄固件校准（原摇杆校准模块已于 v0.5.0 移除）；无测量前不盲目套 EQ。
 - **验收标准**：
   - [ ] 产出至少一台 DualSense 的实测频响与补偿前后对比数据；
   - [ ] 补偿后左右/不同设备一致性与频响平坦度达到评审阈值；
@@ -428,7 +428,7 @@
     打开 + fstat regular + ≤64 MiB + 有界读取 + ≤5 s + 复用 wav_asset 严格
     解析（mono 48 kHz，float 有限且 `[-1,1]`）**；输出原子写 0600，失败不改
     旧 profile；不生成 hardware profile。
-  - 现有摇杆校准协议/UI 不变；默认 `haptic_compensation_enabled=False`；
+  - 摇杆校准协议/UI 已于 v0.5.0 移除；默认 `haptic_compensation_enabled=False`；
     配置键与默认路径不变。
   - **测试**：`tests/test_actuator_profiles.py`、
     `tests/test_actuator_compensation.py`、`tests/test_haptic_output_stage.py`、

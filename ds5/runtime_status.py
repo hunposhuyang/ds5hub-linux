@@ -1,20 +1,19 @@
 """Read-only runtime status projections.
 
 This module is intentionally standard-library only: it must never import GTK,
-numpy/scipy, the engine, bridge, audio, mic or calibration modules.  Callers
+numpy/scipy, the engine, bridge, audio or mic modules.  Callers
 build a lightweight :class:`RuntimeStatus` from raw leaf providers (see
 :class:`RuntimeSources`) and call one of the view methods:
 
-``overview()``, ``haptics()``, ``debug()``, ``live()``, ``input()`` and
-``calibration()``.
+``overview()``, ``haptics()``, ``debug()``, ``live()`` and ``input()``.
 
 Design rules
 ------------
 * **Raw leaves only.**  Real ``Engine`` sources expose attribute snapshots and
   public observation methods (``Bridge.observe()``, ``DebugState.snapshot()``
   etc.).  They never call the legacy ``Engine.haptic_status()`` /
-  ``debug_snapshot()`` / ``debug_input()`` / ``calibration_availability()``
-  methods; those methods are thin delegates into this module.
+  ``debug_snapshot()`` / ``debug_input()`` methods; those methods are thin
+  delegates into this module.
 * **No locking or caching.**  Every call produces a fresh best-effort snapshot.
   Views are not atomic across providers; concurrent state changes may be
   observed between sections.
@@ -106,12 +105,6 @@ _HAPTICS_DEFAULTS = {
     'enabled': True,
     'pipeline': False,
     'profile': list(_DEFAULT_PROFILE),
-}
-_CALIBRATION_DEFAULTS = {
-    'available': False,
-    'reason': 'no_device',
-    'message': '未连接手柄',
-    'session_active': False,
 }
 _CONTROL_DEFAULTS = {
     'mode': 'off',
@@ -216,12 +209,12 @@ class RuntimeSources:
 
     __slots__ = (
         'status', 'link', 'device', 'config_get', 'profile', 'clock',
-        'bridge_observe', 'bridge_mic_status', 'bridge_running',
+        'bridge_observe', 'bridge_mic_status',
         'event_server_status', 'mixer_status',
         'input_snapshot', 'live_snapshot', 'state_snapshot',
-        'sample_pos', 'stale_blocks', 'calibration_session',
+        'sample_pos', 'stale_blocks',
         'legacy_haptic_status', 'legacy_debug_snapshot',
-        'legacy_debug_input', 'legacy_calibration_availability',
+        'legacy_debug_input',
         'telemetry', 'capabilities',
     )
 
@@ -236,7 +229,6 @@ class RuntimeSources:
         clock=None,
         bridge_observe=None,
         bridge_mic_status=None,
-        bridge_running=None,
         event_server_status=None,
         mixer_status=None,
         input_snapshot=None,
@@ -244,11 +236,9 @@ class RuntimeSources:
         state_snapshot=None,
         sample_pos=None,
         stale_blocks=None,
-        calibration_session=None,
         legacy_haptic_status=None,
         legacy_debug_snapshot=None,
         legacy_debug_input=None,
-        legacy_calibration_availability=None,
         telemetry=None,
         capabilities=None,
     ):
@@ -260,7 +250,6 @@ class RuntimeSources:
         self.clock = clock
         self.bridge_observe = bridge_observe
         self.bridge_mic_status = bridge_mic_status
-        self.bridge_running = bridge_running
         self.event_server_status = event_server_status
         self.mixer_status = mixer_status
         self.input_snapshot = input_snapshot
@@ -268,12 +257,9 @@ class RuntimeSources:
         self.state_snapshot = state_snapshot
         self.sample_pos = sample_pos
         self.stale_blocks = stale_blocks
-        self.calibration_session = calibration_session
         self.legacy_haptic_status = legacy_haptic_status
         self.legacy_debug_snapshot = legacy_debug_snapshot
         self.legacy_debug_input = legacy_debug_input
-        self.legacy_calibration_availability = (
-            legacy_calibration_availability)
         self.telemetry = telemetry
         self.capabilities = capabilities
 
@@ -371,9 +357,6 @@ class RuntimeStatus:
     def _read_stale_blocks(self):
         return _to_int(self._call(self._sources.stale_blocks, 0), 0)
 
-    def _read_session(self):
-        return self._call(self._sources.calibration_session, None)
-
     # ---------- shared normalization -------------------------------------
     @staticmethod
     def _normalize_state_snapshot(raw):
@@ -427,8 +410,6 @@ class RuntimeStatus:
                 haptics['profile'] = [_copy_value(item) for item in profile]
             else:
                 haptics['profile'] = list(_DEFAULT_PROFILE)
-        calibration = _merge_known(_CALIBRATION_DEFAULTS,
-                                   raw.get('calibration'))
         return {
             'input': state['input'],
             'output': state['output'],
@@ -441,55 +422,7 @@ class RuntimeStatus:
             'audio': audio,
             'events': events,
             'haptics': haptics,
-            'calibration': calibration,
         }
-
-    @staticmethod
-    def _calibration_result(link, dev, get_bridge_running, get_session):
-        if link is None:
-            return {
-                'available': False,
-                'reason': 'no_device',
-                'message': '未连接手柄',
-                'session_active': False,
-            }
-        bus = _attr(dev, 'bus', None) if dev is not None else None
-        if bus != 'usb':
-            return {
-                'available': False,
-                'reason': 'bluetooth',
-                'message': '仅支持 USB 有线连接校准',
-                'session_active': bool(get_session() is not None),
-            }
-        if bool(_attr(dev, 'virtual', False)):
-            return {
-                'available': False,
-                'reason': 'virtual',
-                'message': '当前是蓝牙桥接的虚拟 USB 设备，请用 USB 数据线直连手柄',
-                'session_active': bool(get_session() is not None),
-            }
-        if bool(get_bridge_running()):
-            return {
-                'available': False,
-                'reason': 'bridge',
-                'message': '蓝牙桥接运行中，请先改用 USB 直连',
-                'session_active': bool(get_session() is not None),
-            }
-        return {
-            'available': True,
-            'reason': None,
-            'message': 'USB 直连',
-            'session_active': bool(get_session() is not None),
-        }
-
-    @staticmethod
-    def _normalize_calibration(raw):
-        out = _copy_value(_CALIBRATION_DEFAULTS)
-        if isinstance(raw, Mapping):
-            for key in out:
-                if key in raw:
-                    out[key] = _copy_value(raw[key])
-        return out
 
     @staticmethod
     def _normalize_telemetry(raw):
@@ -521,7 +454,7 @@ class RuntimeStatus:
                 continue
             if key == 'schema':
                 # The projection contract is schema 1 independent of the
-                # legacy six-view SCHEMA_VERSION.
+                # legacy view SCHEMA_VERSION.
                 candidate = value
                 if not isinstance(candidate, bool) and candidate == 1:
                     out[key] = TELEMETRY_SCHEMA_VERSION
@@ -798,26 +731,6 @@ class RuntimeStatus:
         else:
             bridge = _copy_value(metrics)
 
-        session_cache = [_UNSET]
-
-        def get_session():
-            if session_cache[0] is _UNSET:
-                session_cache[0] = self._read_session()
-            return session_cache[0]
-
-        running_cache = [_UNSET]
-
-        def get_bridge_running():
-            if (isinstance(obs, Mapping) and 'running' in obs):
-                return bool(obs.get('running'))
-            if running_cache[0] is _UNSET:
-                running_cache[0] = bool(
-                    self._call(self._sources.bridge_running, False))
-            return running_cache[0]
-
-        calibration = self._calibration_result(
-            link, dev, get_bridge_running, get_session)
-
         device = {
             'connected': link is not None,
             'name': _copy_value(_attr(dev, 'name', None)),
@@ -889,7 +802,6 @@ class RuntimeStatus:
             'audio': audio,
             'events': events,
             'haptics': haptics_section,
-            'calibration': calibration,
         }
         capabilities = self._capabilities_value()
         if capabilities is not None:
@@ -936,38 +848,10 @@ class RuntimeStatus:
             'time': self._clock_value(),
         }
 
-    def calibration(self):
-        if self._sources.legacy_calibration_availability is not None:
-            raw = self._call(
-                self._sources.legacy_calibration_availability, None)
-            if isinstance(raw, Mapping):
-                return self._normalize_calibration(raw)
-        link = self._read_link()
-        if link is None:
-            return self._calibration_result(
-                None, None, lambda: False, lambda: None)
-        dev = self._read_device(link)
-        session_cache = [_UNSET]
-        running_cache = [_UNSET]
-
-        def get_session():
-            if session_cache[0] is _UNSET:
-                session_cache[0] = self._read_session()
-            return session_cache[0]
-
-        def get_running():
-            if running_cache[0] is _UNSET:
-                running_cache[0] = bool(
-                    self._call(self._sources.bridge_running, False))
-            return running_cache[0]
-
-        return self._calibration_result(
-            link, dev, get_running, get_session)
-
     def telemetry(self):
         """Return the independent schema-1 latency telemetry snapshot.
 
-        This view is separate from the six legacy views and from
+        This view is separate from the legacy views and from
         ``SCHEMA_VERSION``; it reads the optional ``telemetry`` provider at
         most once, tolerates provider errors and returns a fresh deep copy
         with every schema-1 key present.
@@ -1067,28 +951,6 @@ class RuntimeStatus:
                     return observe(include_metrics=include_metrics)
             return None
 
-        def bridge_running():
-            value = getattr(engine, 'bridge_running', None)
-            if isinstance(value, bool):
-                return value
-            if callable(value):
-                try:
-                    return bool(value())
-                except Exception:
-                    return False
-            bridge = public_bridge()
-            if bridge is not None:
-                observe = getattr(bridge, 'observe', None)
-                if callable(observe):
-                    try:
-                        obs = observe(include_metrics=False)
-                    except Exception:
-                        obs = None
-                    if isinstance(obs, Mapping):
-                        return bool(obs.get('running', False))
-                return bool(getattr(bridge, 'running', False))
-            return False
-
         def live_snapshot():
             fn = getattr(engine, 'live_snapshot', None)
             if callable(fn):
@@ -1161,15 +1023,10 @@ class RuntimeStatus:
             config_get=config_get,
             profile=profile,
             bridge_observe=bridge_observe,
-            bridge_running=bridge_running,
             live_snapshot=live_snapshot,
-            calibration_session=lambda: getattr(
-                engine, 'calibration_session', None),
             legacy_haptic_status=legacy_method('haptic_status'),
             legacy_debug_snapshot=legacy_method('debug_snapshot'),
             legacy_debug_input=legacy_method('debug_input'),
-            legacy_calibration_availability=legacy_method(
-                'calibration_availability'),
             telemetry=telemetry_snapshot,
             capabilities=capabilities_snapshot,
         )

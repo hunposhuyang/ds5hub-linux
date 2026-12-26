@@ -658,7 +658,7 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         eng._process_block(np.full((HOP, 2), 0.4, dtype=np.float32))
         self.assertGreaterEqual(ring.status()['depth'], depth_before)
 
-    def test_hold_disabled_reopen_reset_compensator_state(self):
+    def test_disabled_reopen_reset_compensator_state(self):
         eng = self._engine({'haptic_compensation_enabled': True})
         self._install(eng, left={'delay_samples': 4})
         out = _FakeOut()
@@ -669,18 +669,11 @@ class CompensationOutputStageTests(_Wave4OutputTestCase):
         comp = stage.compensator
         self.assertTrue(np.any(comp._delay_hist[0] != 0.0))
 
-        eng._calibration_hold = True
+        eng.config.data['haptics_enabled'] = False
         eng._process_block(block)
         self.assertFalse(np.any(comp._delay_hist[0] != 0.0))
         np.testing.assert_array_equal(
             out.buf[:, 2:4], np.zeros((HOP, 2), dtype=np.float32))
-        eng._calibration_hold = False
-        eng._process_block(block)
-        self.assertTrue(np.any(comp._delay_hist[0] != 0.0))
-
-        eng.config.data['haptics_enabled'] = False
-        eng._process_block(block)
-        self.assertFalse(np.any(comp._delay_hist[0] != 0.0))
         eng.config.data['haptics_enabled'] = True
         eng._process_block(block)
         self.assertTrue(np.any(comp._delay_hist[0] != 0.0))
@@ -914,8 +907,8 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
         self.assertIsNotNone(out2.buf)
         eng.running.clear()
 
-    def test_stale_hold_branch_never_clears_new_session_mixer(self):
-        # MAJOR 2: a stale block parked inside the hold/disabled branch must
+    def test_stale_disabled_branch_never_clears_new_session_mixer(self):
+        # MAJOR 2: a stale block parked inside the disabled branch must
         # re-validate its generation token immediately before applying
         # enabled=False.  enabled=False is destructive on the shared mixer
         # (_drop_queued / synth.clear_all / _clear_timeline / _reset_duck),
@@ -930,9 +923,9 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
         eng.running.set()
         eng._out = _FakeOut()
         old_gen = eng.compensation_controller.current_token()
-        # Arm the calibration hold so the old block takes the disabled
-        # branch, and park it at bus.pause() (right before the mixer call).
-        eng._calibration_hold = True
+        # Disable haptics so the old block takes the disabled branch, and
+        # park it at bus.pause() (right before the mixer call).
+        eng.config.data['haptics_enabled'] = False
         mixer = _StatefulSpyMixer()
         eng._haptic_mixer = mixer
         bus = _BlockingBus()
@@ -960,12 +953,12 @@ class StaleBlockIsolationTests(_Wave4OutputTestCase):
         published = {}
 
         def publisher():
-            # A reopen/calibration release while the old block is inside the
-            # hold branch.  The publish cannot take the process lock (>50 ms
-            # wait times out), so it proceeds with the SAME shared mixer
-            # object: the new session owns it, and a stale enabled=False
-            # would wipe its voices/queue/duck/timeline.
-            eng._calibration_hold = False
+            # Re-enable haptics while the old block is inside the disabled
+            # branch.  The publish cannot take the process lock (>50 ms wait
+            # times out), so it proceeds with the SAME shared mixer object:
+            # the new session owns it, and a stale enabled=False would wipe
+            # its voices/queue/duck/timeline.
+            eng.config.data['haptics_enabled'] = True
             new_out = _FakeOut()
             eng._out = new_out
             token2, _old, _clock, _mixer = eng._publish_audio_generation(

@@ -15,7 +15,7 @@ The frozen ADR-0014 behaviour lives behind this module:
   tail); this runtime never reimplements audio math;
 * ``WaveformPlayer`` keeps its local cursor and ignores ``start_sample``;
 * asset library requests/errors keep their exact schema and stable codes;
-* pausing (hold/calibration) freezes source cursors without consuming them;
+* pausing (hold) freezes source cursors without consuming them;
   sink mute uses ``render_waveform=False`` and also freezes cursors.
 
 Dependencies are injected through explicit factories and ports (config,

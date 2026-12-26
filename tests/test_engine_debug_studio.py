@@ -1,4 +1,4 @@
-"""Engine integration tests for the haptic studio API, debug snapshot and calibration gate."""
+"""Engine integration tests for the haptic studio API and debug snapshot."""
 from __future__ import annotations
 
 import gc
@@ -269,11 +269,9 @@ class EngineStudioTests(unittest.TestCase):
         eng = self._engine()
         snap = eng.debug_snapshot()
         for key in ('input', 'output', 'counters', 'rates', 'capture',
-                    'device', 'bridge', 'audio', 'events', 'haptics',
-                    'calibration'):
+                    'device', 'bridge', 'audio', 'events', 'haptics'):
             self.assertIn(key, snap)
         self.assertFalse(snap['device']['connected'])
-        self.assertFalse(snap['calibration']['available'])
         st = eng.start_capture(5.0)
         self.assertTrue(st['recording'])
         self.assertTrue(eng.capture_status()['recording'])
@@ -287,80 +285,6 @@ class EngineStudioTests(unittest.TestCase):
         eng.reset_debug_stats()
         self.assertEqual(eng.debug_snapshot()['counters']['in_packets'], 0)
         eng.clear_capture()
-
-    def test_calibration_gate(self):
-        eng = self._engine()
-        self.assertEqual(eng.calibration_availability()['reason'], 'no_device')
-        dev_usb = types.SimpleNamespace(
-            bus='usb', virtual=False, is_edge=False, product=0x0CE6,
-            uniq='aa:bb:cc:dd:ee:ff', path='/dev/hidrawX', name='DualSense')
-        eng.link = types.SimpleNamespace(dev=dev_usb)
-        avail = eng.calibration_availability()
-        self.assertTrue(avail['available'])
-        session = eng.create_calibration_session()
-        self.assertIsNotNone(session)
-        self.assertTrue(eng._calibration_hold)
-        with self.assertRaises(Exception):
-            eng.create_calibration_session()
-        eng.release_calibration_session(session)
-        self.assertFalse(eng._calibration_hold)
-        self.assertIsNone(eng._calibration_session)
-
-        for dev, reason in (
-                (types.SimpleNamespace(bus='bt', virtual=False), 'bluetooth'),
-                (types.SimpleNamespace(bus='usb', virtual=True), 'virtual')):
-            eng.link = types.SimpleNamespace(dev=dev)
-            self.assertEqual(eng.calibration_availability()['reason'], reason)
-            with self.assertRaises(Exception) as ctx:
-                eng.create_calibration_session()
-            self.assertEqual(getattr(ctx.exception, 'code', None), reason)
-
-    def test_calibration_hold_silences_output(self):
-        eng = self._engine()
-
-        class FakeDsp:
-            def process(self, left, right):
-                return (left * 0.5).astype(np.float32), (right * 0.5).astype(np.float32)
-
-        class FakeOut:
-            def __init__(self):
-                self.buf = None
-
-            def write_floats(self, frames):
-                self.buf = np.array(frames, copy=True)
-
-        eng._engine = FakeDsp()
-        eng._out = FakeOut()
-        block = np.full((480, 2), 0.4, dtype=np.float32)
-        eng._process_block(block)
-        self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
-        eng._calibration_hold = True
-        eng._process_block(block)
-        np.testing.assert_array_equal(eng._out.buf[:, 2], np.zeros(480))
-        np.testing.assert_array_equal(eng._out.buf[:, 3], np.zeros(480))
-        eng._calibration_hold = False
-        eng._process_block(block)
-        self.assertGreater(float(np.max(np.abs(eng._out.buf[:, 2]))), 0.0)
-
-    def test_close_link_cancels_calibration_before_closing_device(self):
-        eng = self._engine()
-        order = []
-
-        class Session:
-            def close(self):
-                order.append('session_close')
-
-        link = types.SimpleNamespace(
-            close=lambda: order.append('link_close'),
-            send_output=lambda **kwargs: order.append('triggers_off'),
-            error=None)
-        eng.link = link
-        eng._calibration_session = Session()
-        eng._calibration_hold = True
-        eng._close_link(link)
-        self.assertEqual(order, ['session_close', 'triggers_off', 'link_close'])
-        self.assertFalse(eng._calibration_hold)
-        self.assertIsNone(eng.link)
 
     def test_profile_change_reconfigures_dsp_knobs(self):
         eng = self._engine({'haptics_enabled': True})
@@ -510,7 +434,7 @@ class EngineStudioTests(unittest.TestCase):
             .astype(np.float32), rtol=1e-5, atol=1e-6)
         self.assertIs(eng._engine, old)
 
-    def test_disabled_and_calibration_hold_defer_profile_refresh(self):
+    def test_disabled_defers_profile_refresh(self):
         eng = self._engine({'haptics_enabled': True})
         eng._make_dsp()
         old = eng._engine
@@ -533,24 +457,6 @@ class EngineStudioTests(unittest.TestCase):
             eng._process_block(self._mono_block(left, right, index))
         self.assertIs(eng._engine, old)
         self.assertEqual(old.output_gain, 1.3)
-        self.assertEqual(eng._profile_signature, hp.config_signature(eng.config))
-        self.assertGreater(float(np.max(np.abs(out.buf[:, 2:4]))), 0.0)
-
-        old_sig = eng._profile_signature
-        old_band_gain = old.profile['bands'][0][3]
-        eng._calibration_hold = True
-        eng.config.set('haptic_low_boost', 1.7, save=False)
-        for _ in range(2):
-            eng._process_block(block)
-        self.assertIs(eng._engine, old)
-        self.assertEqual(old.profile['bands'][0][3], old_band_gain)
-        self.assertEqual(eng._profile_signature, old_sig)
-        self.assertEqual(float(np.max(np.abs(out.buf))), 0.0)
-        eng._calibration_hold = False
-        for index in range(3):
-            eng._process_block(self._mono_block(left, right, index))
-        self.assertIs(eng._engine, old)
-        self.assertGreater(old.profile['bands'][0][3], old_band_gain)
         self.assertEqual(eng._profile_signature, hp.config_signature(eng.config))
         self.assertGreater(float(np.max(np.abs(out.buf[:, 2:4]))), 0.0)
 
@@ -895,8 +801,7 @@ class EngineStudioTests(unittest.TestCase):
     def test_runtime_status_views_never_call_legacy_methods(self):
         eng = self._engine()
         legacy = {}
-        for name in ('haptic_status', 'debug_snapshot', 'debug_input',
-                     'calibration_availability'):
+        for name in ('haptic_status', 'debug_snapshot', 'debug_input'):
             fake = mock.Mock(side_effect=AssertionError(
                 f'legacy {name} called'))
             setattr(eng, name, fake)
@@ -907,7 +812,6 @@ class EngineStudioTests(unittest.TestCase):
         status.debug()
         status.live()
         status.input()
-        status.calibration()
         for fake in legacy.values():
             fake.assert_not_called()
 
@@ -955,15 +859,6 @@ class EngineStudioTests(unittest.TestCase):
         self.assertEqual(overview['device']['path'], '/dev/hidraw2')
         self.assertEqual(overview['device']['kind'], 'usb')
         self.assertNotIn('aa:bb:cc:dd:ee:ff', json.dumps(overview))
-        self.assertTrue(projection.calibration()['available'])
-
-        session = object()
-        eng._calibration_session = session
-        cal = projection.calibration()
-        self.assertTrue(cal['available'])
-        self.assertTrue(cal['session_active'])
-        eng._calibration_session = None
-        self.assertFalse(projection.calibration()['session_active'])
 
     def test_debug_snapshot_types_json_and_deep_copy(self):
         eng = self._engine()
@@ -984,8 +879,7 @@ class EngineStudioTests(unittest.TestCase):
         json.dumps(snap)
         self.assertEqual(set(snap), {
             'input', 'output', 'counters', 'rates', 'capture', 'time',
-            'device', 'bridge', 'audio', 'events', 'haptics',
-            'calibration'})
+            'device', 'bridge', 'audio', 'events', 'haptics'})
         snap['input']['sticks']['lx'] = 0
         snap['counters']['in_packets'] = 999
         self.assertEqual(eng.debug_snapshot()['input']['sticks']['lx'], 128)
@@ -1095,35 +989,6 @@ class EngineStudioTests(unittest.TestCase):
         self.assertEqual(eng.debug_snapshot()['bridge'],
                          {'legacy_partial': 7})
 
-    def test_calibration_projection_bridge_running_without_property_side_effect(
-            self):
-        from ds5.bridge import Bridge
-
-        eng = self._engine()
-        dev = types.SimpleNamespace(bus='usb', virtual=False)
-        eng.link = types.SimpleNamespace(dev=dev)
-        self.assertTrue(eng.calibration_availability()['available'])
-
-        bridge = Bridge()
-        backend = types.SimpleNamespace(
-            stop=threading.Event(), error='bt link lost')
-        backend.stop.set()
-        bridge.backend = backend
-        bridge._running = True
-        eng._bridge_lifecycle.set_current(bridge)
-        result = eng.calibration_availability()
-        self.assertTrue(result['available'])
-        self.assertIsNone(result['reason'])
-        # Projection observation never triggers Bridge.running's side effect.
-        self.assertIsNone(bridge._error)
-
-        backend.stop.clear()
-        result = eng.calibration_availability()
-        self.assertFalse(result['available'])
-        self.assertEqual(result['reason'], 'bridge')
-        self.assertEqual(result['message'], '蓝牙桥接运行中，请先改用 USB 直连')
-        self.assertIsNone(bridge._error)
-
     def test_diagnostics_bundle_roundtrip_with_real_engine(self):
         eng = self._engine()
         eng.status.update(battery=64, audio=True, haptics=True)
@@ -1144,11 +1009,10 @@ class EngineStudioTests(unittest.TestCase):
                 self.assertEqual(set(snap), {
                     'input', 'output', 'counters', 'rates', 'capture',
                     'time', 'device', 'bridge', 'audio', 'events',
-                    'haptics', 'calibration'})
+                    'haptics'})
                 self.assertEqual(snap['device']['battery'], 64)
                 self.assertEqual(snap['haptics']['profile'],
                                  ['default', 1.0, 1.0, 1.0])
-                self.assertEqual(snap['calibration']['reason'], 'no_device')
                 self.assertIsInstance(snap['input'], (dict, type(None)))
                 summary = zf.read('summary.txt').decode('utf-8')
                 self.assertIn('DS5Hub Linux debug summary', summary)

@@ -229,20 +229,11 @@ class EngineEventIntegrationTests(unittest.TestCase):
         self.assertFalse(mixer.calls[-1][2])
         self.assertEqual(float(np.max(np.abs(eng._out.buf))), 0.0)
 
-        # Calibration hold: silent zeros, mixer enabled=False, clock +HOP.
-        eng.config.set('haptics_enabled', True, save=False)
-        eng._calibration_hold = True
-        eng._process_block(block)
-        self.assertEqual(eng._sample_clock.position, 3 * HOP)
-        self.assertEqual(eng._engine.calls, dsp_calls)
-        self.assertFalse(mixer.calls[-1][2])
-        self.assertEqual(float(np.max(np.abs(eng._out.buf))), 0.0)
-        eng._calibration_hold = False
-
         # No mixer: DSP path still advances once.
+        eng.config.set('haptics_enabled', True, save=False)
         eng._haptic_mixer = None
         eng._process_block(block)
-        self.assertEqual(eng._sample_clock.position, 4 * HOP)
+        self.assertEqual(eng._sample_clock.position, 3 * HOP)
         np.testing.assert_allclose(eng._out.buf[:, 2], 0.1,
                                    rtol=0, atol=1e-6)
 
@@ -252,7 +243,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
         bad_mixer.error = RuntimeError('synth failed')
         eng._haptic_mixer = bad_mixer
         eng._process_block(block)
-        self.assertEqual(eng._sample_clock.position, 5 * HOP)
+        self.assertEqual(eng._sample_clock.position, 4 * HOP)
         self.assertEqual(bad_mixer.discards, 1)
         self.assertIn('synth failed', eng.status['event_error'] or '')
         np.testing.assert_allclose(eng._out.buf[:, 2], 0.1,
@@ -283,7 +274,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
         eng._haptic_mixer = mixer
         block = np.full((HOP, 2), 0.4, dtype=np.float32)
 
-        eng._calibration_hold = True
+        eng.config.set('haptics_enabled', False, save=False)
         eng._process_block(block)
         self.assertEqual(calls, [False])
         self.assertIsNotNone(eng._out.buf)
@@ -291,8 +282,6 @@ class EngineEventIntegrationTests(unittest.TestCase):
         self.assertEqual(float(np.max(np.abs(eng._out.buf))), 0.0)
         self.assertEqual(eng._sample_clock.position, HOP)
 
-        eng._calibration_hold = False
-        eng.config.set('haptics_enabled', False, save=False)
         eng._process_block(block)
         self.assertEqual(calls, [False, False])
         self.assertEqual(eng._out.buf.shape, (HOP, 4))
@@ -300,7 +289,7 @@ class EngineEventIntegrationTests(unittest.TestCase):
         self.assertEqual(eng._sample_clock.position, 2 * HOP)
         self.assertEqual(mixer.discards, 0)
 
-    def test_process_block_disabled_or_hold_mixer_error_falls_back(self):
+    def test_process_block_disabled_mixer_error_falls_back(self):
         eng = self._engine({'haptics_enabled': False})
         mixer = _FakeMixer()
         mixer.error = RuntimeError('off boom')
@@ -310,16 +299,6 @@ class EngineEventIntegrationTests(unittest.TestCase):
         self.assertEqual(eng._sample_clock.position, HOP)
         self.assertEqual(mixer.discards, 1)
         self.assertIn('off boom', eng.status['event_error'] or '')
-        self.assertEqual(float(np.max(np.abs(eng._out.buf))), 0.0)
-
-        eng.config.set('haptics_enabled', True, save=False)
-        eng._calibration_hold = True
-        mixer2 = _FakeMixer()
-        mixer2.error = RuntimeError('hold boom')
-        eng._haptic_mixer = mixer2
-        eng._process_block(block)
-        self.assertEqual(eng._sample_clock.position, 2 * HOP)
-        self.assertEqual(mixer2.discards, 1)
         self.assertEqual(float(np.max(np.abs(eng._out.buf))), 0.0)
 
     def test_dsp_exception_cleans_up_advances_once_and_propagates(self):

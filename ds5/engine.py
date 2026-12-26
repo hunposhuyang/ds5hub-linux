@@ -350,10 +350,6 @@ class Engine:
         from . import haptic_profiles
         self._debug = DebugState()
         self._profile_signature = haptic_profiles.config_signature(config)
-        self._calibration_hold = False
-        self._calibration_lock = threading.RLock()
-        self._calibration_session = None
-        self._history = None
         self._render_session = RenderSession(
             audio_io_lock=self._audio_io_lock,
             audio_process_lock=self._audio_process_lock,
@@ -367,7 +363,6 @@ class Engine:
             speaker_coordinator=self._speaker_stream,
             active_bus_provider=lambda: self._haptic_bus,
             sink_mute_provider=lambda: self._sink_mute,
-            calibration_hold_provider=lambda: self._calibration_hold,
             output_drop_provider=lambda **kw: self._drop_audio_output(**kw),
         )
         compensation_deps = dict(compensation_dependencies or {})
@@ -1719,9 +1714,6 @@ class Engine:
             except Exception:
                 return None
 
-        def bridge_running():
-            return self._bridge_lifecycle.running()
-
         def event_server_status():
             server = self._event_server
             if server is None:
@@ -1757,7 +1749,6 @@ class Engine:
             profile=profile_provider,
             bridge_observe=bridge_observe,
             bridge_mic_status=bridge_mic_status,
-            bridge_running=bridge_running,
             event_server_status=event_server_status,
             mixer_status=mixer_status,
             input_snapshot=input_snapshot,
@@ -1765,7 +1756,6 @@ class Engine:
             state_snapshot=state_snapshot,
             sample_pos=lambda: self._sample_clock.position,
             stale_blocks=lambda: self._stale_blocks,
-            calibration_session=lambda: self._calibration_session,
             telemetry=lambda: {**self._telemetry.snapshot(),
                                'control': self.control_status()},
             capabilities=capabilities_provider,
@@ -1792,7 +1782,7 @@ class Engine:
         return self.runtime_status().debug()
 
     def debug_input(self):
-        """Lightweight input snapshot for 20 Hz live UIs (calibration window)."""
+        """Lightweight input snapshot for 20 Hz live UIs."""
         return self.runtime_status().input()
 
     def start_capture(self, duration=10.0):
@@ -1816,65 +1806,6 @@ class Engine:
     def export_diagnostics_bundle(self, path, include_reports=False):
         from .debug import export_bundle
         return export_bundle(path, self, include_reports=include_reports)
-
-    # ---------- calibration session ----------
-    def calibration_availability(self):
-        return self.runtime_status().calibration()
-
-    def create_calibration_session(self):
-        from . import calibrate
-        with self._calibration_lock:
-            if self._calibration_session is not None:
-                raise calibrate.CalibrationError(
-                    'session-active', '校准会话已打开')
-            avail = self.calibration_availability()
-            if not avail['available']:
-                raise calibrate.CalibrationError(
-                    avail['reason'] or 'unavailable', avail['message'])
-            link = self.link
-            dev = link.dev
-            if self._history is None:
-                try:
-                    self._history = calibrate.CalibrationHistory()
-                except Exception:
-                    self._history = None
-
-            def battery_provider():
-                inp = self._debug.snapshot().get('input')
-                if not inp:
-                    return None
-                return {'percent': inp.get('battery'),
-                        'raw': inp.get('battery_raw')}
-
-            transport = calibrate.HidTransport(link)
-            session = calibrate.CalibrationSession(
-                transport,
-                is_edge=bool(getattr(dev, 'is_edge', False)),
-                bus=getattr(dev, 'bus', ''),
-                virtual=bool(getattr(dev, 'virtual', False)),
-                product_id=getattr(dev, 'product', None),
-                serial_hint=getattr(dev, 'uniq', '') or '',
-                battery_provider=battery_provider,
-                history=self._history,
-            )
-            self._calibration_session = session
-            self._calibration_hold = True
-            return session
-
-    def release_calibration_session(self, session=None):
-        with self._calibration_lock:
-            current = self._calibration_session
-            if current is None:
-                self._calibration_hold = False
-                return
-            if session is not None and session is not current:
-                return
-            try:
-                current.close()
-            except Exception:
-                pass
-            self._calibration_session = None
-            self._calibration_hold = False
 
     # ---------- lifecycle ----------
     def _record_status_error(self, message):
@@ -2250,10 +2181,6 @@ class Engine:
         except Exception as exc:
             self._bridge_lifecycle.merge_error(
                 f'{type(exc).__name__}: {exc}')
-        try:
-            self.release_calibration_session()
-        except Exception:
-            pass
         try:
             self._stop_event_server()
         except Exception:
@@ -3402,13 +3329,6 @@ class Engine:
             except Exception:
                 pass
             return
-        # Cancel any in-progress calibration while the hidraw link is still
-        # open so the controller can be reset out of calibration mode.
-        if self._calibration_session is not None:
-            try:
-                self.release_calibration_session()
-            except Exception:
-                self._calibration_hold = False
         self._control_session.close_link_release(link)
         close_error = None
         try:

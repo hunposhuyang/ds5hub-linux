@@ -730,7 +730,7 @@ class RenderAndPauseTests(_WaveformEngineTestCase):
         # Active block.
         eng._process_block(self._block(0.0))
         sequence.append(('active', out.buf[:, 2:4].copy(), ref_render()))
-        # Disabled/calibration hold: pause, no source call.
+        # Disabled: pause, no source call.
         eng.config.data['haptics_enabled'] = False
         eng._process_block(self._block(0.0))
         ref_bus.pause()

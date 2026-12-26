@@ -3700,7 +3700,7 @@ class EngineCapabilitiesTests(unittest.TestCase):
                              set(CAPABILITY_KEYS))
             self.assertEqual(overview['capabilities'], caps.as_dict())
             self.assertEqual(debug['capabilities'], caps.as_dict())
-            for name in ('haptics', 'live', 'input', 'calibration'):
+            for name in ('haptics', 'live', 'input'):
                 self.assertNotIn('capabilities', getattr(rt, name)())
             text = (json.dumps(caps.as_dict()) + json.dumps(overview)
                     + json.dumps(debug) + repr(caps) + repr(eng.status))
@@ -3721,7 +3721,7 @@ class EngineCapabilitiesTests(unittest.TestCase):
             rt = eng.runtime_status()
             self.assertNotIn('capabilities', rt.overview())
             self.assertNotIn('capabilities', rt.debug())
-            for name in ('haptics', 'live', 'input', 'calibration'):
+            for name in ('haptics', 'live', 'input'):
                 self.assertNotIn('capabilities', getattr(rt, name)())
 
     def test_haptic_compensation_generates_identity_with_caps_off(self):

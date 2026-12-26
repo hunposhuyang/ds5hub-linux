@@ -1432,39 +1432,33 @@ class HapticBusEngineTests(_Wave3TestCase):
                 self.enabled_values.append(enabled)
                 return left, right
 
-        for trigger in ('disabled', 'calibration'):
-            with self.subTest(trigger=trigger):
-                eng = self._engine()
-                source = Source()
-                bus = HapticBus()
-                bus.add_source(source)
-                runtime = self._install_bus(eng, bus)
-                out = _FakeOut()
-                eng._out = out
-                mixer = Mixer()
-                eng._haptic_mixer = mixer
-                if trigger == 'disabled':
-                    eng.config.data['haptics_enabled'] = False
-                else:
-                    eng._calibration_hold = True
-                eng._process_block(self._block(0.6))
-                self.assertEqual(source.calls, [])
-                self.assertTrue(bus.paused)
-                self.assertTrue(runtime.paused)
-                self.assertEqual(mixer.enabled_values, [False])
-                np.testing.assert_array_equal(
-                    out.buf[:, 2:4],
-                    np.zeros((HOP, 2), dtype=np.float32))
+        eng = self._engine()
+        source = Source()
+        bus = HapticBus()
+        bus.add_source(source)
+        runtime = self._install_bus(eng, bus)
+        out = _FakeOut()
+        eng._out = out
+        mixer = Mixer()
+        eng._haptic_mixer = mixer
+        eng.config.data['haptics_enabled'] = False
+        eng._process_block(self._block(0.6))
+        self.assertEqual(source.calls, [])
+        self.assertTrue(bus.paused)
+        self.assertTrue(runtime.paused)
+        self.assertEqual(mixer.enabled_values, [False])
+        np.testing.assert_array_equal(
+            out.buf[:, 2:4],
+            np.zeros((HOP, 2), dtype=np.float32))
 
-                # Leaving hold resumes and consumes the source again.
-                eng._calibration_hold = False
-                eng.config.data['haptics_enabled'] = True
-                eng._process_block(self._block(0.6))
-                self.assertEqual(len(source.calls), 1)
-                self.assertFalse(bus.paused)
-                self.assertFalse(runtime.paused)
-                self.assertGreater(
-                    float(np.max(np.abs(out.buf[:, 2]))), 0.0)
+        # Re-enabling haptics resumes and consumes the source again.
+        eng.config.data['haptics_enabled'] = True
+        eng._process_block(self._block(0.6))
+        self.assertEqual(len(source.calls), 1)
+        self.assertFalse(bus.paused)
+        self.assertFalse(runtime.paused)
+        self.assertGreater(
+            float(np.max(np.abs(out.buf[:, 2]))), 0.0)
 
     def test_sink_mute_pauses_waveform_without_consuming_and_resumes(self):
         class Source:

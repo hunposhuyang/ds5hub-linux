@@ -405,7 +405,7 @@ def battery(report, offset: int | None = None, bt: bool | None = None) -> tuple[
 
 
 def _round2_half_up(value: float) -> float:
-    """Match the calibration reference's round-to-2-decimals (half up)."""
+    """Round to two decimals with half-up semantics."""
     scaled = value * 100.0
     rounded = int(scaled + 0.5) if scaled >= 0 else -int(-scaled + 0.5)
     return rounded / 100.0

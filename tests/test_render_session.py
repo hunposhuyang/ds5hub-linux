@@ -1499,7 +1499,7 @@ class BlockRenderTestBase(unittest.TestCase):
                   bus=None, dsp=None, mixer=None, telemetry=None, clock=None,
                   sink=None, events=None, plan=None, uses_bt_bridge=False,
                   stream_mode='FULL', active_bus=_NO_ACTIVE_BUS,
-                  sink_mute=False, calibration_hold=False):
+                  sink_mute=False):
         events = events if events is not None else []
         values = {
             'haptics_enabled': True,
@@ -1522,7 +1522,6 @@ class BlockRenderTestBase(unittest.TestCase):
             'active_bus': (bus if active_bus is _NO_ACTIVE_BUS
                            else active_bus),
             'sink_mute': bool(sink_mute),
-            'calibration_hold': bool(calibration_hold),
             'dsp_refresh_hook': None,
             'output_drops': [],
         }
@@ -1549,7 +1548,6 @@ class BlockRenderTestBase(unittest.TestCase):
             stream_mode_provider=lambda: state['stream_mode'],
             active_bus_provider=lambda: state['active_bus'],
             sink_mute_provider=lambda: state['sink_mute'],
-            calibration_hold_provider=lambda: state['calibration_hold'],
             output_drop_provider=drop,
         )
         snapshot = GenerationSnapshot(
@@ -1660,7 +1658,7 @@ class BlockRenderStaleTests(BlockRenderTestBase):
         self.assertEqual(telemetry.records, [((44, 0.0), {'stale': 1})])
         self.assertIsNone(env.sink.buf)
 
-    def test_hold_branch_revalidates_before_and_after_enabled_false_mixer(self):
+    def test_disabled_branch_revalidates_before_and_after_enabled_false_mixer(self):
         # Race 1: publish while parked at bus.pause -> revalidation before
         # the destructive enabled=False mixer call must return stale.
         events = []
@@ -1705,7 +1703,7 @@ class BlockRenderStaleTests(BlockRenderTestBase):
         self.assertIsNone(env2.sink.buf)
         self.assertEqual(env2.session.stale_blocks, 1)
 
-    def test_hold_disabled_pause_order_mixer_side_effects_and_silent_write(self):
+    def test_disabled_pause_order_mixer_side_effects_and_silent_write(self):
         events = []
         bus = _BlockBus(events=events)
         stage = _BlockStage(events=events)
@@ -1728,21 +1726,11 @@ class BlockRenderStaleTests(BlockRenderTestBase):
         np.testing.assert_array_equal(
             env.sink.buf, np.zeros((self.HOP, 4), dtype=np.float32))
         self.assertEqual(env.clock.advances, [self.HOP])
-        # Hold/disabled side-effect order: bus pause -> stage pause ->
+        # Disabled side-effect order: bus pause -> stage pause ->
         # mixer enabled=False -> silent write -> clock advance.
         self.assertEqual(events, [
             'bus.pause', 'stage.pause_modes', 'stage.advance_pause',
             'mixer:False', 'write', ('clock.advance', self.HOP)])
-
-    def test_calibration_hold_provider_uses_same_disabled_branch(self):
-        env = self._make_env(
-            token=0, calibration_hold=True, bus=_BlockBus(),
-            stage=_BlockStage(), mixer=_BlockMixer())
-        env.session.process_block(self._block(), token=0)
-        self.assertEqual(env.dsp.calls, [])
-        self.assertEqual(env.mixer.calls, [(self.HOP, False)])
-        np.testing.assert_array_equal(
-            env.sink.buf, np.zeros((self.HOP, 4), dtype=np.float32))
 
 
 class BlockRenderErrorPathTests(BlockRenderTestBase):
@@ -2706,7 +2694,7 @@ class BlockRenderLockOrderTests(unittest.TestCase):
         lane = _BlockLane(events=events)
         dsp = _BlockDsp(events=events)
         sink = _BlockSink(events=events)
-        state = {'sink_mute': False, 'calibration_hold': False,
+        state = {'sink_mute': False,
                  'stream_mode': 'FULL', 'active_bus': bus}
         session = RenderSession(
             audio_io_lock=io_lock,
@@ -2722,7 +2710,6 @@ class BlockRenderLockOrderTests(unittest.TestCase):
             stream_mode_provider=lambda: state['stream_mode'],
             active_bus_provider=lambda: state['active_bus'],
             sink_mute_provider=lambda: state['sink_mute'],
-            calibration_hold_provider=lambda: state['calibration_hold'],
         )
         snapshot = GenerationSnapshot(
             0, output_stage=stage, cue_lane=lane, haptic_bus=bus)
@@ -2739,7 +2726,7 @@ class BlockRenderLockOrderTests(unittest.TestCase):
             np.ones(self._hop(), dtype=np.float32))
         session.process_block(
             np.full((self._hop(), 2), 0.4, dtype=np.float32), token=99)
-        state['calibration_hold'] = True
+        session._config_port.values['haptics_enabled'] = False
         session.process_block(
             np.full((self._hop(), 2), 0.4, dtype=np.float32), token=0)
 

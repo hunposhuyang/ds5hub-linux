@@ -138,7 +138,6 @@ def _rich_sources(**overrides):
         'synth': {'voices': 3},
     }
     profile = ('default', 1.25, 1.5, 1.75)
-    calibration_session = object()
     observe_result = {
         'running': True,
         'backend_present': True,
@@ -163,7 +162,6 @@ def _rich_sources(**overrides):
         'clock': 123.5,
         'bridge_observe': observe_result,
         'bridge_mic_status': {'active': True},
-        'bridge_running': True,
         'event_server_status': server,
         'mixer_status': mixer,
         'input_snapshot': input_snapshot,
@@ -171,7 +169,6 @@ def _rich_sources(**overrides):
         'state_snapshot': state_snapshot,
         'sample_pos': 480,
         'stale_blocks': 3,
-        'calibration_session': calibration_session,
     }
     values.update(overrides)
     kwargs = {}
@@ -232,8 +229,7 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         debug = rt.debug()
         self.assertEqual(set(debug), {
             'input', 'output', 'counters', 'rates', 'capture', 'time',
-            'device', 'bridge', 'audio', 'events', 'haptics',
-            'calibration'})
+            'device', 'bridge', 'audio', 'events', 'haptics'})
         self.assertEqual(debug['device'], {
             'connected': False, 'name': None, 'path': None, 'bus': None,
             'virtual': False, 'is_edge': False, 'battery': None,
@@ -245,15 +241,7 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         self.assertEqual(debug['haptics'], {
             'enabled': True, 'pipeline': False,
             'profile': ['default', 1.0, 1.0, 1.0]})
-        self.assertEqual(debug['calibration'], {
-            'available': False, 'reason': 'no_device',
-            'message': '未连接手柄', 'session_active': False})
         self.assertTrue(json.dumps(debug))
-
-        calibration = rt.calibration()
-        self.assertEqual(calibration, {
-            'available': False, 'reason': 'no_device',
-            'message': '未连接手柄', 'session_active': False})
 
     def test_overview_derives_health_device_and_bridge_warning_priority(self):
         sources, counters, values = _rich_sources()
@@ -417,8 +405,6 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
             self.assertEqual(len(counters[name].calls), 1, name)
         self.assertEqual(counters['bridge_observe'].calls,
                          [((), {'include_metrics': True})])
-        # observe carried running, so bridge_running was not needed.
-        self.assertEqual(len(counters['bridge_running'].calls), 0)
         self.assertEqual(counters['input_snapshot'].calls, [])
         self.assertEqual(counters['live_snapshot'].calls, [])
         self.assertEqual(debug['bridge'],
@@ -442,11 +428,6 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
             'pipeline': True,
             'profile': ['default', 1.25, 1.5, 1.75],
         })
-        self.assertEqual(debug['calibration'], {
-            'available': False, 'reason': 'bridge',
-            'message': '蓝牙桥接运行中，请先改用 USB 直连',
-            'session_active': True,
-        })
         self.assertEqual(set(debug['events']), {
             'port', 'error', 'sample_pos', 'stale_blocks', 'server',
             'mixer', 'events', 'layers', 'dropped', 'duck',
@@ -462,7 +443,6 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
                 'running': False, 'metrics': {}},
             event_server_status=lambda: None,
             mixer_status=lambda: None,
-            bridge_running=lambda: False,
             config_get=lambda key, default=None: False,
         )
         debug = RuntimeStatus(sources).debug()
@@ -476,7 +456,7 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         self.assertEqual(debug['haptics']['profile'],
                          ['default', 1.0, 1.0, 1.0])
 
-    def test_debug_uses_bridge_running_source_when_observe_lacks_running(self):
+    def test_debug_uses_partial_bridge_metrics_when_observe_lacks_running(self):
         calls = []
 
         def observe(include_metrics=True):
@@ -485,25 +465,20 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
 
         sources = RuntimeSources(
             status=lambda: {'bus': 'usb'},
-            link=lambda: types.SimpleNamespace(
-                dev=types.SimpleNamespace(bus='usb', virtual=False)),
             state_snapshot=lambda: {},
             bridge_observe=observe,
-            bridge_running=lambda: True,
             config_get=lambda key, default=None: True,
         )
         debug = RuntimeStatus(sources).debug()
         self.assertEqual(calls, [True])
         # Truthy partial metrics pass through unchanged.
         self.assertEqual(debug['bridge'], {'custom': 1})
-        self.assertEqual(debug['calibration']['reason'], 'bridge')
 
     def test_debug_conditional_server_empty_dict_still_included(self):
         sources = RuntimeSources(
             status=lambda: {},
             event_server_status=lambda: {},
             mixer_status=lambda: {},
-            bridge_running=lambda: False,
             config_get=lambda key, default=None: True)
         debug = RuntimeStatus(sources).debug()
         self.assertIn('server', debug['events'])
@@ -521,9 +496,9 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         for name in ('live_snapshot', 'status', 'link'):
             self.assertEqual(len(counters[name].calls), 1, name)
         for name in ('state_snapshot', 'input_snapshot', 'device',
-                     'bridge_observe', 'bridge_running',
+                     'bridge_observe',
                      'event_server_status', 'mixer_status', 'sample_pos',
-                     'stale_blocks', 'calibration_session', 'config_get',
+                     'stale_blocks', 'config_get',
                      'profile', 'clock'):
             self.assertEqual(len(counters[name].calls), 0, name)
         self.assertEqual(live['input']['gyro'], (1, 2, 3))
@@ -541,9 +516,9 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         self.assertEqual(len(fresh_counters['link'].calls), 1)
         self.assertEqual(len(fresh_counters['clock'].calls), 1)
         for name in ('live_snapshot', 'state_snapshot', 'status', 'device',
-                     'bridge_observe', 'bridge_running',
+                     'bridge_observe',
                      'event_server_status', 'mixer_status', 'sample_pos',
-                     'stale_blocks', 'calibration_session', 'config_get',
+                     'stale_blocks', 'config_get',
                      'profile'):
             self.assertEqual(len(fresh_counters[name].calls), 0, name)
         self.assertEqual(set(result), {'input', 'device', 'time'})
@@ -565,64 +540,6 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         self.assertEqual(live['time'], 9.5)
         self.assertEqual(live['device']['battery'], 40)
 
-    def test_calibration_exact_messages_and_asymmetry(self):
-        session = object()
-        clicks = {'session': 0, 'running': 0, 'device': 0, 'bridge': 0}
-
-        def get_session():
-            clicks['session'] += 1
-            return session
-
-        def get_running():
-            clicks['running'] += 1
-            return True
-
-        sources = RuntimeSources(
-            link=lambda: None,
-            device=lambda: (_ for _ in ()).throw(AssertionError('no dev')),
-            calibration_session=get_session,
-            bridge_running=get_running)
-        rt = RuntimeStatus(sources)
-        self.assertEqual(rt.calibration(), {
-            'available': False, 'reason': 'no_device',
-            'message': '未连接手柄', 'session_active': False})
-        self.assertEqual(clicks['session'], 0)
-        self.assertEqual(clicks['running'], 0)
-
-        dev = types.SimpleNamespace(bus='bt', virtual=False)
-        sources.link = lambda: types.SimpleNamespace(dev=dev)
-        sources.device = lambda: dev
-        result = rt.calibration()
-        self.assertEqual(result, {
-            'available': False, 'reason': 'bluetooth',
-            'message': '仅支持 USB 有线连接校准',
-            'session_active': True})
-        self.assertEqual(clicks['session'], 1)
-
-        dev = types.SimpleNamespace(bus='usb', virtual=True)
-        result = rt.calibration()
-        self.assertEqual(result, {
-            'available': False, 'reason': 'virtual',
-            'message': '当前是蓝牙桥接的虚拟 USB 设备，请用 USB 数据线直连手柄',
-            'session_active': True})
-
-        dev = types.SimpleNamespace(bus='usb', virtual=False)
-        result = rt.calibration()
-        self.assertEqual(result, {
-            'available': False, 'reason': 'bridge',
-            'message': '蓝牙桥接运行中，请先改用 USB 直连',
-            'session_active': True})
-
-        sources.bridge_running = lambda: False
-        result = rt.calibration()
-        self.assertEqual(result, {
-            'available': True, 'reason': None,
-            'message': 'USB 直连', 'session_active': True})
-
-        sources.calibration_session = lambda: None
-        result = rt.calibration()
-        self.assertEqual(result['session_active'], False)
-
     def test_provider_exceptions_degrade_without_raising(self):
         def boom(*args, **kwargs):
             raise RuntimeError('boom')
@@ -630,16 +547,15 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         sources = RuntimeSources(
             status=boom, link=boom, device=boom, config_get=boom,
             profile=boom, clock=boom, bridge_observe=boom,
-            bridge_mic_status=boom, bridge_running=boom,
+            bridge_mic_status=boom,
             event_server_status=boom, mixer_status=boom,
             input_snapshot=boom, live_snapshot=boom, state_snapshot=boom,
-            sample_pos=boom, stale_blocks=boom, calibration_session=boom)
+            sample_pos=boom, stale_blocks=boom)
         rt = RuntimeStatus(sources)
         self.assertEqual(rt.overview()['health'], 'disconnected')
         self.assertEqual(rt.haptics()['sample_pos'], 0)
         self.assertEqual(rt.live()['time'], 0.0)
         self.assertEqual(rt.input()['device'], {'connected': False})
-        self.assertEqual(rt.calibration()['reason'], 'no_device')
         debug = rt.debug()
         self.assertEqual(debug['events']['sample_pos'], 0)
         self.assertEqual(debug['bridge']['stream_mode'], None)
@@ -669,13 +585,10 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         debug['input']['sticks']['lx'] = 0
         debug['events']['mixer']['synth']['voices'] = 999
         debug['haptics']['profile'][1] = 9.0
-        debug['calibration']['message'] = 'changed'
         fresh = rt.debug()
         self.assertEqual(fresh['input']['sticks']['lx'], 128)
         self.assertEqual(fresh['events']['mixer']['synth']['voices'], 3)
         self.assertEqual(fresh['haptics']['profile'][1], 1.25)
-        self.assertEqual(fresh['calibration']['message'],
-                         '蓝牙桥接运行中，请先改用 USB 直连')
 
         live = rt.live()
         live['input']['buttons']['cross'] = True
@@ -686,11 +599,6 @@ class RuntimeStatusSchemaTests(unittest.TestCase):
         ip = rt.input()
         ip['input']['sticks']['lx'] = 1
         self.assertEqual(rt.input()['input']['sticks']['lx'], 128)
-
-        cal = rt.calibration()
-        cal['message'] = 'changed'
-        self.assertEqual(rt.calibration()['message'],
-                         '蓝牙桥接运行中，请先改用 USB 直连')
 
     def test_repeated_calls_return_fresh_containers(self):
         rt = RuntimeStatus(RuntimeSources(
@@ -777,15 +685,10 @@ class FromEngineLikeTests(unittest.TestCase):
             'audio': {'backend': 'pulse'},
             'haptics': {'enabled': True, 'pipeline': True,
                         'profile': ['default', 1.0, 1.0, 1.0]},
-            'calibration': {'available': True, 'reason': None,
-                            'message': 'USB 直连', 'session_active': False},
         }
         debug_input = {
             'input': {'sticks': {'lx': 1}}, 'device': {
                 'connected': True}, 'time': 9.5}
-        calibration = {
-            'available': True, 'reason': None,
-            'message': 'USB 直连', 'session_active': False}
 
         class FakeEngine:
             def haptic_status(self):
@@ -797,9 +700,6 @@ class FromEngineLikeTests(unittest.TestCase):
             def debug_input(self):
                 return debug_input
 
-            def calibration_availability(self):
-                return calibration
-
         rt = RuntimeStatus.from_engine_like(FakeEngine())
         self.assertEqual(rt.haptics()['port'], 1234)
         self.assertEqual(rt.haptics()['sample_pos'], 42)
@@ -810,7 +710,6 @@ class FromEngineLikeTests(unittest.TestCase):
             'input': {'sticks': {'lx': 1}},
             'device': {'connected': True},
             'time': 9.5})
-        self.assertEqual(rt.calibration(), calibration)
 
     def test_from_engine_like_legacy_debug_events_preserve_all_keys(self):
         rich_events = {
@@ -841,7 +740,7 @@ class FromEngineLikeTests(unittest.TestCase):
                     'counters': {}, 'rates': {}, 'capture': {}, 'time': 1.0,
                     'device': {}, 'bridge': {}, 'audio': {},
                     'events': self.events,
-                    'haptics': {}, 'calibration': {},
+                    'haptics': {},
                 }
 
         rich_rt = RuntimeStatus.from_engine_like(FakeEngine(rich_events))
@@ -891,7 +790,6 @@ class FromEngineLikeTests(unittest.TestCase):
         self.assertEqual(rt.haptics()['sample_pos'], 0)
         self.assertEqual(rt.debug()['bridge']['stream_mode'], None)
         self.assertEqual(rt.input()['device'], {'connected': False})
-        self.assertEqual(rt.calibration()['reason'], 'no_device')
 
 
 class ImportIsolationTests(unittest.TestCase):
@@ -907,9 +805,8 @@ rt.haptics()
 rt.debug()
 rt.live()
 rt.input()
-rt.calibration()
 forbidden = ('numpy', 'scipy', 'gi', 'ds5.engine', 'ds5.bridge',
-             'ds5.audio', 'ds5.mic', 'ds5.calibrate')
+             'ds5.audio', 'ds5.mic')
 loaded = [name for name in forbidden if name in sys.modules]
 assert not loaded, loaded
 """
@@ -1030,7 +927,7 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         })
         self.assertTrue(json.dumps(snap))
 
-        # Six legacy views keep their exact key sets and never expose
+        # Legacy views keep their exact key sets and never expose
         # telemetry.
         self.assertEqual(set(rt.overview()), {
             'device', 'health', 'error', 'audio', 'mic', 'sink', 'bridge',
@@ -1040,13 +937,10 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
             'sample_pos', 'stale_blocks', 'server', 'mixer'})
         self.assertEqual(set(rt.debug()), {
             'input', 'output', 'counters', 'rates', 'capture', 'time',
-            'device', 'bridge', 'audio', 'events', 'haptics',
-            'calibration'})
+            'device', 'bridge', 'audio', 'events', 'haptics'})
         self.assertEqual(set(rt.live()), {
             'input', 'counters', 'rates', 'capture', 'time', 'device'})
         self.assertEqual(set(rt.input()), {'input', 'device', 'time'})
-        self.assertEqual(set(rt.calibration()), {
-            'available', 'reason', 'message', 'session_active'})
 
     def test_telemetry_provider_read_once_deep_copied_and_stable(self):
         source = {
@@ -1181,7 +1075,7 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         self.assertEqual(snap['blocks'], 3)
         self.assertEqual(set(snap), self.TELEMETRY_KEYS)
 
-    def test_six_views_do_not_read_telemetry_provider(self):
+    def test_legacy_views_do_not_read_telemetry_provider(self):
         calls = []
 
         def provider():
@@ -1195,7 +1089,6 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         rt.debug()
         rt.live()
         rt.input()
-        rt.calibration()
         self.assertEqual(calls, [])
         rt.telemetry()
         self.assertEqual(calls, [1])
@@ -1328,7 +1221,6 @@ class RuntimeStatusTelemetryTests(unittest.TestCase):
         rt.debug()
         rt.live()
         rt.input()
-        rt.calibration()
         self.assertEqual(calls, [])
         snap = rt.telemetry()
         self.assertEqual(calls, [1])
@@ -1377,7 +1269,7 @@ class RuntimeStatusCapabilitiesTests(unittest.TestCase):
             degraded=table.degraded,
         ), CAPABILITY_KEYS
 
-    def test_provider_none_preserves_six_views_and_schema_version(self):
+    def test_provider_none_preserves_legacy_views_and_schema_version(self):
         sources, _counters, _values = _rich_sources()
         rt = RuntimeStatus(sources)
         self.assertEqual(SCHEMA_VERSION, 1)
@@ -1387,11 +1279,11 @@ class RuntimeStatusCapabilitiesTests(unittest.TestCase):
         }
         legacy_debug_keys = {
             'input', 'output', 'counters', 'rates', 'capture', 'time',
-            'device', 'bridge', 'audio', 'events', 'haptics', 'calibration',
+            'device', 'bridge', 'audio', 'events', 'haptics',
         }
         self.assertEqual(set(rt.overview()), legacy_overview_keys)
         self.assertEqual(set(rt.debug()), legacy_debug_keys)
-        for view in ('haptics', 'live', 'input', 'calibration'):
+        for view in ('haptics', 'live', 'input'):
             self.assertNotIn('capabilities', getattr(rt, view)())
         # Explicit None provider and absent provider are identical.
         rt2 = RuntimeStatus(RuntimeSources(
@@ -1422,7 +1314,7 @@ class RuntimeStatusCapabilitiesTests(unittest.TestCase):
         self.assertIn('capabilities', debug)
         self.assertEqual(set(debug['capabilities']), set(CAPABILITY_KEYS))
         self.assertEqual(debug['capabilities'], expected)
-        for name in ('haptics', 'live', 'input', 'calibration', 'telemetry'):
+        for name in ('haptics', 'live', 'input', 'telemetry'):
             self.assertNotIn('capabilities', getattr(rt, name)())
         self.assertEqual(len(calls), 2)  # only overview + debug call provider
 
@@ -1518,7 +1410,7 @@ class RuntimeStatusCapabilitiesTests(unittest.TestCase):
                 return {'input': None, 'output': None, 'counters': {},
                         'rates': {}, 'capture': {}, 'time': 0.0,
                         'device': {}, 'bridge': {}, 'audio': {},
-                        'events': {}, 'haptics': {}, 'calibration': {}}
+                        'events': {}, 'haptics': {}}
 
         rt5 = RuntimeStatus.from_engine_like(LegacyDebugEngine())
         self.assertEqual(rt5.debug()['capabilities'], expected)

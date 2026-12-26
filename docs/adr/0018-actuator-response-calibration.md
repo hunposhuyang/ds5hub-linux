@@ -368,3 +368,9 @@
   生成的 profile 可用性；原验收 checkbox 保持 `[ ]`。
 - **状态**：本 ADR 保持 Proposed；0.4.0 = offline foundation + opt-in，
   不是 issue-complete。
+
+## 勘误（v0.5.0）
+
+- 原摇杆校准协议/UI（`ds5/calibrate.py`、`calibration_workflow.py`、
+  `ui/calibration_window.py` 等）已于 v0.5.0 移除；本 ADR 的执行器响应校准与
+  补偿实现不受影响。

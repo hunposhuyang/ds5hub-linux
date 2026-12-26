@@ -749,7 +749,6 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._haptic_page = None
         self._debug_page = None
-        self._calibration_window = None
         try:
             self.connect('destroy', self._on_window_destroy)
         except Exception:
@@ -871,13 +870,6 @@ class MainWindow(Adw.ApplicationWindow):
             return self._fallback_page('调试页不可用', '页面初始化失败，请查看日志。')
 
     def _on_window_destroy(self, *_args):
-        cw = getattr(self, '_calibration_window', None)
-        if cw is not None:
-            try:
-                cw._cleanup()
-            except Exception:
-                pass
-            self._calibration_window = None
         dp = getattr(self, '_debug_page', None)
         if dp is not None:
             try:

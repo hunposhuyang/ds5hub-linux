@@ -558,8 +558,8 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
         self.assertEqual(status['playing'], 0)
         self.assertEqual(status['total_frames'], 0)
 
-    def test_hold_disabled_sink_mute_pause_and_clear(self):
-        for trigger in ('hold', 'disabled', 'sink_mute'):
+    def test_disabled_sink_mute_pause_and_clear(self):
+        for trigger in ('disabled', 'sink_mute'):
             with self.subTest(trigger=trigger):
                 eng = self._engine({'speaker_cue_enabled': True})
                 out = _FakeOut()
@@ -570,9 +570,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
                     np.full(4800, 0.5, np.float32))
                 eng._process_block(self._block(0.4))
                 self.assertEqual(lane.status()['playing'], 1)
-                if trigger == 'hold':
-                    eng._calibration_hold = True
-                elif trigger == 'disabled':
+                if trigger == 'disabled':
                     eng.config.data['haptics_enabled'] = False
                 else:
                     eng._sink_mute = True
@@ -582,9 +580,7 @@ class SpeakerCueModeTests(_Wave4SpeakerTestCase):
                 self.assertEqual(lane.status()['playing'], 0)
                 self.assertEqual(lane.status()['queued'], 0)
                 self.assertEqual(lane.status()['total_frames'], 0)
-                if trigger == 'hold':
-                    eng._calibration_hold = False
-                elif trigger == 'disabled':
+                if trigger == 'disabled':
                     eng.config.data['haptics_enabled'] = True
                 else:
                     eng._sink_mute = False
@@ -1226,8 +1222,8 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
                     out.buf[:, 0:2],
                     np.zeros((HOP, 2), dtype=np.float32))
 
-    def test_cue_wake_cleared_by_hold_disabled_and_sink_mute(self):
-        for trigger in ('hold', 'disabled', 'sink_mute'):
+    def test_cue_wake_cleared_by_disabled_and_sink_mute(self):
+        for trigger in ('disabled', 'sink_mute'):
             with self.subTest(trigger=trigger):
                 eng, out = self._bt_engine('IDLE')
                 gen = eng._render_session.current()
@@ -1240,9 +1236,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
                 self.assertEqual(lane.status()['playing'], 1)
                 self.assertTrue(self._wake(eng))
 
-                if trigger == 'hold':
-                    eng._calibration_hold = True
-                elif trigger == 'disabled':
+                if trigger == 'disabled':
                     eng.config.data['haptics_enabled'] = False
                 else:
                     eng._sink_mute = True
@@ -1254,9 +1248,7 @@ class SpeakerCueWakeTests(_Wave4SpeakerTestCase):
                 np.testing.assert_array_equal(
                     out.buf, np.zeros((HOP, 4), dtype=np.float32))
 
-                if trigger == 'hold':
-                    eng._calibration_hold = False
-                elif trigger == 'disabled':
+                if trigger == 'disabled':
                     eng.config.data['haptics_enabled'] = True
                 else:
                     eng._sink_mute = False
