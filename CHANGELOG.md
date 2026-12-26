@@ -2,6 +2,24 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.4.3] - 2026-12-26
+
+> 修复 v0.4.2 发布 CI 在 Ubuntu 22.04 / Python 3.10 上剩余的遥测分配断言误报；
+> 运行时行为、架构深化内容与 v0.4.1 相同。
+
+### 修复（Fixed）
+
+- `tests/test_latency_telemetry.py`：精确过滤
+  `*/ds5/latency_telemetry.py`（不再误匹配测试文件），并预热 CPython 3.10
+  调用帧/trace 缓存后比较稳态分配；仍验证禁用 `record_*` 不读时钟、不分配
+  遥测环/容器，Python 3.10/3.12/3.14 定向测试均通过。
+
+### 验证（Verification）
+
+- 本地 Python 3.10.22、3.12.13、3.14.10 定向 `tests.test_latency_telemetry`
+  22 项通过；Python 3.14 全量 unittest **2686 tests OK（skipped=11）**。
+- 由本版本 Ubuntu 22.04 / Python 3.10 Release workflow 验证并发布。
+
 ## [0.4.2] - 2026-12-26
 
 > 修复 v0.4.1 Release 构建在 Ubuntu 22.04 / Python 3.10 上暴露的测试兼容性
