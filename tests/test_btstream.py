@@ -172,34 +172,42 @@ class BtStreamPipelineTests(unittest.TestCase):
 
         fallback = pipeline.on_write_failure(
             plan, StreamWriteResult(status='short',
-                                    detail='short hidraw write 141/142'))
+                                    detail='short hidraw write 141/142'),
+            now=1000.0)
         self.assertIsNotNone(fallback)
         state = pipeline.snapshot()
         self.assertEqual(state['mode'], STREAM_MODE_FULL)
         self.assertEqual(state['generation'], 2)
         self.assertFalse(state['haptics_only_available'])
         self.assertEqual(state['haptics_only_write_errors'], 1)
+        self.assertEqual(state['haptics_only_last_failure_at'], 1000.0)
+        self.assertEqual(state['haptics_only_retry_at'], 1005.0)
+        self.assertEqual(state['haptics_only_backoff'], 10.0)
+        self.assertEqual(state['haptics_only_last_error'],
+                         'short: short hidraw write 141/142')
         self.assertEqual(fallback.kind, 'full')
         self.assertIsNone(fallback.opus)
         self.assertEqual(fallback.haptic, haptic)
         self.assertEqual(fallback.common47, common)
         self.assertFalse(fallback.mic)
+        self.assertEqual(fallback.audio_seq, 10)
 
-        fallback_report, fallback = pipeline.render(fallback, seq=4)
+        fallback_report, fallback = pipeline.render(fallback, seq=3)
         self.assertEqual(len(fallback_report), hidproto.BT_STREAM_SIZE)
-        self.assertEqual(fallback.audio_seq, 11)
-        self.assertEqual(pipeline.metrics()['audio_seq'], 12)
+        self.assertEqual(fallback.audio_seq, 10)
+        self.assertEqual(pipeline.metrics()['audio_seq'], 11)
         self.assertEqual(
             bytes(fallback_report),
             bytes(hidproto.stream_report(
                 common47=common, haptics64=haptic, opus200=None,
-                seq=4, mic=False, audio_seq=11)))
-        pipeline.record_send(fallback)
+                seq=3, mic=False, audio_seq=10)))
+        pipeline.record_send(fallback, now=1000.5)
         metrics = pipeline.metrics()
         self.assertEqual(metrics['haptic_count'], 1)
         self.assertEqual(metrics['opus_count'], 0)
         self.assertEqual(metrics['stream_packets_full'], 1)
         self.assertEqual(metrics['stream_packets_haptics_only'], 0)
+        self.assertEqual(metrics['haptics_only_recoveries'], 0)
 
     def test_prepare_write_uses_stored_mode_not_now_windows(self):
         pipeline = BtStreamPipeline(
@@ -296,6 +304,48 @@ class BtStreamPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipeline.restore(mode='bogus')
 
+    def test_restore_haptics_only_degrade_state_and_retry_roundtrip(self):
+        pipeline = BtStreamPipeline(
+            reservoir=FakeReservoir(), downsampler=FakeDownsampler())
+        pipeline.restore(
+            activity_started=True, mode=STREAM_MODE_IDLE, generation=2,
+            haptics_only_available=False, haptics_only_backoff=10.0,
+            haptics_only_retry_at=1005.0,
+            haptics_only_last_failure_at=1000.0,
+            haptics_only_recovered_at=900.0,
+            haptics_only_last_error='error: probe',
+            haptics_only_recoveries=1, haptics_only_retries=2)
+        clone = BtStreamPipeline(
+            reservoir=FakeReservoir(), downsampler=FakeDownsampler())
+        clone.restore(pipeline.snapshot())
+        self.assertEqual(clone.metrics(), pipeline.metrics())
+
+        # Restoring available=True without explicit retry fields clears the
+        # stale deadline and resets the backoff.
+        clone.restore(haptics_only_available=True)
+        metrics = clone.metrics()
+        self.assertTrue(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_retry_at'], 0.0)
+        self.assertEqual(metrics['haptics_only_backoff'], 5.0)
+
+        # Legacy degraded snapshots without retry fields still schedule a
+        # retry deadline instead of staying degraded forever.
+        legacy = BtStreamPipeline(
+            reservoir=FakeReservoir(), downsampler=FakeDownsampler())
+        legacy.restore(
+            activity_started=True, mode=STREAM_MODE_IDLE, generation=1,
+            haptics_only_available=False)
+        metrics = legacy.metrics()
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_retry_at'], 5.0)
+        legacy.observe_block(frames(), 1.0, 4.9)
+        self.assertFalse(legacy.metrics()['haptics_only_available'])
+        legacy.observe_block(frames(), 1.0, 5.0)
+        metrics = legacy.metrics()
+        self.assertTrue(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_retries'], 1)
+        self.assertEqual(metrics['haptics_only_retry_at'], 0.0)
+
     def test_explicit_read_only_mode_seam_tracks_transitions(self):
         pipeline = BtStreamPipeline(
             reservoir=FakeReservoir(), downsampler=FakeDownsampler())
@@ -348,8 +398,11 @@ class BtStreamPipelineTests(unittest.TestCase):
             'fallbacks', 'stream_idle_transitions', 'stream_errors',
             'write_errors', 'rx_bt', 'rx_usb_out', 'rx_errors',
             'hid_in_drops', 'iso_in_packets', 'mic_packets',
-            'opus_discarded', 'haptics_only_available', 'feature_error',
-            'bt_write_error',
+            'opus_discarded', 'haptics_only_available',
+            'haptics_only_backoff', 'haptics_only_retry_at',
+            'haptics_only_last_failure_at', 'haptics_only_recovered_at',
+            'haptics_only_last_error', 'haptics_only_recoveries',
+            'haptics_only_retries', 'feature_error', 'bt_write_error',
         })
         self.assertEqual(metrics['stream_mode'], STREAM_MODE_FULL)
         self.assertEqual(metrics['packets_full'], 1)
@@ -357,6 +410,13 @@ class BtStreamPipelineTests(unittest.TestCase):
         self.assertEqual(metrics['fallbacks'], 0)
         self.assertEqual(metrics['write_errors'], 0)
         self.assertTrue(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_backoff'], 5.0)
+        self.assertEqual(metrics['haptics_only_retry_at'], 0.0)
+        self.assertEqual(metrics['haptics_only_last_failure_at'], 0.0)
+        self.assertEqual(metrics['haptics_only_recovered_at'], 0.0)
+        self.assertEqual(metrics['haptics_only_last_error'], '')
+        self.assertEqual(metrics['haptics_only_recoveries'], 0)
+        self.assertEqual(metrics['haptics_only_retries'], 0)
         self.assertIsNone(metrics['bt_write_error'])
         pipeline_metrics = pipeline.metrics()
         self.assertEqual(pipeline_metrics['opus_count'], 1)

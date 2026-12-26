@@ -4,8 +4,8 @@ These tests use an injected fake clock/sleep hook, fake BT writer, fake debug
 recorder and scripted codecs (constructor-injected through
 ``BtStreamPipeline``), and drive ``BridgeBackend.stream_step`` / the public
 pipeline interface without worker threads or real time.  They freeze the
-current wire/counter behavior (including known-current issues #11/#12/#13)
-across the BtStreamPipeline extraction (ADR-0005 steps 2-3).
+wire/counter behavior across the BtStreamPipeline extraction (ADR-0005
+steps 2-3), including the fixed #11/#12/#13 regression scenarios.
 """
 from __future__ import annotations
 
@@ -744,10 +744,9 @@ class StreamSendGoldenTests(StreamGoldenBase):
 
 
 class StreamFailureGoldenTests(StreamGoldenBase):
-    def test_0x32_fallback_issue11_audio_and_seq_double_increment(self):
-        # Issue #11 known-current characterization: the failed 0x32 consumes
-        # one 4-bit seq and one audio_seq, then the 0x36 fallback consumes a
-        # second pair, so the wire 0x36 carries skipped sequence numbers.
+    def test_0x32_fallback_reuses_audio_and_seq_issue11(self):
+        # Issue #11: the failed 0x32 and its 0x36 fallback share one 4-bit
+        # seq and one audio_seq, so the wire carries no skipped sequence.
         backend, clock, bt, debug = self.make_backend()
         clock.now = 1000.0
         haptic = bytes((i * 9 + 1) & 0xFF for i in range(64))
@@ -773,18 +772,24 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertEqual((attempted_032[1] >> 4, attempted_032[7]), (3, 10))
         self.assertEqual(len(fallback), 398)
         self.assertEqual(fallback[0], 0x36)
-        self.assertEqual((fallback[1] >> 4, fallback[10]), (4, 11))
+        self.assertEqual((fallback[1] >> 4, fallback[10]), (3, 10))
         self.assertEqual(bytes(fallback), bytes(hidproto.stream_report(
             common47=common, latency=hidproto.STREAM_DEFAULT_LATENCY,
-            audio_seq=11, haptics64=haptic, opus200=None, seq=4, mic=False)))
+            audio_seq=10, haptics64=haptic, opus200=None, seq=3, mic=False)))
         self.assertEqual(bt.writes, [fallback])
         metrics = self.metrics(backend)
-        self.assertEqual(backend.seq, 5)
-        self.assertEqual(metrics['audio_seq'], 12)
+        self.assertEqual(backend.seq, 4)
+        self.assertEqual(metrics['audio_seq'], 11)
         self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
         self.assertEqual(metrics['generation'], 2)
         self.assertFalse(metrics['haptics_only_available'])
         self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['haptics_only_last_failure_at'], 1000.0)
+        self.assertEqual(metrics['haptics_only_retry_at'], 1005.0)
+        self.assertEqual(metrics['haptics_only_backoff'], 10.0)
+        self.assertEqual(metrics['haptics_only_last_error'],
+                         'error: 0x32 haptics-only rejected')
+        self.assertEqual(metrics['haptics_only_recoveries'], 0)
         self.assertEqual(metrics['stream_packets_full'], 1)
         self.assertEqual(metrics['stream_packets_haptics_only'], 0)
         self.assertEqual(metrics['haptic_count'], 1)
@@ -821,8 +826,10 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertEqual(len(bt.attempts[0]), 142)
         self.assertEqual(len(bt.attempts[1]), 398)
         self.assertEqual((bt.attempts[1][1] >> 4, bt.attempts[1][10]),
-                         (1, 1))
+                         (0, 0))
         metrics = self.metrics(backend)
+        self.assertEqual(backend.seq, 1)
+        self.assertEqual(metrics['audio_seq'], 1)
         self.assertEqual(metrics['haptics_only_write_errors'], 1)
         self.assertFalse(metrics['haptics_only_available'])
         self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
@@ -832,33 +839,46 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertEqual(debug.records, [(bt.attempts[1], 'bridge-bt')])
         self.assertEqual(metrics['bt_write_errors'], 0)
 
-    def test_0x32_failure_permanent_degrade_issue12(self):
-        # Issue #12 known-current characterization: after one 0x32 failure,
-        # haptics-only stays disabled for the rest of this backend's life;
-        # haptic-only audio keeps feeding the Opus reservoir and uses 0x36.
+    def test_0x32_failure_backoff_and_recovery_issue12(self):
+        # Issue #12: a failed 0x32 write degrades to 0x36 immediately and
+        # re-probes 0x32 after deterministic exponential backoff (5s, then
+        # 10s); no 0x32 is attempted while degraded.
         backend, clock, bt, debug = self.make_backend()
         reservoir, downsampler = self.codecs(backend)
         clock.now = 1000.0
         backend.pipeline.restore(
             activity_started=True, mode=STREAM_MODE_HAPTICS,
             generation=1, audio_active_until=1000.3,
+            speaker_active_until=999.0,
             haptic_pending=[_haptic_payload(0)])
+        reject = {'remaining': 2}
 
         def fail_rule(raw):
-            if (len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04):
+            if (len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04
+                    and reject['remaining'] > 0):
+                reject['remaining'] -= 1
                 return ('raise', OSError('0x32 rejected'))
             return None
 
         bt.fail_rule = fail_rule
-        _next_at, keep = backend.stream_step(1000.0)
+        with self.assertLogs('ds5.btstream', level='WARNING') as logs:
+            _next_at, keep = backend.stream_step(1000.0)
         self.assertTrue(keep)
+        self.assertIn('falling back to 0x36, retry in 5.0s', logs.output[-1])
+        self.assertIn('error: 0x32 rejected', logs.output[-1])
         metrics = self.metrics(backend)
         self.assertFalse(metrics['haptics_only_available'])
         self.assertEqual(metrics['haptics_only_write_errors'], 1)
         self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
         self.assertEqual(metrics['stream_packets_full'], 1)
+        self.assertEqual(metrics['haptics_only_retry_at'], 1005.0)
+        self.assertEqual(metrics['haptics_only_backoff'], 10.0)
+        self.assertEqual(metrics['haptics_only_last_failure_at'], 1000.0)
+        self.assertEqual(metrics['haptics_only_last_error'],
+                         'error: 0x32 rejected')
 
-        # Further haptic activity no longer selects HAPTICS and feeds Opus.
+        # Before the retry deadline haptic-only activity stays on 0x36 and
+        # feeds the Opus reservoir; no 0x32 is attempted.
         clock.now = 1001.0
         backend.on_iso_out(frames(haptic=4000))
         metrics = self.metrics(backend)
@@ -867,36 +887,94 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertFalse(metrics['haptics_only_available'])
         self.assertEqual(reservoir.feed_calls, 1)
         self.assertEqual(downsampler.feed_calls, 1)
-        state = self.state(backend)
-        self.assertEqual(len(state['opus_pending']), 1)
-        self.assertEqual(len(state['haptic_pending']), 1)
-
-        _next_at2, keep2 = backend.stream_step(1001.0)
-        self.assertTrue(keep2)
+        _next_at, keep = backend.stream_step(1001.0)
+        self.assertTrue(keep)
         metrics = self.metrics(backend)
         self.assertEqual(metrics['stream_packets_full'], 2)
         self.assertEqual(metrics['stream_packets_haptics_only'], 0)
         self.assertEqual(metrics['haptics_only_write_errors'], 1)
         self.assertEqual(metrics['opus_count'], 1)
         self.assertEqual(metrics['haptic_count'], 2)
+        self.assertEqual(metrics['haptics_only_retries'], 0)
         haptics_only_attempts = [
             raw for raw in bt.attempts
             if len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04]
         self.assertEqual(len(haptics_only_attempts), 1)
-        self.assertEqual(debug.errors, 1)
 
-        # Even far later / after more haptic blocks there is no recovery.
-        clock.now = 2000.0
+        # At the retry deadline the next haptic-only block re-arms HAPTICS;
+        # the second 0x32 attempt fails again and doubles the backoff.
+        clock.now = 1005.0
         backend.on_iso_out(frames(haptic=4000))
         metrics = self.metrics(backend)
-        self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
+        self.assertTrue(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_retries'], 1)
+        self.assertEqual(metrics['mode'], STREAM_MODE_HAPTICS)
+        _next_at, keep = backend.stream_step(1005.0)
+        self.assertTrue(keep)
+        metrics = self.metrics(backend)
         self.assertFalse(metrics['haptics_only_available'])
-        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['haptics_only_write_errors'], 2)
+        self.assertEqual(metrics['haptics_only_retry_at'], 1015.0)
+        self.assertEqual(metrics['haptics_only_backoff'], 20.0)
+        self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
+        self.assertEqual(metrics['stream_packets_full'], 3)
+        self.assertEqual(metrics['haptics_only_recoveries'], 0)
+
+        # Before 1015 the stream stays degraded.
+        clock.now = 1014.0
+        backend.on_iso_out(frames(haptic=4000))
+        self.assertFalse(self.metrics(backend)['haptics_only_available'])
+        _next_at, keep = backend.stream_step(1014.0)
+        self.assertTrue(keep)
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['haptics_only_write_errors'], 2)
+        self.assertEqual(metrics['haptics_only_retries'], 1)
+        self.assertEqual(metrics['stream_packets_full'], 4)
+
+        # At 1015 the third 0x32 attempt succeeds and counts as recovered.
+        clock.now = 1015.0
+        with self.assertLogs('ds5.btstream', level='INFO') as logs:
+            backend.on_iso_out(frames(haptic=4000))
+            metrics = self.metrics(backend)
+            self.assertTrue(metrics['haptics_only_available'])
+            self.assertEqual(metrics['haptics_only_retries'], 2)
+            self.assertEqual(metrics['mode'], STREAM_MODE_HAPTICS)
+            _next_at, keep = backend.stream_step(1015.0)
+            self.assertTrue(keep)
+        self.assertTrue(any('re-enabling 0x32 probe' in line
+                            for line in logs.output))
+        self.assertTrue(any('haptics-only recovered at 1015.000' in line
+                            for line in logs.output))
+        metrics = self.metrics(backend)
+        self.assertTrue(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_write_errors'], 2)
+        self.assertEqual(metrics['haptics_only_recoveries'], 1)
+        self.assertEqual(metrics['haptics_only_recovered_at'], 1015.0)
+        self.assertEqual(metrics['haptics_only_retry_at'], 0.0)
+        self.assertEqual(metrics['haptics_only_backoff'], 5.0)
+        self.assertEqual(metrics['haptics_only_last_error'],
+                         'error: 0x32 rejected')
+        self.assertEqual(metrics['stream_packets_haptics_only'], 1)
+        haptics_only_attempts = [
+            raw for raw in bt.attempts
+            if len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04]
+        self.assertEqual(len(haptics_only_attempts), 3)
+        # Successful wire reports keep seq and audio_seq gap-free across the
+        # 0x32 failures, 0x36 fallbacks and final recovery.
+        wire = [(raw[0], raw[1] >> 4,
+                 raw[10] if raw[0] == 0x36 else raw[7])
+                for raw in bt.writes]
+        self.assertEqual(wire, [
+            (0x36, 0, 0), (0x36, 1, 1), (0x36, 2, 2),
+            (0x36, 3, 3), (0x32, 4, 4)])
+        self.assertEqual(backend.seq, 5)
+        self.assertEqual(metrics['audio_seq'], 5)
+        self.assertEqual(debug.errors, 2)
 
     def test_0x32_blocked_write_mode_switch_to_idle_issue13(self):
-        # Issue #13 known-current characterization: while the 0x32 write is
-        # blocked, on_iso_out can transition the mode to IDLE; the failure
-        # branch still forces FULL and emits the stale haptic as 0x36.
+        # Issue #13: while the 0x32 write is blocked, on_iso_out transitions
+        # the mode to IDLE; the stale failure must not force FULL, write a
+        # fallback 0x36 or consume seq/audio_seq.
         backend, clock, bt, debug = self.make_backend()
         clock.now = 1000.0
         haptic = bytes((i * 11 + 2) & 0xFF for i in range(64))
@@ -904,8 +982,10 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         backend.common47[:] = common
         backend.pipeline.restore(
             activity_started=True, mode=STREAM_MODE_HAPTICS,
-            generation=1, audio_active_until=1000.3,
+            generation=1, audio_seq=5,
+            audio_active_until=1000.3,
             speaker_active_until=999.0, haptic_pending=[haptic])
+        backend.seq = 2
         clock.now = 1000.5
 
         race = []
@@ -929,29 +1009,104 @@ class StreamFailureGoldenTests(StreamGoldenBase):
         self.assertTrue(keep)
         self.assertEqual(race, [True])
         self.assertFalse(backend.stop.is_set())
-        self.assertEqual(len(bt.attempts), 2)
-        attempted_032, fallback = bt.attempts
+        self.assertEqual(len(bt.attempts), 1)
+        attempted_032 = bt.attempts[0]
         self.assertEqual(len(attempted_032), 142)
-        self.assertEqual(len(fallback), 398)
-        self.assertEqual(fallback[0], 0x36)
-        self.assertEqual(fallback[78:142], haptic)
-        self.assertEqual(bytes(fallback), bytes(hidproto.stream_report(
-            common47=common, latency=hidproto.STREAM_DEFAULT_LATENCY,
-            audio_seq=1, haptics64=haptic, opus200=None, seq=1, mic=False)))
-        # on_iso_out did transition to IDLE, but the fallback forced FULL.
+        self.assertEqual((attempted_032[1] >> 4, attempted_032[7]), (2, 5))
+        self.assertEqual(bt.writes, [])
         metrics = self.metrics(backend)
         self.assertEqual(metrics['stream_idle_transitions'], 1)
-        self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
-        self.assertEqual(metrics['generation'], 3)
+        self.assertEqual(metrics['mode'], STREAM_MODE_IDLE)
+        self.assertEqual(metrics['generation'], 2)
         self.assertFalse(metrics['haptics_only_available'])
         self.assertEqual(metrics['haptics_only_write_errors'], 1)
-        self.assertEqual(metrics['stream_packets_full'], 1)
-        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(metrics['haptics_only_last_failure_at'], 1000.5)
+        self.assertEqual(metrics['haptics_only_retry_at'], 1005.5)
+        self.assertEqual(metrics['haptics_only_last_error'],
+                         'error: 0x32 blocked then rejected')
+        self.assertEqual(metrics['stream_packets_full'], 0)
+        self.assertEqual(metrics['stream_packets_haptics_only'], 0)
+        self.assertEqual(metrics['haptic_count'], 0)
         self.assertEqual(metrics['opus_count'], 0)
-        self.assertEqual(bt.writes, [fallback])
+        self.assertEqual(metrics['stream_errors'], 0)
+        self.assertEqual(backend.seq, 2)
+        self.assertEqual(metrics['audio_seq'], 5)
         self.assertEqual(debug.errors, 1)
-        self.assertEqual(debug.records, [(bytes(fallback), 'bridge-bt')])
+        self.assertEqual(debug.records, [])
         self.assertAlmostEqual(next_at, 1000.5 + STREAM_PERIOD)
+
+    def test_0x32_blocked_write_mode_switch_to_full_drops_stale_plan(self):
+        # A HAPTICS -> FULL transition during the blocked 0x32 write also
+        # makes the plan stale: no fallback 0x36 is written; the fresh FULL
+        # packets queued by on_iso_out are sent on the next step with the
+        # released seq/audio_seq.
+        backend, clock, bt, debug = self.make_backend()
+        clock.now = 1000.2
+        old_haptic = bytes((i * 13 + 1) & 0xFF for i in range(64))
+        backend.pipeline.restore(
+            activity_started=True, mode=STREAM_MODE_HAPTICS,
+            generation=1, audio_seq=10, audio_active_until=1000.3,
+            speaker_active_until=999.0, haptic_pending=[old_haptic])
+        backend.seq = 3
+        race = []
+
+        def on_write(raw):
+            if (len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04
+                    and not race):
+                race.append(True)
+                backend.on_iso_out(frames(speaker=8000, haptic=4000))
+
+        def fail_rule(raw):
+            if len(raw) == 142 and raw[0] == 0x32 and raw[3] == 0x04:
+                return ('raise', OSError('0x32 rejected after FULL switch'))
+            return None
+
+        bt.on_write = on_write
+        bt.fail_rule = fail_rule
+        next_at, keep = backend.stream_step(1000.0)
+        self.assertTrue(keep)
+        self.assertEqual(race, [True])
+        self.assertEqual(len(bt.attempts), 1)
+        self.assertEqual(bt.writes, [])
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['mode'], STREAM_MODE_FULL)
+        self.assertEqual(metrics['generation'], 2)
+        self.assertFalse(metrics['haptics_only_available'])
+        self.assertEqual(metrics['haptics_only_write_errors'], 1)
+        self.assertEqual(metrics['haptics_only_last_failure_at'], 1000.2)
+        self.assertEqual(metrics['haptics_only_retry_at'], 1005.2)
+        self.assertEqual(metrics['haptics_only_last_error'],
+                         'error: 0x32 rejected after FULL switch')
+        self.assertEqual(metrics['stream_packets_full'], 0)
+        self.assertEqual(metrics['haptic_count'], 0)
+        self.assertEqual(metrics['opus_count'], 0)
+        self.assertEqual(metrics['stream_errors'], 0)
+        self.assertEqual(backend.seq, 3)
+        self.assertEqual(metrics['audio_seq'], 10)
+        self.assertEqual(debug.errors, 1)
+        self.assertEqual(debug.records, [])
+        self.assertAlmostEqual(next_at, 1000.2 + STREAM_PERIOD)
+        state = self.state(backend)
+        self.assertEqual(state['opus_pending'], [_opus_payload(0)])
+        self.assertEqual(state['haptic_pending'], [_haptic_payload(0)])
+
+        next_at2, keep2 = backend.stream_step(clock.now)
+        self.assertTrue(keep2)
+        self.assertEqual(bt.attempts[0][1] >> 4, 3)
+        self.assertEqual(bt.attempts[0][7], 10)
+        self.assertEqual(len(bt.attempts), 2)
+        fresh = bt.writes[0]
+        self.assertEqual(fresh[0], 0x36)
+        self.assertEqual((fresh[1] >> 4, fresh[10]), (3, 10))
+        self.assertEqual(fresh[78:142], _haptic_payload(0))
+        self.assertEqual(fresh[144:344], _opus_payload(0))
+        metrics = self.metrics(backend)
+        self.assertEqual(metrics['stream_packets_full'], 1)
+        self.assertEqual(metrics['opus_count'], 1)
+        self.assertEqual(metrics['haptic_count'], 1)
+        self.assertEqual(backend.seq, 4)
+        self.assertEqual(metrics['audio_seq'], 11)
+        self.assertAlmostEqual(next_at2, clock.now + STREAM_PERIOD)
 
     def test_stream_errors_builder_exception_and_write_failure_stop(self):
         class BadStream:

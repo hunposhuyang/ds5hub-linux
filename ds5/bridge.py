@@ -1595,6 +1595,17 @@ class BridgeBackend(DeviceBackend):
                 'opus_discarded': int(pm['opus_discarded']),
                 'haptics_only_available': bool(
                     pm['haptics_only_available']),
+                'haptics_only_backoff': float(pm['haptics_only_backoff']),
+                'haptics_only_retry_at': float(pm['haptics_only_retry_at']),
+                'haptics_only_last_failure_at': float(
+                    pm['haptics_only_last_failure_at']),
+                'haptics_only_recovered_at': float(
+                    pm['haptics_only_recovered_at']),
+                'haptics_only_last_error': str(
+                    pm['haptics_only_last_error']),
+                'haptics_only_recoveries': int(
+                    pm['haptics_only_recoveries']),
+                'haptics_only_retries': int(pm['haptics_only_retries']),
                 'feature_error': self.feature_error,
                 'bt_write_error': self.bt_write_error,
             }
@@ -1685,7 +1696,10 @@ class BridgeBackend(DeviceBackend):
         ``ioctl_lock`` spans the whole write transaction: refresh first
         common/mic + mode/generation snapshot, allocate 4-bit seq and 8-bit
         audio_seq, write 0x32 (with its failure fallback) or 0x36.  Both
-        writes share the first common/mic snapshot.
+        writes share the first common/mic snapshot and the 0x32 fallback
+        reuses the attempted seq/audio_seq.  A stale failure whose plan no
+        longer matches the stored generation/mode is dropped without writing
+        a fallback or overriding the newer mode.
         """
         try:
             ticket = self.pipeline.reserve()
@@ -1713,9 +1727,11 @@ class BridgeBackend(DeviceBackend):
                         idle = True
                     else:
                         seq = self._next_seq_locked()
+                sent_plan = None
                 if not idle:
                     first_kind = plan.kind
                     report, plan = self.pipeline.render(plan, seq=seq)
+                    sent_plan = plan
                     if first_kind == WRITE_KIND_HAPTICS_ONLY:
                         short_write = False
                         try:
@@ -1745,19 +1761,27 @@ class BridgeBackend(DeviceBackend):
                                         else WRITE_STATUS_ERROR),
                                 detail=str(exc))
                             # Firmware/link rejected 0x32 haptics-only:
-                            # fall back to the legacy 0x36 layout once and
-                            # keep 0x32 disabled for this pipeline.
+                            # degrade 0x32 with backoff and fall back to 0x36
+                            # using the same seq/audio_seq.  If the mode/
+                            # generation changed during the blocked write,
+                            # drop the stale plan and release its sequences.
                             with self.lock:
                                 fallback_plan = (
                                     self.pipeline.on_write_failure(
-                                        plan, result))
+                                        plan, result, now=self._now()))
                                 if fallback_plan is None:
-                                    raise RuntimeError(
-                                        'haptics-only failure had no fallback')
-                                seq = self._next_seq_locked()
-                            report, plan = self.pipeline.render(
-                                fallback_plan, seq=seq)
-                            ok = self._write_bt_locked(report)
+                                    self.seq = seq
+                            if fallback_plan is None:
+                                sent_plan = None
+                                ok = True
+                            else:
+                                # Once the failure decision is made, a mode
+                                # switch during this fallback write has the
+                                # same inherent race as a normal 0x36 write.
+                                report, plan = self.pipeline.render(
+                                    fallback_plan, seq=seq)
+                                ok = self._write_bt_locked(report)
+                                sent_plan = plan
                     else:
                         ok = self._write_bt_locked(report)
             self._record_bt_telemetry()
@@ -1767,8 +1791,9 @@ class BridgeBackend(DeviceBackend):
                 self.pipeline.record_stream_error()
                 self.stop.set()
                 return next_at, False
-            self.pipeline.record_send(plan)
             now = self._now()
+            if sent_plan is not None:
+                self.pipeline.record_send(sent_plan, now=now)
             next_at += STREAM_PERIOD
             if next_at < now:
                 next_at = now + STREAM_PERIOD

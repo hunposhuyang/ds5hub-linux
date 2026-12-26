@@ -8,8 +8,8 @@ audio/haptics stream and the 0x32 haptics-only fallback:
 * pending Opus/haptic queues and drop-oldest accounting;
 * codec orchestration (``SpeakerReservoir`` / ``HapticDownsampler``) and
   codec resets on idle/mode boundaries;
-* the ``haptics_only_available`` degrade flag and 0x32 -> 0x36 fallback
-  decision;
+* the ``haptics_only_available`` degrade flag, 0x32 -> 0x36 fallback
+  decision and deterministic 0x32 retry backoff;
 * stream counters exposed through ``snapshot()`` / ``metrics()``.
 
 The pipeline never sleeps, never touches the Bluetooth transport and never
@@ -99,6 +99,7 @@ class StreamSendPlan:
     common47: bytes
     mic: bool
     audio_seq: int | None = None
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -127,11 +128,19 @@ class BtStreamPipeline:
     # peaks <= 255 are mathematically guaranteed to produce an all-zero
     # 64-byte haptic payload.
     HAPTIC_SILENCE_LEVEL = 255
+    # After a 0x32 haptics-only write failure, retry after a deterministic
+    # exponential backoff matching the bridge lifecycle bounds.
+    HAPTICS_ONLY_RETRY_INITIAL = 5.0
+    HAPTICS_ONLY_RETRY_MAX = 60.0
 
     _SCALAR_FIELDS = (
         'mode', 'generation', 'audio_seq', 'activity_started',
         'audio_active_until', 'speaker_active_until',
         'haptics_only_available',
+        'haptics_only_backoff', 'haptics_only_retry_at',
+        'haptics_only_last_failure_at', 'haptics_only_recovered_at',
+        'haptics_only_last_error', 'haptics_only_recoveries',
+        'haptics_only_retries',
         'opus_count', 'haptic_count', 'opus_discarded', 'opus_drops',
         'haptic_drops', 'stream_packets_full', 'stream_packets_haptics_only',
         'stream_idle_transitions', 'stream_errors',
@@ -180,6 +189,14 @@ class BtStreamPipeline:
         self._audio_active_until = 0.0
         self._speaker_active_until = 0.0
         self._haptics_only_available = True
+        self._haptics_only_backoff = float(self.HAPTICS_ONLY_RETRY_INITIAL)
+        self._haptics_only_retry_at = 0.0
+        self._haptics_only_last_failure_at = 0.0
+        self._haptics_only_recovered_at = 0.0
+        self._haptics_only_last_error = ''
+        self._haptics_only_recoveries = 0
+        self._haptics_only_retries = 0
+        self._haptics_only_recovery_pending = False
         self._opus_pending = deque()
         self._haptic_pending = deque()
         self._opus_count = 0
@@ -288,8 +305,43 @@ class BtStreamPipeline:
                 self._speaker_active_until = float(
                     data['speaker_active_until'])
             if 'haptics_only_available' in data:
-                self._haptics_only_available = bool(
-                    data['haptics_only_available'])
+                available = bool(data['haptics_only_available'])
+                self._haptics_only_available = available
+                self._haptics_only_recovery_pending = not available
+                if available:
+                    if 'haptics_only_retry_at' not in data:
+                        self._haptics_only_retry_at = 0.0
+                    if 'haptics_only_backoff' not in data:
+                        self._haptics_only_backoff = float(
+                            self.HAPTICS_ONLY_RETRY_INITIAL)
+                elif 'haptics_only_retry_at' not in data:
+                    # Legacy/partial degraded snapshots must still schedule a
+                    # retry deadline instead of staying degraded forever.
+                    backoff = (
+                        float(data['haptics_only_backoff'])
+                        if 'haptics_only_backoff' in data
+                        else self._haptics_only_backoff)
+                    last_failure = (
+                        float(data['haptics_only_last_failure_at'])
+                        if 'haptics_only_last_failure_at' in data
+                        else self._haptics_only_last_failure_at)
+                    self._haptics_only_retry_at = (
+                        max(0.0, last_failure) + backoff)
+            if 'haptics_only_backoff' in data:
+                self._haptics_only_backoff = float(
+                    data['haptics_only_backoff'])
+            if 'haptics_only_retry_at' in data:
+                self._haptics_only_retry_at = float(
+                    data['haptics_only_retry_at'])
+            if 'haptics_only_last_failure_at' in data:
+                self._haptics_only_last_failure_at = float(
+                    data['haptics_only_last_failure_at'])
+            if 'haptics_only_recovered_at' in data:
+                self._haptics_only_recovered_at = float(
+                    data['haptics_only_recovered_at'])
+            if 'haptics_only_last_error' in data:
+                self._haptics_only_last_error = str(
+                    data['haptics_only_last_error'])[:240]
             if 'opus_pending' in data:
                 self._opus_pending = deque(data['opus_pending'])
             if 'haptic_pending' in data:
@@ -299,6 +351,7 @@ class BtStreamPipeline:
                     'opus_drops', 'haptic_drops', 'stream_packets_full',
                     'stream_packets_haptics_only', 'stream_idle_transitions',
                     'stream_errors', 'haptics_only_write_errors',
+                    'haptics_only_recoveries', 'haptics_only_retries',
                     'iso_out_drops', 'iso_out_errors', 'bt_write_errors'):
                 if key in data:
                     setattr(self, '_' + key, int(data[key]))
@@ -316,6 +369,14 @@ class BtStreamPipeline:
             'audio_active_until': self._audio_active_until,
             'speaker_active_until': self._speaker_active_until,
             'haptics_only_available': self._haptics_only_available,
+            'haptics_only_backoff': self._haptics_only_backoff,
+            'haptics_only_retry_at': self._haptics_only_retry_at,
+            'haptics_only_last_failure_at': (
+                self._haptics_only_last_failure_at),
+            'haptics_only_recovered_at': self._haptics_only_recovered_at,
+            'haptics_only_last_error': self._haptics_only_last_error,
+            'haptics_only_recoveries': self._haptics_only_recoveries,
+            'haptics_only_retries': self._haptics_only_retries,
             'opus_pending_len': len(self._opus_pending),
             'haptic_pending_len': len(self._haptic_pending),
             'opus_count': self._opus_count,
@@ -369,6 +430,7 @@ class BtStreamPipeline:
         speaker_active = speaker_peak > int(self.STREAM_SILENCE_LEVEL)
         haptic_active = hap_peak > int(self._haptic_silence_level)
         with self._lock:
+            self._maybe_rearm_haptics_only_locked(now)
             self._spk_peak = max(self._spk_peak * 0.995, spk_sample)
             self._hap_in_peak = max(self._hap_in_peak * 0.995, hap_sample)
             # Preserve the legacy first-block path for startup/tests;
@@ -530,7 +592,36 @@ class BtStreamPipeline:
                     else WRITE_KIND_FULL)
             return StreamSendPlan(
                 kind=kind, opus=opus, haptic=haptic,
-                common47=common, mic=bool(mic))
+                common47=common, mic=bool(mic), generation=gen_now)
+
+    def _maybe_rearm_haptics_only_locked(self, now):
+        if (not self._haptics_only_available
+                and (self._haptics_only_retry_at <= 0.0
+                     or now >= self._haptics_only_retry_at)):
+            self._haptics_only_available = True
+            self._haptics_only_retry_at = 0.0
+            self._haptics_only_retries += 1
+            log.info('haptics-only retry window elapsed at %.3f; '
+                     're-enabling 0x32 probe', float(now))
+
+    def _build_report(self, plan, *, seq, audio_seq):
+        if plan.kind == WRITE_KIND_HAPTICS_ONLY:
+            if self._latency_byte == hidproto.STREAM_DEFAULT_LATENCY:
+                return self._haptics_only_builder(
+                    haptics64=plan.haptic, seq=seq, mic=plan.mic,
+                    audio_seq=audio_seq)
+            return self._haptics_only_builder(
+                haptics64=plan.haptic, seq=seq, mic=plan.mic,
+                audio_seq=audio_seq, latency=self._latency_byte)
+        if self._latency_byte == hidproto.STREAM_DEFAULT_LATENCY:
+            return self._stream_builder(
+                common47=plan.common47, haptics64=plan.haptic,
+                opus200=plan.opus, seq=seq, mic=plan.mic,
+                audio_seq=audio_seq)
+        return self._stream_builder(
+            common47=plan.common47, haptics64=plan.haptic,
+            opus200=plan.opus, seq=seq, mic=plan.mic,
+            audio_seq=audio_seq, latency=self._latency_byte)
 
     def render(self, plan, *, seq):
         """Build the wire report for *plan* and advance 8-bit audio_seq.
@@ -543,62 +634,98 @@ class BtStreamPipeline:
 
         Ordering matches the legacy builder exactly: 0x36 advances audio_seq
         before building (so a builder error still consumes it); 0x32 builds
-        first and advances only after a successful build.
+        first and advances only after a successful build.  A plan that already
+        carries ``audio_seq`` (the 0x36 fallback retry of a failed 0x32
+        attempt) reuses that value without advancing again.
         """
+        if plan.audio_seq is not None:
+            audio_seq = plan.audio_seq & 0xFF
+            report = self._build_report(plan, seq=seq, audio_seq=audio_seq)
+            return report, replace(plan, audio_seq=audio_seq)
         if plan.kind == WRITE_KIND_HAPTICS_ONLY:
             with self._lock:
                 audio_seq = self._audio_seq
-            if self._latency_byte == hidproto.STREAM_DEFAULT_LATENCY:
-                report = self._haptics_only_builder(
-                    haptics64=plan.haptic, seq=seq, mic=plan.mic,
-                    audio_seq=audio_seq)
-            else:
-                report = self._haptics_only_builder(
-                    haptics64=plan.haptic, seq=seq, mic=plan.mic,
-                    audio_seq=audio_seq, latency=self._latency_byte)
+            report = self._build_report(plan, seq=seq, audio_seq=audio_seq)
             with self._lock:
                 self._audio_seq = (audio_seq + 1) & 0xFF
             return report, replace(plan, audio_seq=audio_seq)
         with self._lock:
             audio_seq = self._audio_seq
             self._audio_seq = (audio_seq + 1) & 0xFF
-        if self._latency_byte == hidproto.STREAM_DEFAULT_LATENCY:
-            report = self._stream_builder(
-                common47=plan.common47, haptics64=plan.haptic,
-                opus200=plan.opus, seq=seq, mic=plan.mic,
-                audio_seq=audio_seq)
-        else:
-            report = self._stream_builder(
-                common47=plan.common47, haptics64=plan.haptic,
-                opus200=plan.opus, seq=seq, mic=plan.mic,
-                audio_seq=audio_seq, latency=self._latency_byte)
+        report = self._build_report(plan, seq=seq, audio_seq=audio_seq)
         return report, replace(plan, audio_seq=audio_seq)
 
-    def on_write_failure(self, plan, result):
+    def on_write_failure(self, plan, result, *, now):
         """Decide fallback after a failed write.
 
+        ``now`` is the caller's monotonic timestamp for this failure and is
+        required so the retry deadline is deterministic.
+
         Only the 0x32 haptics-only plan falls back: the pipeline records the
-        fallback count, permanently disables haptics-only for this pipeline
-        (issue #12) and returns a 0x36 plan using the same first common/mic
-        snapshot.  The backend still allocates the next 4-bit packet seq in
-        the same ``ioctl_lock`` transaction.  Returns ``None`` when *result*
-        succeeded or when the plan was already 0x36.
+        failure (reason/time), degrades haptics-only and schedules a
+        deterministic exponential retry (issue #12), then returns a 0x36 plan
+        that reuses the attempted 4-bit ``seq`` and 8-bit ``audio_seq``
+        (issue #11) with the same first common/mic snapshot.
+
+        If the stored mode/generation changed while the 0x32 write was in
+        flight (for example a silent block switched the mode to IDLE), the
+        plan is stale: the failure is still recorded/degraded, the consumed
+        ``audio_seq`` is released, and ``None`` is returned so no stale
+        fallback report is written and IDLE is not overridden (issue #13).
+        Returns ``None`` when *result* succeeded or the plan was already 0x36.
         """
         if result.ok or plan.kind != WRITE_KIND_HAPTICS_ONLY:
             return None
-        log.warning('0x32 haptics-only write failed, falling back to 0x36: %s',
-                    result.detail)
+        failure_now = float(now)
         with self._lock:
+            delay = self._haptics_only_backoff
             self._haptics_only_write_errors += 1
             self._haptics_only_available = False
-            self._mode = STREAM_MODE_FULL
-            self._generation += 1
-        return StreamSendPlan(
-            kind=WRITE_KIND_FULL, opus=None, haptic=plan.haptic,
-            common47=plan.common47, mic=plan.mic)
+            self._haptics_only_retry_at = failure_now + delay
+            self._haptics_only_backoff = min(
+                delay * 2.0, float(self.HAPTICS_ONLY_RETRY_MAX))
+            self._haptics_only_last_failure_at = failure_now
+            self._haptics_only_recovery_pending = True
+            detail = str(getattr(result, 'detail', '') or '')
+            status = str(getattr(result, 'status', '') or WRITE_STATUS_ERROR)
+            error = f'{status}: {detail}' if detail else status
+            self._haptics_only_last_error = error[:240]
+            mode_now = self._mode
+            gen_now = self._generation
+            stale = (mode_now == STREAM_MODE_IDLE
+                     or gen_now != plan.generation)
+            if stale:
+                if mode_now == STREAM_MODE_HAPTICS:
+                    # The current mode can no longer select haptics-only.
+                    self._mode = STREAM_MODE_FULL
+                    self._generation += 1
+                if (plan.audio_seq is not None
+                        and self._audio_seq
+                        == ((plan.audio_seq + 1) & 0xFF)):
+                    self._audio_seq = plan.audio_seq & 0xFF
+                fallback = None
+            else:
+                self._mode = STREAM_MODE_FULL
+                self._generation += 1
+                fallback = StreamSendPlan(
+                    kind=WRITE_KIND_FULL, opus=None, haptic=plan.haptic,
+                    common47=plan.common47, mic=plan.mic,
+                    audio_seq=plan.audio_seq,
+                    generation=self._generation)
+        if stale:
+            log.warning(
+                '0x32 haptics-only write failed (%s); stale plan dropped '
+                'after mode change (mode=%s), retry in %.1fs',
+                error, mode_now, delay)
+        else:
+            log.warning(
+                '0x32 haptics-only write failed (%s); falling back to 0x36, '
+                'retry in %.1fs', error, delay)
+        return fallback
 
-    def record_send(self, plan):
+    def record_send(self, plan, *, now=None):
         """Account for a successfully written stream report."""
+        recovered_at = None
         with self._lock:
             if plan.opus is not None:
                 self._opus_count += 1
@@ -606,8 +733,20 @@ class BtStreamPipeline:
                 self._haptic_count += 1
             if plan.kind == WRITE_KIND_HAPTICS_ONLY:
                 self._stream_packets_haptics_only += 1
+                if self._haptics_only_recovery_pending:
+                    self._haptics_only_recovery_pending = False
+                    self._haptics_only_recoveries += 1
+                    recovered_at = (
+                        float(now) if now is not None
+                        else self._haptics_only_last_failure_at)
+                    self._haptics_only_recovered_at = recovered_at
+                    self._haptics_only_retry_at = 0.0
+                    self._haptics_only_backoff = float(
+                        self.HAPTICS_ONLY_RETRY_INITIAL)
             else:
                 self._stream_packets_full += 1
+        if recovered_at is not None:
+            log.info('0x32 haptics-only recovered at %.3f', recovered_at)
 
     def record_stream_error(self):
         with self._lock:

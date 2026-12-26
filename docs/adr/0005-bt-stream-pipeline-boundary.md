@@ -183,3 +183,24 @@ downsampler。已知问题 #11、#12 与 0x32 写阻塞期间的并发边界需�
   no-op。
 - 本 ADR 的蓝牙流所有权、锁层级、发送事务与 **#11/#12/#13 known-current 未
   修复**结论保持不变；真机 A/B/长跑验证 pending。
+
+## 勘误/更新（修复 #11/#12/#13，2026-12-26）
+
+- **#11（回退序号跳号）**：0x32 失败尝试与 0x36 回退共享同一组 4-bit `seq`
+  与 8-bit `audio_seq`，一次发送尝试只推进一次；`render` 对已携带 `audio_seq`
+  的回退 plan 不再重复推进；陈旧失败丢弃计划时释放本次已分配的 `seq`/
+  `audio_seq`，后续报文无跳号。
+- **#12（永久降级）**：0x32 写失败仍立即降级并回退 0x36，但降级状态带确定性
+  指数退避（初始 5 s、上限 60 s，对齐桥接生命周期退避区间）自动重试探；退避
+  到期在下一 ISO OUT 块重新启用，只有新的仅触觉活动才再次发送 0x32，成功恢复
+  后重置退避。降级原因/最近失败时间/重试时间/恢复时间与次数进入 pipeline
+  指标、`BridgeBackend.debug_metrics()` 与日志。
+- **#13（写阻塞竞态）**：`StreamSendPlan` 携带 generation；`on_write_failure`
+  在 pipeline 锁内比较当前 mode/generation。若写阻塞期间已切 IDLE 或
+  generation 已变化，只记录失败/降级并丢弃陈旧计划，不强制 FULL、不写 0x36、
+  不发送旧触觉包；若当前已切换为 HAPTICS 则切到 FULL 以保持模式不变量。正常
+  同 generation 失败仍按原语义回退。失败决策完成后的 0x36 回退写若被模式切换
+  阻塞，与普通 0x36 写共享同类固有竞态，不在本次额外改变范围内。
+- 原 golden 中 #11/#12/#13 的 known-current 特征测试已改为修复回归测试，并
+  增加 HAPTICS→FULL 阻塞切换与退避/恢复日志断言；历史结论不改写。ADR 状态
+  保持 Proposed；真机 A/B/长跑验证 pending。

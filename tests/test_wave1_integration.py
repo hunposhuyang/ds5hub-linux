@@ -670,9 +670,12 @@ class BridgePipelineConfigTests(_Wave1TestCase):
             'opus_discarded', 'opus_drops', 'haptic_drops',
             'stream_packets_full', 'stream_packets_haptics_only',
             'stream_idle_transitions', 'stream_errors',
-            'haptics_only_write_errors', 'iso_out_drops',
-            'iso_out_errors', 'bt_write_errors', 'spk_peak',
-            'hap_in_peak',
+            'haptics_only_write_errors', 'haptics_only_backoff',
+            'haptics_only_retry_at', 'haptics_only_last_failure_at',
+            'haptics_only_recovered_at', 'haptics_only_last_error',
+            'haptics_only_recoveries', 'haptics_only_retries',
+            'iso_out_drops', 'iso_out_errors', 'bt_write_errors',
+            'spk_peak', 'hap_in_peak',
         }
         self.assertEqual(set(pipeline.metrics()), expected_metrics)
         self.assertEqual(
@@ -756,7 +759,8 @@ class BridgePipelineConfigTests(_Wave1TestCase):
                 self.assertEqual(report[6], value)
 
                 fallback = h.on_write_failure(
-                    plan, StreamWriteResult(status='error', detail='x'))
+                    plan, StreamWriteResult(status='error', detail='x'),
+                    now=1000.0)
                 self.assertEqual(fallback.kind, 'full')
                 report, _ = h.render(fallback, seq=1)
                 self.assertEqual(report[0], 0x36)
@@ -811,14 +815,15 @@ class BridgePipelineConfigTests(_Wave1TestCase):
                 haptic, seq=1, mic=False, audio_seq=0)))
 
         fallback = only.on_write_failure(
-            plan, StreamWriteResult(status='error', detail='x'))
+            plan, StreamWriteResult(status='error', detail='x'),
+            now=1000.0)
         self.assertEqual(fallback.kind, 'full')
-        report, _ = only.render(fallback, seq=2)
+        report, _ = only.render(fallback, seq=1)
         self.assertEqual(
             bytes(report),
             bytes(hidproto.stream_report(
                 common47=common, haptics64=haptic, opus200=None,
-                seq=2, mic=False, audio_seq=1)))
+                seq=1, mic=False, audio_seq=0)))
 
         seen = []
 
@@ -1558,7 +1563,11 @@ class TelemetryIntegrationTests(_Wave1TestCase):
             'fallbacks', 'stream_idle_transitions', 'stream_errors',
             'write_errors', 'rx_bt', 'rx_usb_out', 'rx_errors',
             'hid_in_drops', 'iso_in_packets', 'mic_packets',
-            'opus_discarded', 'haptics_only_available', 'feature_error',
+            'opus_discarded', 'haptics_only_available',
+            'haptics_only_backoff', 'haptics_only_retry_at',
+            'haptics_only_last_failure_at', 'haptics_only_recovered_at',
+            'haptics_only_last_error', 'haptics_only_recoveries',
+            'haptics_only_retries', 'feature_error',
             'bt_write_error',
         })
         bridge = Bridge()
