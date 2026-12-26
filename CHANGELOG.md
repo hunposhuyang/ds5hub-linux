@@ -2,6 +2,63 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
+## [0.4.1] - 2026-12-26
+
+> 架构深化重构与稳定性修复发布：不新增用户功能、配置默认值、wire 或依赖；
+> 默认关闭路径保持逐样本/逐字节兼容。9 个深 module 拆分与多轮评审修复落地；
+> 真机同步/听感/硬件条目仍为 `pending_hardware`，不宣称硬件达标。
+
+### 变更（Changed）
+
+- 架构深化（9 个候选落地；`ds5/engine.py` 6373 → 约 3576 行，保留薄委托与
+  兼容代理）：
+  - `ds5/render_session.py`：RenderSession 收拢音频 generation token、块渲染/
+    写入、暂停淡出、统一 cleanup ledger 与延迟清理；移除 `__module__` 探测。
+  - `ds5/speaker_stream.py`：SpeakerStreamCoordinator 统一流模式、cue wake/
+    授权、暂停淡出与 12 字段 `speaker_cue_status`；块首模式快照与实时模式通过
+    `reconcile_live` 协调。
+  - `ds5/timebase.py`：TimebaseAuthority 单源时基常量、SyncPlan 真值表、延迟
+    钳制、不可变 TimebaseSnapshot 与 provenance。
+  - `ds5/monitor_session.py`：MonitorSession 拥有监听 tap 会话、目标/声道、
+    重试节流、stale 清理与错误状态；删除 `capture_default_sink` 转调壳。
+  - `ds5/bridge_lifecycle.py`：BridgeLifecycle 拥有桥接发现/构造/重试退避/
+    lease/清理与固定 9 键只读观察端口。
+  - `ds5/waveform_runtime.py`：WaveformRuntime 拥有每代 HapticBus/
+    WaveformPlayer/HapticAssetLibrary、挂载不变量、配置对账与暂停渲染；
+    控制锁与热路径状态锁分离，暂停状态由音频线程应用。
+  - `ds5/synth_preparation.py`：SynthPreparation/PreparedSynth 把 SciPy/
+    recipe/filter 准备移出音频热路径，移除全局 `_PREWARMED_RATES`。
+  - `ds5/compensation_controller.py` + `ds5/actuator_limits.py`：
+    CompensationController 收拢补偿配置/limits/profile/安装替换/8 字段状态；
+    limits 收敛为单源。
+  - `ds5/control_session.py`：ControlSession 收拢协调器切换、speaker claim
+    迁移、observe 意图、ControlTaskScheduler 绑定、释放顺序与固定快照。
+- 文档：`GLOSSARY.md` 新增新模块/概念词条；`docs/adr/0017-...` 与
+  `docs/roadmap-issues.md` 补充 `capture_default_sink` 删除勘误；移除已取消的
+  v0.5+ 架构主线规划文档（ADR-0019/PRD/路线图）及其索引引用。
+
+### 修复（Fixed）
+
+- 蓝牙新提示音唤醒 FULL 与模式切换竞态（`6cfdb5c`）。
+- 预热首次事件合成并修正蓝牙流模式大小写（`f1af285`）。
+- 评审修复：cue 授权/`schedule_cue` 竞态与 mid-block 模式切换、当前
+  generation 退役保护、WaveformRuntime 锁/暂停并发、legacy waveform 兼容
+  清理、`audio_capture` 旧 `probe` 位置签名兼容、StageMountPort
+  `stage_factory` 注入。
+
+### 验证（Verification）
+
+- 全量 unittest **2686 tests OK（skipped=11）**。
+- `tools/baseline_measure.py --section all` 与改造前基线对比：1870 个确定性
+  字段 0 差异；`waveform.output_sha256` 一致；`speaker.plan_count=13`；
+  `worst_case.degraded=False`、`drops=0`。
+- `.venv/bin/python3 -m compileall -q ds5 ui tools tests` 与 `git diff --check`
+  通过。
+- 多轮独立代码评审最终 APPROVE；无 CRITICAL/MAJOR，后续 MINOR 已修复并补
+  回归测试。
+- 硬件 pending 项（真机 USB/BT 同步、听感、延迟实测、profile 生成等）保持
+  不变；无新配置默认值/wire/第三方依赖。
+
 ## [0.4.0] - 2026-12-25
 
 > v0.4.0 Wave5 收尾：**offline foundation + opt-in 能力完成，不是
