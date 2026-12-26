@@ -2,11 +2,9 @@
 link telemetry, raw report capture / diagnostics export."""
 from __future__ import annotations
 
-import math
 import secrets
 import threading
 import time
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -59,7 +57,6 @@ class DebugPage:
         self.window = window
         self.engine = window.engine
         self.page = window._page()
-        self._trails = {'L': deque(maxlen=48), 'R': deque(maxlen=48)}
         self._last_snapshot = None
         self._last_telem = 0.0
         self._export_busy = False
@@ -79,31 +76,6 @@ class DebugPage:
         g = self._group('实时输入', '每 50 ms 刷新；连接手柄后自动显示。')
         self.row_conn = Adw.ActionRow(title='连接', subtitle='等待手柄输入…')
         g.add(self.row_conn)
-        stick_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
-        stick_box.set_valign(Gtk.Align.CENTER)
-        self.stick_areas = {}
-        for side, title in (('L', '左摇杆'), ('R', '右摇杆')):
-            area = Gtk.DrawingArea()
-            try:
-                area.set_content_width(132)
-                area.set_content_height(132)
-            except Exception:
-                try:
-                    area.set_size_request(132, 132)
-                except Exception:
-                    pass
-            area.set_draw_func(self._draw_stick, side)
-            self.stick_areas[side] = area
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            lbl = Gtk.Label(label=title)
-            col.append(area)
-            col.append(lbl)
-            stick_box.append(col)
-        stick_row = Adw.ActionRow(title='摇杆', subtitle='圆盘与轨迹')
-        stick_row.set_title_lines(0)
-        stick_row.set_subtitle_lines(0)
-        stick_row.add_suffix(stick_box)
-        g.add(stick_row)
         self.row_sticks = Adw.ActionRow(title='摇杆读数', subtitle='-')
         g.add(self.row_sticks)
         self.row_triggers = Adw.ActionRow(title='扳机 L2 / R2', subtitle='-')
@@ -182,49 +154,6 @@ class DebugPage:
         self.row_export.add_suffix(export_box)
         g4.add(self.row_export)
 
-    # -- stick drawing -----------------------------------------------------
-    def _draw_stick(self, _area, cr, width, height, side):
-        cx, cy = width / 2.0, height / 2.0
-        radius = min(width, height) * 0.42
-        cr.set_line_width(1.2)
-        cr.set_source_rgba(0.55, 0.55, 0.6, 0.85)
-        cr.arc(cx, cy, radius, 0, 2 * math.pi)
-        cr.stroke()
-        cr.set_source_rgba(0.55, 0.55, 0.6, 0.5)
-        cr.move_to(cx - radius, cy)
-        cr.line_to(cx + radius, cy)
-        cr.move_to(cx, cy - radius)
-        cr.line_to(cx, cy + radius)
-        cr.stroke()
-        # 0.10 drift reference circle
-        cr.set_source_rgba(0.35, 0.75, 0.45, 0.7)
-        cr.arc(cx, cy, radius * 0.10, 0, 2 * math.pi)
-        cr.stroke()
-        trail = self._trails.get(side) or ()
-        if len(trail) > 1:
-            cr.set_source_rgba(0.25, 0.5, 0.95, 0.55)
-            cr.set_line_width(1.5)
-            first = True
-            for x, y in trail:
-                px = cx + max(-1.2, min(1.2, x)) * radius
-                py = cy + max(-1.2, min(1.2, y)) * radius
-                if first:
-                    cr.move_to(px, py)
-                    first = False
-                else:
-                    cr.line_to(px, py)
-            cr.stroke()
-        inp = (self._last_snapshot or {}).get('input')
-        if inp:
-            norm = inp.get('sticks_norm') or {}
-            x = float(norm.get(f'{side.lower()}x', 0.0))
-            y = float(norm.get(f'{side.lower()}y', 0.0))
-            px = cx + max(-1.2, min(1.2, x)) * radius
-            py = cy + max(-1.2, min(1.2, y)) * radius
-            cr.set_source_rgb(0.2, 0.55, 1.0)
-            cr.arc(px, py, 4.0, 0, 2 * math.pi)
-            cr.fill()
-
     # -- periodic tick -----------------------------------------------------
     def _visible(self):
         try:
@@ -290,12 +219,7 @@ class DebugPage:
         dev = snap.get('device') or {}
         if not inp or not dev.get('connected', True):
             self.row_conn.set_subtitle('等待手柄输入…')
-            for side in ('L', 'R'):
-                self._trails[side].clear()
-                try:
-                    self.stick_areas[side].queue_draw()
-                except Exception:
-                    pass
+            self.row_sticks.set_subtitle('-')
             return
         bus = inp.get('bus') or '-'
         connected = '已连接'
@@ -306,19 +230,13 @@ class DebugPage:
             pass
         sticks = inp.get('sticks') or {}
         norm = inp.get('sticks_norm') or {}
-        self._trails['L'].append((norm.get('lx', 0.0), norm.get('ly', 0.0)))
-        self._trails['R'].append((norm.get('rx', 0.0), norm.get('ry', 0.0)))
-        for side in ('L', 'R'):
-            try:
-                self.stick_areas[side].queue_draw()
-            except Exception:
-                pass
         try:
             lx, ly = norm.get('lx', 0.0), norm.get('ly', 0.0)
             rx, ry = norm.get('rx', 0.0), norm.get('ry', 0.0)
             self.row_sticks.set_subtitle(_clip(
                 f'L {lx:+.2f},{ly:+.2f} (raw {sticks.get("lx")},{sticks.get("ly")})'
-                f' · R {rx:+.2f},{ry:+.2f} (raw {sticks.get("rx")},{sticks.get("ry")})'))
+                f' · R {rx:+.2f},{ry:+.2f} (raw {sticks.get("rx")},{sticks.get("ry")})',
+                72))
         except Exception:
             pass
         try:

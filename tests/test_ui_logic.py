@@ -1492,7 +1492,6 @@ class RuntimeStatusUiTests(FakeGILayer):
         self.assertIsNone(page._last_snapshot['input'])
 
     def test_debug_page_live_battery_fallback_to_device(self):
-        from collections import deque
         import ui.debug_page as debug_page_mod
 
         page = debug_page_mod.DebugPage.__new__(
@@ -1502,11 +1501,6 @@ class RuntimeStatusUiTests(FakeGILayer):
                      'row_dpad', 'row_touch', 'row_sensors', 'row_battery',
                      'row_input_rate'):
             setattr(page, name, FakeActionRow())
-        page._trails = {
-            'L': deque(maxlen=4), 'R': deque(maxlen=4)}
-        page.stick_areas = {
-            side: types.SimpleNamespace(queue_draw=lambda: None)
-            for side in ('L', 'R')}
         page._last_snapshot = {
             'input': {
                 'bus': 'usb',
@@ -1525,6 +1519,43 @@ class RuntimeStatusUiTests(FakeGILayer):
         page._update_live(page._last_snapshot)
         self.assertEqual(page.row_battery.subtitle, '55%')
         self.assertEqual(page.row_conn.subtitle, '已连接 · usb · 包 #2')
+
+    def test_debug_page_stick_readout_shows_both_sticks_in_full(self):
+        import ui.debug_page as debug_page_mod
+
+        page = debug_page_mod.DebugPage.__new__(
+            debug_page_mod.DebugPage)
+        for name in ('row_conn', 'row_sticks', 'row_triggers', 'row_buttons',
+                     'row_dpad', 'row_touch', 'row_sensors', 'row_battery',
+                     'row_input_rate'):
+            setattr(page, name, FakeActionRow())
+        snapshot = {
+            'input': {
+                'bus': 'usb',
+                'sticks': {'lx': 205, 'ly': 0, 'rx': 255, 'ry': 230},
+                'sticks_norm': {'lx': 0.61, 'ly': -1.0,
+                                'rx': 1.0, 'ry': 0.8},
+                'l2': 0, 'r2': 0, 'buttons': {}, 'dpad': 0,
+                'touchpad': [], 'gyro': (0, 0, 0), 'accel': (0, 0, 0),
+                'headphone': False, 'mic_detected': False, 'mute': False,
+                'battery': None,
+            },
+            'device': {'connected': True, 'battery': 55},
+            'counters': {'in_packets': 3},
+            'rates': {},
+        }
+        page._update_live(snapshot)
+        self.assertEqual(
+            page.row_sticks.subtitle,
+            'L +0.61,-1.00 (raw 205,0) · R +1.00,+0.80 (raw 255,230)')
+        # Disconnecting clears the readout instead of leaving stale values.
+        page._update_live({
+            'input': snapshot['input'],
+            'device': {'connected': False},
+            'counters': {},
+            'rates': {},
+        })
+        self.assertEqual(page.row_sticks.subtitle, '-')
 
 class HapticPageBuildTests(FakeGILayer):
     def _config(self):
