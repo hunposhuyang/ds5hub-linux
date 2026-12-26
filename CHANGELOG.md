@@ -2,7 +2,10 @@
 
 本项目版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，变更记录按版本倒序排列。
 
-## [Unreleased]
+## [0.5.1] - 2026-12-26
+
+> 发布 v0.5.0 之后的修复：蓝牙流 0x32 回退/降级恢复与写阻塞竞态修复；调试页
+> 移除摇杆圆盘与轨迹图，仅保留并完整显示摇杆读数。
 
 ### 修复（Fixed）
 
@@ -19,6 +22,12 @@
 
 - 调试页移除摇杆圆盘与轨迹图及对应绘制/轨迹状态，仅保留「摇杆读数」；
   读数不再被 40 字符截断，完整显示左右摇杆归一化值与原始值，断开连接时清空。
+
+### 验证（Verification）
+
+- 本地 Python 3.14（`.venv`）：全量 unittest **2567 tests OK（skipped=12）**；
+  `python3 -m compileall -q ui ds5` 通过；真实 GTK 渲染验证调试页读数完整显示。
+- 由本版本 Ubuntu 22.04 / Python 3.10 Release workflow 验证并发布。
 
 ## [0.5.0] - 2026-12-26
 
